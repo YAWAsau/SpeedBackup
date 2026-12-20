@@ -101,6 +101,32 @@ WebDAV 可依伺服器類型明確套用設定範本，再核對地址；套用�
 | SMB | `smb://192.168.1.100/share/path` | Windows 共享 / Samba / NAS |
 | WebDAV | `http://192.168.1.100:8080/dav/` | NAS / Nextcloud / rclone serve webdav |
 
+<a id="remote-auth"></a>
+
+### 遠端登入與重新驗證
+
+- SMB 填入帳號後，若伺服器將連線降級為訪客或匿名，驗證就會失敗。要使用允許匿名的共享，請把帳號和密碼都留空。
+- WebDAV 具名登入需要伺服器發出 Basic 或 Digest 驗證挑戰。公開目錄若免登入即可列出，程式無法確認密碼是否正確。
+- 更改帳號、密碼或位址後，請先重新驗證裝置，再執行遠端作業。使用排程前建議先手動測試。本機備份不受影響。
+
+<details>
+<summary>简体中文</summary>
+
+- SMB 填入账号后，若服务器将连接降级为访客或匿名，验证就会失败。要使用允许匿名的共享，请把账号和密码都留空。
+- WebDAV 具名登录需要服务器发出 Basic 或 Digest 验证挑战。公开目录若免登录即可列出，程序无法确认密码是否正确。
+- 更改账号、密码或地址后，请先重新验证设备，再运行远程作业。启用定时任务前建议先手动测试。本机备份不受影响。
+
+</details>
+
+<details>
+<summary>English</summary>
+
+- If you enter an SMB username, verification fails when the server downgrades the session to guest or anonymous access. Leave both username and password blank to use a share that permits anonymous access.
+- WebDAV needs a Basic or Digest challenge to verify a named account. If anyone can list a public directory without signing in, the app cannot confirm the password.
+- After changing the account, password or address, verify the device again before running remote jobs. Test the connection manually before relying on a schedule. Local backups are unaffected.
+
+</details>
+
 ### 速度測試（本機 UFS 與遠端串流）
 
 在「功能 → 工具 → 速度測試」可切換「本機儲存（UFS）」或「遠端連線（SMB／WebDAV）」，自訂測試大小（16 MB 至 64 GiB）與測試方向（雙向／僅寫入／僅讀取），並透過 Unix Socket 即時串流顯示速率曲線。

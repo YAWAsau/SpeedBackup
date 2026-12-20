@@ -88,6 +88,60 @@ SpeedBackup/
 - 內部資料依目前套件 UID／seInfo 修復 ownership 與 SELinux；外部 data／obb 另走 Android 儲存政策。終端宿主與無法安全停止的 App 仍受保護；從 Termux 自身執行時不恢復其宿主資料。
 - 直接串流恢復會改動目標資料，沒有整批回滾；失敗可能已有部分內容寫入。請保留獨立備份，勿把「來源預檢通過」當成恢復一定成功。
 
+<a id="restore-guards"></a>
+
+### 還原與守護
+
+Rust 呼叫 Android 套件管理器安裝 APK，保留 Binder 驗證與中斷復原。若簽章不符且無法證明換鑰承接，會阻擋 AppState 還原。
+
+還原前檢查套件與程序身分。若程序重新啟動，會重新核對守護狀態，無法確認安全寫入時停止該項。系統應用、共用 UID、桌面與輸入法另有保護。
+
+<details>
+<summary>简体中文</summary>
+
+Rust 调用 Android 软件包管理器安装 APK，保留 Binder 验证与中断恢复。签名不匹配且无法验证密钥轮换关系时，会阻止恢复 AppState。
+
+还原前检查软件包与进程身份。若进程重新启动，会重新核对守护状态，无法确认安全写入时停止该项。系统应用、共用 UID、桌面与输入法另有保护。
+
+</details>
+
+<details>
+<summary>English</summary>
+
+Rust calls the Android package manager to install APKs and retains Binder verification and recovery after interruptions. If signatures differ and key rotation cannot be verified, SpeedBackup blocks AppState restoration.
+
+SpeedBackup checks package and process identity before restoring. If a process restarts, it rechecks the guard and stops that item if it cannot confirm safe writes. System apps, shared UIDs, launchers and keyboards have additional protections.
+
+</details>
+
+[SSAID 與輸入法注意事項](FAQ.md#restore-faq)
+
+<a id="unfrozen-consistency"></a>
+
+### 未凍結模式的一致性提醒
+
+目錄指紋僅供警告，不能作為完整性證明。
+
+目錄指紋比對檔名、目錄結構與檔案中繼資料，不讀取整份內容。若同大小覆寫發生在同一個檔案系統時間刻度，時間戳可能沒有變化，外接儲存裝置尤其常見。需要完整一致性時請先關閉應用。外部資料的 `Backup_*` 排除規則與 tar 相同，作用於所有深度。未凍結打包不因服務換代而重傳。還原清除前仍會確認原始服務，清除後僅在沒有凍結租約且檢查通過時接受接手的服務，不會再次送出清除請求。
+
+<details>
+<summary>简体中文</summary>
+
+目录指纹仅供警告，不能作为完整性证明。
+
+目录指纹比对文件名、目录结构与文件元数据，不读取整份内容。若同大小覆盖发生在同一个文件系统时间刻度，时间戳可能没有变化，外接存储设备尤其常见。需要完整一致性时请先关闭应用。外部数据的 `Backup_*` 排除规则与 tar 相同，作用于所有深度。未冻结打包不因服务换代而重传。还原清除前仍会确认原始服务，清除后仅在没有冻结租约且检查通过时接受接手的服务，不会再次送出清除请求。
+
+</details>
+
+<details>
+<summary>English</summary>
+
+Directory fingerprints can warn of changes but cannot prove integrity.
+
+Fingerprints compare filenames, directory structure and file metadata without reading every file in full. A same-size overwrite within a single filesystem timestamp interval may leave the timestamp unchanged, especially on external storage. Close the app first when consistency is essential. External data follows tar’s `Backup_*` exclusion at every directory depth. A service handoff during archiving without freezing does not trigger retransmission. Before clearing data during restore, SpeedBackup verifies the original service. After clearing, it accepts a replacement service only if no freeze lease remains and checks pass. It never resends the clear request.
+
+</details>
+
 ## AppState metadata bundle
 
 新版 AppState metadata 以備份根目錄的 `app_details_bundle.tar.zst` 為主，不再把遠端逐 App `app_details.json` 作為上傳／遠端下載 的 metadata 同步主路徑。

@@ -2,69 +2,110 @@
 
 [繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
 
-Back up Android apps and data locally or stream them to SMB and WebDAV servers.
+A native Android app for backing up apps and data locally or remotely over SMB and WebDAV.
 
 <p align="center">
  <a href="https://deepwiki.com/YAWAsau/SpeedBackup"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki" /></a>
- <a href="https://github.com/YAWAsau/SpeedBackup/stargazers"><img src="https://img.shields.io/github/stars/YAWAsau/SpeedBackup?label=stars&style=flat-square" /></a>
+ <a href="https://github.com/YAWAsau/SpeedBackup"><img src="https://img.shields.io/github/stars/YAWAsau/SpeedBackup?label=stars&style=flat-square" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup/releases"><img src="https://img.shields.io/github/downloads/YAWAsau/SpeedBackup/total?style=flat-square" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest"><img src="https://img.shields.io/github/v/release/YAWAsau/SpeedBackup?label=release&style=flat-square" /></a>
  <a href="https://choosealicense.com/licenses/gpl-3.0"><img src="https://img.shields.io/github/license/YAWAsau/SpeedBackup?label=License&style=flat-square" /></a>
  <a href="https://t.me/yawasau_script"><img src="https://img.shields.io/badge/Follow-Telegram-blue.svg?logo=telegram&style=flat-square" /></a>
 </p>
 
-[Download v1683](https://github.com/YAWAsau/SpeedBackup/releases/tag/v1683) · [Release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
+<p align="center">
+  <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest">Download the latest release</a> ·
+  <a href="docs/USER_GUIDE.md">User guide</a> ·
+  <a href="docs/FAQ.md">FAQ</a> ·
+  <a href="RELEASE_NOTES.md">Release notes</a> · <a href="CHANGELOG.md">Full changelog</a>
+</p>
+
+## Features
+
+- **Standalone APK and automatic updates** — Launch SpeedBackup from your home screen. The APK includes the Rust backend and Android Dex. The app checks GitHub Releases for updates, verifies signatures and can install updates silently with root access.
+- **Apps, system data and media** — Back up and restore APKs, split APKs, app data, OBB files, call history, SMS, Wi-Fi settings and custom folders in batches. Manage local and remote backups in the app.
+- **App state and safeguards** — Back up and restore SSAIDs, permissions, AppOps and battery policies. The Rust daemon manages freezing for apps with exclusive UIDs. Installation checks use `SettingsProvider`.
+- **Local and remote storage** — Discover devices on your LAN, stream backups and restores over SMB or WebDAV, and schedule backups with conditions.
+- **Skip unchanged items** — SpeedBackup checks versions, sizes and recorded state to decide what needs another backup. It can clean up temporary archives in the background after an interruption.
+- **Three languages and two interface styles** — Choose Traditional Chinese, Simplified Chinese or English. Both Material 3 and Miuix support light and dark themes and custom wallpapers.
+- **Floating progress and task reconnection** — The floating window shows live progress and estimated time remaining. Reconnect to running jobs after leaving the app or reopening it after an update. SpeedBackup automatically archives diagnostic reports when errors occur.
+
+Current version **v1683**. See the [release notes](RELEASE_NOTES.md) or [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest) for new features and fixes.
 
 ## Getting started
 
-You need Android 9 or later, an ARM64 device and root access through Magisk, KernelSU, KernelSU Next or APatch.
+**Requirements include Android 9 or later, an ARM64 device and root access through Magisk, KernelSU, KernelSU Next or APatch.**
 
-1. Install `SpeedBackup-v1683.apk` from [Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest). The source archives are for developers. Users of the legacy script can install the standalone APK directly.
-2. Open the app and grant root access. Choose a destination and select what to back up in Settings.
-3. Start a backup from Features. Check the log and verify your backup before restoring. Restore overwrites selected data, so keep an independent copy.
+1. Download and install `SpeedBackup-v*.apk` from [Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest).
+2. Open SpeedBackup and follow the prompts to grant root access. The main screen opens automatically.
+3. In **Settings → Backup settings**, choose a destination and the items to back up. Save your settings and open **Features** to start a backup or restore.
 
-## What you can back up
+> **Migrating from the legacy script** — Install the standalone APK directly. Keep your original backups and confirm that the new version can read your existing directories before restoring. You can skip the old script’s online update.
 
-- Apps, split APKs, app data, OBB files, custom folders, call history, messages and Wi-Fi settings.
-- App state including permissions, AppOps, SSAID and battery policies, subject to device support and identity checks.
-- Schedule jobs with conditions, skip unchanged items and monitor progress in the background. Reopen the app to reconnect to an active task.
-- Choose English, Traditional Chinese or Simplified Chinese and Material 3 or Miuix. The built-in updater checks release signatures.
+GitHub’s **Source code** archives contain project files. Use the APK to install the app on your phone. For detailed instructions, see the [user guide](docs/USER_GUIDE.md).
 
-## Remote access
+## Remote sign-in and restore
 
-For SMB, a named login fails if the server grants only guest or anonymous access. Leave **both** fields blank for a share that explicitly allows anonymous access. WebDAV needs a Basic or Digest challenge to check a named login. A public directory listing cannot confirm a password.
+- Restoring overwrites selected data. Keep a separate copy first. After restoring SSAIDs, reboot as soon as practical.
+- Verify the device again after changing the remote account, password or address. See [remote sign-in rules](docs/USER_GUIDE.md#remote-auth).
+- A signature mismatch blocks AppState restoration unless key rotation can be verified. See [restore safeguards](docs/ARCHITECTURE.md#restore-guards).
 
-Verify the device again after editing the address, account or password. Remote actions remain blocked until verification succeeds. Test manually before relying on a schedule. Local backups are unaffected.
+## Documentation
 
-## Restore and cleanup
+| Topic | Document |
+|---|---|
+| Backup, restore, remote connections, appearance and updates | [User guide](docs/USER_GUIDE.md) |
+| Advanced settings | [Configuration reference](docs/CONFIGURATION.md) |
+| Common questions, logs and verification coverage | [Troubleshooting](docs/FAQ.md) |
+| Backend responsibilities, data formats and compatibility | [Architecture](docs/ARCHITECTURE.md) |
+| Building from source | [Build guide](BUILDING.md) · [Upstream sources](docs/UPSTREAM_SOURCES.md) |
 
-- Rust calls the Android package manager and retains Binder verification and interruption recovery. App state restoration requires matching signing identities when recorded, including verified key rotation. Shared UIDs can limit which settings are safe to apply.
-- After restoring SSAID, reboot when convenient so Android reloads it. The guard covers verified restores during the current boot and cannot exclude all concurrent system writes.
-- On older kernels, switch keyboards before retrying a restore if the active keyboard cannot be stopped safely. A process restart triggers guard checks. An unconfirmed guard can stop an item.
-- Simulated screen-off monitors volume keys, including external keyboards. Other key events are discarded on older kernels without filter support. Key contents are not logged.
-- Without freezing, directory fingerprints compare paths and metadata only. Same-size writes within one timestamp interval may go unnoticed. Close apps first for consistency. External data excludes `Backup_*` at every depth. A daemon handoff does not replay a clear request.
-- Inspect `.speedbackup-conflict-*` and any `.sb_download_retired-*` path reported with `STAGE_RETAINED`. Remove these only after all jobs and handoffs finish and you have verified the replacement and saved any needed originals. Avoid changing permissions across the backup tree. `STAGE_DEFERRED` indicates cleanup will continue later.
+[Retained files and cleanup](docs/FAQ.md#retained-files) · [Limits without freezing](docs/ARCHITECTURE.md#unfrozen-consistency)
 
-## Documentation and builds
+## Source code and builds
 
-[User guide](docs/USER_GUIDE.md) · [Settings](docs/CONFIGURATION.md) · [FAQ](docs/FAQ.md) · [Architecture](docs/ARCHITECTURE.md) · [Build guide](BUILDING.md) · [Upstream sources](docs/UPSTREAM_SOURCES.md)
+The repository bundles the upstream sources and dependencies required for the APK, Dex and Rust builds. Set up the tools in the [build guide](BUILDING.md), then run `./build.ps1` to build Dex, Rust and the APK in that order. Forks can generate their own signing identity without restoring a separate upstream bundle.
 
-Follow the build guide and run `./build.ps1` to build Dex, Rust and the APK. Forks need their own signing identity. External tools are bundled as executables. The [v1683 release](https://github.com/YAWAsau/SpeedBackup/releases/tag/v1683) includes the modified Samba source, patches and build instructions in `Samba-SpeedBackup-v1683.zip`.
+Required executables remain in `tools/`. The build sources for busybox, zstd and tar are maintained separately. See [upstream sources](docs/UPSTREAM_SOURCES.md).
 
-## Support and credits
+The [complete Android Samba source kit](third_party/samba/README.md) includes upstream archives, build scripts and the [full patch](third_party/samba/speedbackup-samba.patch).
 
-[Issues](https://github.com/YAWAsau/SpeedBackup/issues) · [Telegram](https://t.me/yawasau_script) · QQ 976613477 · [Coolapk](http://www.coolapk.com/u/2277637) · [Donate](https://paypal.me/YAWAsau?country.x=TW&locale.x=zh_TW)
+## Reporting issues
+
+Include the version, steps to reproduce, screenshots and the `speed_debug` diagnostic archive exported by the app.
+
+- [GitHub Issues](https://github.com/YAWAsau/SpeedBackup/issues)
+- [Telegram channel](https://t.me/yawasau_script)
+- QQ group `976613477`
+- Coolapk [@落葉淒涼TEL](http://www.coolapk.com/u/2277637)
+
+## Acknowledgments
+
+Thank you to everyone who contributed code, ideas, testing and documentation.
+
+<details>
+<summary>Contributors and their work</summary>
+
+Open **About → Acknowledgments** in the app to see avatars and contributions. Descriptions follow the interface language. Names keep their original spelling.
 
 | Contributor | Contribution |
-|---|---|
+|--------|----------|
 | [kmou424](https://github.com/kmou424)(臭批老k) | Verification design |
 | skkk-10p | Early static native builds |
-| 雨季少年 | Early Samba builds, server support and remote backup design |
+| 雨季少年 | Early Samba builds and server support, and the original idea for remote backups |
 | h1jacker | WebDAV discovery and early builds |
 | [雄氏老方](http://www.coolapk.com/u/665894)(屑老方) | Script update design |
 | [sakuradairong](https://github.com/sakuradairong)(雨季騷年/胖子老陳) | WebDAV and SMB implementation and testing |
-| [XayahSuSuSu](https://github.com/XayahSuSuSu) | SELinux context handling and early Dex support |
+| [XayahSuSuSu](https://github.com/XayahSuSuSu) | Author of DataBackup, contributed SELinux context handling and early Dex support for the script |
 
-Documentation by Petit-Abba and YuKongA. Thanks to everyone who contributed code, testing and ideas.
+`Documentation editors — Petit-Abba, YuKongA`
 
-[GNU GPL v3.0](LICENSE) · [Third-party licenses](docs/OPEN_SOURCE_LICENSES.md)
+</details>
+
+See [open-source licenses](docs/OPEN_SOURCE_LICENSES.md) for third-party components and licensing details.
+
+## Support and licensing
+
+If SpeedBackup helps you, please consider [supporting the project](https://paypal.me/YAWAsau?country.x=TW&locale.x=zh_TW).
+
+SpeedBackup uses the [GNU GPL v3.0](LICENSE). Third-party components retain their own licenses.

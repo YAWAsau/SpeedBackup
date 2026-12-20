@@ -77,6 +77,22 @@ stderr 為 0KB 只代表該輸出檔沒有記錄，不代表所有檢查通過�
 <summary><b>Q6：息屏後備份速度變慢？</b></summary>
 
 備份與恢復期間會自動偽裝息屏，避免真正鎖屏後系統限制 I/O。預設短按電源鍵切換亮屏與息屏。不支援電源鍵切換時，請用音量上鍵亮屏、音量下鍵息屏。也可以在「息屏控制方式」選擇音量鍵。若無法監聽喚醒按鍵，本次會取消偽裝息屏。
+
+亮屏偽裝期間會監看支援音量鍵的輸入裝置，包括外接鍵盤。舊核心若不支援事件過濾，程式會丟棄其他按鍵事件，不記錄按鍵內容。
+
+<details>
+<summary>简体中文</summary>
+
+亮屏伪装期间会监看支持音量键的输入设备，包括外接键盘。旧内核若不支持事件过滤，程序会丢弃其他按键事件，不记录按键内容。
+
+</details>
+
+<details>
+<summary>English</summary>
+
+While simulating screen-off, SpeedBackup monitors input devices with volume keys, including external keyboards. On older kernels without event filtering, it discards other key events without logging keystrokes.
+
+</details>
 </details>
 
 <details>
@@ -137,6 +153,57 @@ stderr 為 0KB 只代表該輸出檔沒有記錄，不代表所有檢查通過�
 
 `stderr.log`、`root_daemon_stderr.log`、`webdav_daemon_stderr.log` 為 0KB 通常是正常現象，代表沒有錯誤輸出。主流程請看診斷包內的 `main.log` 或 App「執行日誌」。
 </details>
+
+<a id="retained-files"></a>
+
+## 保留檔案與手動清理
+
+遇到同名檔案時，請先檢查 `.speedbackup-conflict-*` 的內容。系統刻意保留這些檔案，不會自動刪除。等所有備份、還原與交接結束，確認新檔完整且舊檔已另存後，才可手動移除不再需要的副本。
+
+下載後若診斷出現 `STAGE_RETAINED`，請核對日誌中的路徑。舊版 `.sb_download_retired-*` 可能因權限、擁有者或目錄深度而保留。確認沒有工作使用該目錄且不再需要內容後，才可手動清除該目錄。不要修改整個備份目錄的權限。`STAGE_DEFERRED` 表示已到本次清理上限，下次再繼續。
+
+<details>
+<summary>简体中文</summary>
+
+遇到同名文件时，请先检查 `.speedbackup-conflict-*` 的内容。系统刻意保留这些文件，不会自动删除。等所有备份、还原与交接结束，确认新文件完整且旧文件已另存后，才可手动移除不再需要的副本。
+
+下载后若诊断出现 `STAGE_RETAINED`，请核对日志中的路径。旧版 `.sb_download_retired-*` 可能因权限、拥有者或目录深度而保留。确认没有工作使用该目录且不再需要内容后，才可手动清除该目录。不要修改整个备份目录的权限。`STAGE_DEFERRED` 表示已到本次清理上限，下次再继续。
+
+</details>
+
+<details>
+<summary>English</summary>
+
+When filenames conflict, inspect `.speedbackup-conflict-*` first. SpeedBackup deliberately retains these files and never removes them automatically. Wait for all backups, restores and handoffs to finish. Verify the new file and save the original elsewhere before removing an unneeded copy.
+
+If diagnostics show `STAGE_RETAINED` after a download, check the logged path. Permissions, ownership or directory depth can leave older `.sb_download_retired-*` directories in place. Remove a directory only when no job uses it and you no longer need its contents. Avoid changing permissions across the entire backup tree. `STAGE_DEFERRED` means cleanup reached its limit for this pass and will continue next time.
+
+</details>
+
+<a id="restore-faq"></a>
+
+## 還原後何時重啟？輸入法還原中止怎麼辦？
+
+- 成功還原 SSAID 後，請儘快重啟裝置，讓系統重新載入設定。守護只追蹤本次開機期間成功還原且身分符合的應用。守護寫回前會重新檢查檔案，仍無法與系統的寫入完全互斥。
+- 舊核心還原使用中的輸入法時，若無法確認程序已停止，會停止該應用的還原。可先切換其他輸入法再重試。
+
+<details>
+<summary>简体中文</summary>
+
+- 成功还原 SSAID 后，请尽快重启设备，让系统重新加载设置。守护只追踪本次开机期间成功还原且身份符合的应用。守护写回前会重新检查文件，仍无法与系统的写入完全互斥。
+- 旧内核还原使用中的输入法时，若无法确认进程已停止，会停止该应用的还原。可先切换其他输入法再重试。
+
+</details>
+
+<details>
+<summary>English</summary>
+
+- After restoring SSAIDs, reboot the device as soon as practical so Android reloads the settings. The guard tracks only apps whose identities match and whose SSAIDs were restored successfully during the current boot. It rechecks the file before writing, but Android can still write concurrently.
+- On older kernels, restoration of the active keyboard stops if SpeedBackup cannot confirm that its process has stopped. Switch to another keyboard and retry.
+
+</details>
+
+[套件身分與未凍結模式的限制](ARCHITECTURE.md#restore-guards)
 
 ## 目前核驗範圍
 

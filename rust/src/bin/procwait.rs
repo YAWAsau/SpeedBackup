@@ -375,14 +375,6 @@ impl Drop for ScanWaitStats {
         }
     }
 }
-struct ScanPidFd(i32);
-impl Drop for ScanPidFd {
-    fn drop(&mut self) {
-        unsafe {
-            close(self.0);
-        }
-    }
-}
 fn scan_wait_until(pids: &str, deadline: Instant, stats: &mut ScanWaitStats) {
     let mut owned = Vec::new();
     for pid in pids
@@ -390,10 +382,11 @@ fn scan_wait_until(pids: &str, deadline: Instant, stats: &mut ScanWaitStats) {
         .filter_map(|s| s.parse::<i32>().ok())
         .filter(|p| *p > 0)
     {
-        let fd = unsafe { syscall(SYS_PIDFD_OPEN, pid, 0) } as i32;
-        if fd >= 0 {
-            owned.push(ScanPidFd(fd));
-            stats.pidfds += 1;
+        if let Some(fd) = speedbackup_native_rs::ExitEvent::open(pid) {
+            if !fd.is_hint() {
+                stats.pidfds += 1;
+            }
+            owned.push(fd);
         } else if errno_now() == ESRCH {
             return;
         } // Re-scan now, never infer empty.
@@ -401,7 +394,7 @@ fn scan_wait_until(pids: &str, deadline: Instant, stats: &mut ScanWaitStats) {
     let mut fds: Vec<PollFd> = owned
         .iter()
         .map(|f| PollFd {
-            fd: f.0,
+            fd: std::os::fd::AsRawFd::as_raw_fd(f),
             events: POLLIN,
             revents: 0,
         })

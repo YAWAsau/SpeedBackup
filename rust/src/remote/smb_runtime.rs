@@ -85,18 +85,23 @@ pub(super) fn config(files: &str) -> io::Result<String> {
     save(&path, &content)?;
     Ok(path.display().to_string())
 }
-pub(super) fn auth(path: &str, user: &str, password: &str) -> io::Result<String> {
-    if user.contains(['\r', '\n']) || password.contains(['\r', '\n']) {
-        return Err(io::Error::other("invalid credentials"));
+// Only an explicitly empty pair may select anonymous access.
+pub(super) fn auth_material(user: &str, password: &str) -> io::Result<Option<String>> {
+    if user.is_empty() && password.is_empty() {
+        return Ok(None);
     }
     let name = user.trim();
-    if name.is_empty() {
-        return Ok("-N".into());
+    if name.is_empty() || user.chars().chain(password.chars()).any(char::is_control) {
+        return Err(io::Error::other("invalid credentials"));
     }
-    save(
-        Path::new(path),
-        &format!("username = {name}\npassword = {password}\n"),
-    )?;
+    Ok(Some(format!("username = {name}\npassword = {password}\n")))
+}
+
+pub(super) fn auth(path: &str, user: &str, password: &str) -> io::Result<String> {
+    let Some(material) = auth_material(user, password)? else {
+        return Ok("-N".into());
+    };
+    save(Path::new(path), &material)?;
     Ok(format!("-A {path}"))
 }
 fn credentials(path: &str) -> io::Result<String> {
@@ -259,7 +264,11 @@ mod tests {
     fn auth_is_private() -> io::Result<()> {
         let p = env::temp_dir().join(format!("sb-auth-test-{}", std::process::id()));
         let path = p.to_string_lossy();
-        assert_eq!(auth(&path, "  ", "")?, "-N");
+        assert_eq!(auth(&path, "", "")?, "-N");
+        for user in ["", "  "] {
+            assert!(auth(&path, user, "secret").is_err());
+        }
+        assert!(auth(&path, "  ", "").is_err());
         assert!(auth(&path, "user", "p\nusername=guest").is_err());
         auth(&path, " user ", "")?;
         assert_eq!(fs::metadata(&p)?.mode() & 0o777, 0o600);

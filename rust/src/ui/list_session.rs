@@ -270,7 +270,7 @@ pub(super) fn generate(j: &Session, args: &[String]) -> Result {
     commit(dest, before.as_deref(), &contents)?;
     prescan::align_generated(dest)?;
     if merged.quantity > 0 {
-        ui_raw("", &format!("{}{target}", tr("輸出包名結束 請查看")))?
+        ui_raw("", &format!("{} {target}", tr("輸出包名結束 請查看")))?
     }
     Ok(())
 }

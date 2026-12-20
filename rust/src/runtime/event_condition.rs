@@ -190,7 +190,7 @@ pub fn pid_exit_event(pid: i32, timeout: Duration, boottime: bool) -> i32 {
     if pid <= 1 {
         return 2;
     }
-    let Some(fd) = exit_fd(pid) else {
+    let Some(fd) = crate::ExitEvent::open(pid) else {
         return if identity(pid).is_none() { 0 } else { 125 };
     };
     #[repr(C)]
@@ -254,7 +254,11 @@ pub fn pid_exit_event(pid: i32, timeout: Duration, boottime: bool) -> i32 {
         };
         if rc > 0 {
             return if p[0].revents & (POLLIN | POLLHUP) != 0 {
-                0
+                if fd.is_hint() && identity(pid).is_some() {
+                    125
+                } else {
+                    0
+                }
             } else if p[1].revents & POLLIN != 0 {
                 124
             } else {
@@ -279,7 +283,11 @@ pub fn path_pid(path: &Path, condition: &str, pid: i32, expected: &str, timeout:
         return 2;
     }
     let mut wake = PathWake::new(&[path]);
-    let process = if pid > 1 { exit_fd(pid) } else { None };
+    let process = if pid > 1 {
+        crate::ExitEvent::open(pid)
+    } else {
+        None
+    };
     let deadline = Instant::now() + timeout;
     loop {
         // Register first, check second: an event between check and wait stays queued.
@@ -301,7 +309,11 @@ pub fn path_pid(path: &Path, condition: &str, pid: i32, expected: &str, timeout:
                 revents: 0,
             };
             if unsafe { crate::poll(&mut p, 1, 0) } > 0 && p.revents & (POLLIN | POLLHUP) != 0 {
-                return 3;
+                return if fd.is_hint() && identity(pid).as_deref() == Some(expected) {
+                    125
+                } else {
+                    3
+                };
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -374,6 +386,28 @@ mod tests {
             124
         );
         fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn live_exit_event_is_quiet_then_preserves_child_status() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/system/bin/sh").args(["-c","read answer; exit 37"])
+            .stdin(Stdio::piped()).spawn().unwrap();
+        let mut input=child.stdin.take().unwrap();
+        let Some(event)=crate::ExitEvent::open(child.id() as i32) else {
+            drop(input);
+            child.wait().unwrap();
+            return; // Both observers may be restricted on a vendor kernel.
+        };
+        let mut p=PollFd { fd:event.as_raw_fd(), events:POLLIN, revents:0 };
+        let early=unsafe { crate::poll(&mut p,1,30) };
+        input.write_all(b"go\n").unwrap();
+        let wake=unsafe { crate::poll(&mut p,1,2000) };
+        assert_eq!(child.wait().unwrap().code(),Some(37));
+        assert_eq!(early,0);
+        assert_eq!(wake,1);
+        assert_ne!(p.revents & (POLLIN|POLLHUP),0);
+        eprintln!("exit_event perf={} revents={}",event.is_hint(),p.revents);
     }
     #[test]
     fn owner_exit_and_identity_mismatch_never_report_ready() {

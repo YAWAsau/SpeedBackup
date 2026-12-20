@@ -102,7 +102,7 @@ impl Report {
             tr("階段："),
             self.stage,
             tr("。原因："),
-            reason,
+            reason.trim_end_matches(['。', '.']),
             tr("。退出碼："),
             tr("。尚未開始備份或恢復。")
         );
@@ -181,6 +181,8 @@ impl Drop for Report {
             "state",
             "ui.log",
             "approved",
+            "rescue-offers",
+            "rescue-approved",
             "extras",
             "failure",
             "failure-result",

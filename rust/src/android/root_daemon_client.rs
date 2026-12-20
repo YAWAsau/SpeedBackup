@@ -16,7 +16,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -46,6 +46,14 @@ fn replay_allowed(cmd: &str, args: &[String]) -> bool {
 }
 
 fn parse(reader: &mut impl Read) -> io::Result<Reply> {
+    let reply = parse_frame(reader)?;
+    if reader.read(&mut [0])? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(reply)
+}
+
+fn parse_frame(reader: &mut impl Read) -> io::Result<Reply> {
     let bad = || io::Error::from(io::ErrorKind::InvalidData);
     let header = read_header_line(reader)?;
     let header = std::str::from_utf8(&header).map_err(|_| bad())?;
@@ -79,13 +87,138 @@ fn parse(reader: &mut impl Read) -> io::Result<Reply> {
     body.try_reserve_exact(len).map_err(|_| bad())?;
     body.resize(len, 0);
     reader.read_exact(&mut body)?;
-    if reader.read(&mut [0])? != 0 {
-        return Err(bad());
-    }
     Ok(Reply {
         code,
         name: name.into(),
         body,
+    })
+}
+
+// Each exchange owns the socket until a complete, valid reply. Any early
+// return drops it. Only a subsequent independent operation can connect again.
+pub(crate) fn facts(
+    slot: &mut Option<std::os::unix::net::UnixStream>,
+    args: &[String],
+    open: impl FnOnce() -> io::Result<std::os::unix::net::UnixStream>,
+) -> io::Result<String> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let body = args.join("\n");
+    if body.is_empty() || body.len() > 131072 || args.iter().any(|s| s.contains('\n')) {
+        return Err(invalid());
+    }
+    let conn = match slot.take() {
+        Some(conn) => conn,
+        None => {
+            let mut conn = open()?;
+            conn.set_write_timeout(Some(Duration::from_secs(2)))?;
+            conn.write_all(b"guard-facts-stream-v1\n")?;
+            let mut reader = DeadlineReader {
+                conn,
+                deadline: Instant::now() + Duration::from_secs(2),
+            };
+            let mut ack = [0; 3];
+            reader.read_exact(&mut ack)?;
+            if &ack != b"OK\n" {
+                return Err(invalid());
+            }
+            reader
+                .conn
+                .set_write_timeout(Some(Duration::from_secs(60)))?;
+            reader.conn
+        }
+    };
+    let mut reader = DeadlineReader {
+        conn,
+        deadline: Instant::now() + Duration::from_secs(60),
+    };
+    let mut request = Vec::with_capacity(4 + body.len());
+    request.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    request.extend_from_slice(body.as_bytes());
+    reader.conn.write_all(&request)?;
+    let mut header = [0; 5];
+    reader.read_exact(&mut header)?;
+    let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+    if !(1..=4194305).contains(&size) || header[4] > 1 {
+        return Err(invalid());
+    }
+    let mut data = vec![0; size - 1];
+    reader.read_exact(&mut data)?;
+    let reply = String::from_utf8(data).map_err(|_| invalid())?;
+    *slot = Some(reader.conn);
+    if header[4] == 0 {
+        Ok(reply)
+    } else {
+        Err(invalid())
+    }
+}
+
+#[test]
+fn facts_stream_reuses_then_discards_without_replaying_mutation() {
+    use std::os::unix::net::UnixStream;
+    fn server(ops: &'static [&'static str]) -> (UnixStream, std::thread::JoinHandle<()>) {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut hello = [0; b"guard-facts-stream-v1\n".len()];
+            peer.read_exact(&mut hello).unwrap();
+            assert_eq!(&hello, b"guard-facts-stream-v1\n");
+            peer.write_all(b"OK\n").unwrap();
+            for op in ops {
+                let mut n = [0; 4];
+                peer.read_exact(&mut n).unwrap();
+                let mut buf = vec![0; u32::from_be_bytes(n) as usize];
+                peer.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, op.as_bytes());
+                if *op == "netStop" {
+                    peer.write_all(b"\0\0\0\x03\0o").unwrap();
+                    return;
+                }
+                peer.write_all(b"\0\0\0\x03\0ok").unwrap();
+            }
+        });
+        (client, handle)
+    }
+    let mut slot = None;
+    let (client, worker) = server(&["audio", "identity", "netStop"]);
+    assert_eq!(
+        facts(&mut slot, &["audio".into()], || Ok(client)).unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        facts(&mut slot, &["identity".into()], || panic!("reconnected")).unwrap(),
+        "ok"
+    );
+    assert!(facts(&mut slot, &["netStop".into()], || panic!("replayed")).is_err());
+    assert!(slot.is_none());
+    worker.join().unwrap();
+    let (client, worker) = server(&["verify"]);
+    assert_eq!(
+        facts(&mut slot, &["verify".into()], || Ok(client)).unwrap(),
+        "ok"
+    );
+    worker.join().unwrap();
+}
+
+fn guard_call(socket: &str, op: &str, args: &[String]) -> Result<Reply, i32> {
+    let body = crate::cgfreezer::coordinator::call(socket, op, args).map_err(|_| 74)?;
+    let expected = match op {
+        "lifecycle" => "guard-lifecycle",
+        "cgroupFreezeStart" => "cgroup-start",
+        "cgroupFreezeStop" => "cgroup-stop",
+        "cgroupFreezeRefreshPrimary" => "cgroup-refresh",
+        "cgroupFreezeRestorePackage" => "cgroup-restore-package",
+        "cgroupFreezeCleanupStale" => "cgroup-cleanup",
+        "cgroupFreezeDaemonEnsure" => "cgroup-daemon-ensure",
+        _ => return Err(74),
+    };
+    let valid = |state| crate::speedscan::guard_result(&body, expected, state).is_ok();
+    let failed = valid("failed");
+    if !failed && !valid("ok") && !valid("skipped") {
+        return Err(74);
+    }
+    Ok(Reply {
+        code: u8::from(failed),
+        name: if failed { "FAIL" } else { "OK" }.to_string(),
+        body: body.into_bytes(),
     })
 }
 
@@ -109,25 +242,32 @@ impl Client<'_> {
         {
             return Err(2);
         }
-        let header = root_args_request(
-            "hiddenapi",
-            "guardLifecycleInline",
-            &[
-                dir.to_owned(),
-                properties
-                    .strip_suffix('\n')
-                    .unwrap_or(properties)
-                    .to_owned(),
-            ],
-        )?;
-        let deadline = Instant::now() + Duration::from_secs(300);
-        let conn = connect_unix_socket_timeout(self.socket, Some(Duration::from_secs(6)))
-            .trace("ipc.connect", "RootDaemon")
+        // Only a pre-submission connect failure may enter dead-owner recovery.
+        let peer = connect_unix_socket_timeout(self.socket, Some(Duration::from_secs(2)))
             .map_err(|_| 125)?;
-        if crate::cgfreezer::root_peer_pid(conn.as_raw_fd()).is_none() {
-            return Err(74);
+        // 125 is only for the initial connect. Bind the native request to
+        // this live owner even if its socket is replaced before dispatch.
+        let pid = crate::cgfreezer::root_peer_pid(peer.as_raw_fd()).ok_or(74)?;
+        let generation = birth(pid as u32).ok_or(74)?;
+        guard_call(
+            self.socket,
+            "lifecycle",
+            &[
+                dir.into(),
+                properties.into(),
+                pid.to_string(),
+                generation.to_string(),
+            ],
+        )
+    }
+    pub(crate) fn scope_args(&self, cmd: &str, args: &[String]) -> Result<Reply, i32> {
+        if args
+            .iter()
+            .any(|a| a.is_empty() || a.contains(['\r', '\n', '\0']))
+        {
+            return Err(2);
         }
-        Self::exchange_on(conn, deadline, &header, &[]).map_err(|_| 74)
+        guard_call(self.socket, cmd, args)
     }
     fn exchange_on(
         mut conn: std::os::unix::net::UnixStream,
@@ -182,9 +322,31 @@ impl Client<'_> {
         }
         Ok(reply)
     }
+    // Keep discovery leases off the bulk RPC timeout. A late acquire can
+    // still be released by the worker after the caller's 500 ms wait expires.
+    pub(crate) fn multicast(&self, token: Option<String>) -> Result<Reply, i32> {
+        use std::os::fd::AsRawFd;
+        let header = match token {
+            None => root_args_request("hiddenapi", "multicastAcquire", &[])?,
+            Some(id) if !id.is_empty() => {
+                root_args_request("hiddenapi", "multicastRelease", &[id])?
+            }
+            _ => return Err(2),
+        };
+        let deadline = Instant::now() + Duration::from_millis(900);
+        let conn = connect_unix_socket_timeout(self.socket, Some(Duration::from_millis(200)))
+            .map_err(|_| 125)?;
+        if crate::cgfreezer::root_peer_pid(conn.as_raw_fd()).is_none() {
+            return Err(125);
+        }
+        Self::exchange_on(conn, deadline, &header, &[])
+    }
     pub(crate) fn args(&self, ns: &str, cmd: &str, args: &[String]) -> Result<Reply, i32> {
         if args.iter().any(String::is_empty) {
             return Err(2);
+        }
+        if ns == "hiddenapi" && cmd.starts_with("cgroupFreeze") {
+            return self.scope_args(cmd, args);
         }
         self.exchange(&root_args_request(ns, cmd, args)?, &[])
     }
@@ -204,11 +366,64 @@ pub(crate) fn current_user() -> String {
     std::env::var("SB_ROOT_USER").unwrap_or_else(|_| "0".into())
 }
 
+pub(crate) fn power_key_hint(task: &str) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(socket) = std::env::var("SB_ROOT_SOCKET") else {
+        return false;
+    };
+    let Ok(header) = root_args_request(
+        "hiddenapi",
+        "powerKeyHint",
+        &[task.to_owned(), current_user()],
+    ) else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_millis(900);
+    let Ok(conn) = connect_unix_socket_timeout(&socket, Some(Duration::from_millis(200))) else {
+        return false;
+    };
+    crate::cgfreezer::root_peer_pid(conn.as_raw_fd()).is_some()
+        && Client::exchange_on(conn, deadline, &header, &[]).is_ok_and(|r| r.code == 0)
+}
+
+#[test]
+#[ignore = "requires isolated Android RootDaemon, posts one temporary notification"]
+fn power_hint_daemon_delivery() {
+    assert!(power_key_hint("generic"));
+}
+
 pub(crate) fn display_power(mode: &str) -> io::Result<u8> {
+    let Ok(socket) = std::env::var("SB_ROOT_SOCKET") else {
+        return Ok(125);
+    };
+    display_power_at(&socket, mode)
+}
+
+pub(crate) fn display_power_at(socket: &str, mode: &str) -> io::Result<u8> {
+    display_exchange(socket, mode, Duration::from_millis(900))
+}
+
+// Only the watcher forwards input independently while a display reply is pending.
+pub(crate) fn display_toggle(mode: &str) -> io::Result<u8> {
     let socket = std::env::var("SB_ROOT_SOCKET").map_err(io::Error::other)?;
-    Ok(Client { socket: &socket }
-        .args("hiddenapi", "setDisplayPowerMode", &[mode.to_owned()])
-        .map_or(125, |r| r.code))
+    display_exchange(&socket, mode, Duration::from_millis(3500))
+}
+
+fn display_exchange(socket: &str, mode: &str, budget: Duration) -> io::Result<u8> {
+    use std::os::fd::AsRawFd;
+    let header = root_args_request("hiddenapi", "setDisplayPowerMode", &[mode.to_owned()])
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    let deadline = Instant::now() + budget;
+    let Ok(conn) = connect_unix_socket_timeout(&socket, Some(Duration::from_millis(200))) else {
+        return Ok(125);
+    };
+    if crate::cgfreezer::root_peer_pid(conn.as_raw_fd()).is_none() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // A lost reply may mean the operation was already applied. Do not replay OFF.
+    Client::exchange_on(conn, deadline, &header, &[])
+        .map(|r| r.code)
+        .map_err(|_| io::ErrorKind::TimedOut.into())
 }
 
 pub(crate) fn hidden(command: &str, params: &[&str], out: &Path) -> io::Result<u8> {
@@ -297,6 +512,12 @@ pub(crate) fn stop_freezer(
 }
 
 #[test]
+fn guard_reply_requires_complete_frame() {
+    assert!(parse(&mut b"RESULT 0 OK\n2\nok!".as_slice()).is_err());
+    assert!(parse(&mut b"RESULT 0 OK\n2\no".as_slice()).is_err());
+}
+
+#[test]
 fn lost_guard_receipt_does_not_authorize_cold_replay() -> io::Result<()> {
     let path = std::env::temp_dir().join(format!("guard-{}.sock", std::process::id()));
     let socket = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
@@ -311,12 +532,7 @@ fn lost_guard_receipt_does_not_authorize_cold_replay() -> io::Result<()> {
             let (mut peer, _) = listener.accept()?;
             let mut request = Vec::new();
             peer.read_to_end(&mut request)?;
-            if !request.is_empty() {
-                assert_eq!(
-                    request,
-                    b"hiddenapi\nguardLifecycleInline\n1\n16\n/fixture\nuser=0\n"
-                )
-            }
+            assert!(request.is_empty());
             Ok(())
         });
         assert!(matches!(
@@ -359,7 +575,7 @@ fn freezer_control_rejects_oversize_frames_before_connect() {
     );
 }
 
-fn checked_control(
+pub(crate) fn checked_control(
     socket: &str,
     command: &str,
     mut output: impl Write,
@@ -693,7 +909,7 @@ pub(crate) fn start(args: &[String], configure: impl FnOnce(&mut Command)) -> Re
     let mut command = Command::new(app);
     command
         .args([base.as_str(), CLASS, "daemonunix", socket, "1800", owner])
-        .stdin(Stdio::null())
+        .stdin(speedbackup_native_rs::daemon_owner_input(owner))
         .stdout(stdout)
         .stderr(stderr);
     configure(&mut command);

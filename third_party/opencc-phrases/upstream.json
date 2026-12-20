@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/BYVoid/OpenCC",
-  "commit": "4a864b33bb70ebd3254a05e332e8a8c64d3895b5",
+  "commit": "d2d21fda6606efb7b39bcc0225a8d2e567836651",
   "license": "Apache-2.0",
   "files": {
     "CJK_Compatibility_Ideographs.txt": "e9623acec48d384f99d37d2760bd14a00b6d0cddad7707290dbb0b8c97a2904a",
@@ -11,8 +11,8 @@
     "scripts/extract_tofu_risk.py": "da82c04b3db65901f845f8ea41e9b675d34d24f33d9623da5edc85901f78d0f4",
     "scripts/generate_st_phrases_from_regional_phrases.py": "94b214bec33ae0034e303a2d009f690649962c133ef39411999f2ce271fa9b32",
     "scripts/reverse.py": "2f1cdfff49f3af85e9f1f88fa92be936b21e83ac3ec72d0ffca214b49630bec9",
-    "STCharacters.txt": "a0ca1601c70648cf48b33c3c6210ccbecc5c7eead4b4c3daf76587ba2c03582b",
-    "STPhrases.txt": "0a429c3c4cdba6d7a6fb773f20dca4d53c167c7d019bea05e14b5d24a22dea61",
+    "STCharacters.txt": "12db6e837e7c68a3055360aa7cb49e80e23e0ea4704fdce78a7ccda3730b4016",
+    "STPhrases.txt": "bc9a3b950bb5a272134f35f6989dae9e62c322373cceab36bdf470bed248f050",
     "STPhrases_GeneratedFromRegionalPhrases.txt": "b73cb8ed11d2dfbddc1978904bf930f85d695d034ad899893293a7c7b8754b41",
     "t2s.json": "96fe5cc374a80ccc49e3370006cce3aefe4af955868ae0b14fb3079ec695be4f",
     "TSCharacters.txt": "9ff46a7d30e5765375eb13d33f2b03a34d298913caf2b120380679f33ae1642d",

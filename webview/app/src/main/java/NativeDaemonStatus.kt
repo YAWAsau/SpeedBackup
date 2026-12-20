@@ -54,7 +54,7 @@ internal fun nativeDaemonStatusNodes(controls:NativeControls,health:JSONObject,m
                 else->"無法確認"
             }
             val details=mutableListOf<String>()
-            if(name=="RootDaemon")details+="整合 Hidden API、AppState、通知與程序觀察"
+            if(name=="RootDaemon")details+="整合 Hidden API、AppState、通知、Guard 保護與排程輔助"
             if(state=="ready")row?.optInt("pid",0)?.takeIf{it>1}?.let{details+="PID $it"}
             if(monitorAvailable&&state=="ready"&&row?.optString("verification")=="handshake"){
                 val ms=row.optDouble("handshakeRttMs",Double.NaN)

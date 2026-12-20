@@ -247,13 +247,13 @@ pub(super) fn run(args: &[String]) -> i32 {
     let Ok(mut watcher) = watcher else {
         return finish(&mut child);
     };
-    let Ok(pidfd) = speedbackup_native_rs::pidfd_open(child.id() as i32) else {
+    let event = crate::speedscan::command_lifecycle::ExitWait::owned(child.id());
+    let Some(fd) = event.fd() else {
         return finish(&mut child);
     };
-    let pidfd = unsafe { File::from_raw_fd(pidfd) };
     let mut fds = [
         PollFd {
-            fd: pidfd.as_raw_fd(),
+            fd,
             events: 1,
             revents: 0,
         },

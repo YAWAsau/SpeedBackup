@@ -294,6 +294,21 @@ fn compact(s: &V) -> Result<V, String> {
         };
         o.put(k, converted);
     }
+    // Keep only signing identity, not version-specific install diagnostics.
+    if let Some(hash) = s.get("installDiagnostics").and_then(|v| v.get("signingSha256")) {
+        let mut identity = obj();
+        identity.put("signingSha256", hash.clone());
+        if let Some(flag) = s.get("installDiagnostics").and_then(|v| v.get("multipleSigners")) {
+            identity.put("multipleSigners", flag.clone());
+        }
+        o.put("installDiagnostics", identity);
+    }
+    // alt() treats false as absent. A recorded widget revocation must survive.
+    for key in ["meteredBackgroundPolicy", "bindAppWidget"] {
+        if let Some(value) = s.get(key) {
+            o.put(key, value.clone());
+        }
+    }
     o.put("ssaid", alt(s, "ssaid", atom("null")));
     Ok(o)
 }
@@ -822,6 +837,71 @@ struct StateChange {
     missing: bool,
     document: Option<V>,
 }
+// Never attach an older backup's identity to an unrelated signing key during
+// metadata refresh. Only a complete new backup can replace an unrelated app.
+fn check_refresh_identity(entry: &V, current: &V) -> Result<(), String> {
+    fn signer(state: &V) -> Option<&str> {
+        state.get("installDiagnostics")?.get("signingSha256")?.text()
+            .filter(|s| !s.is_empty() && *s != "null")
+    }
+    let Some(old) = entry.get("app_state").and_then(signer) else { return Ok(()) };
+    let now = signer(current).ok_or("missing snapshot signing identity")?;
+    fn valid_chain(chain: &str) -> bool {
+        chain.split(',').all(|hash| hash.len() == 64 &&
+            hash.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+    }
+    if !valid_chain(old) || !valid_chain(now) {
+        return Err("invalid metadata signing identity".into());
+    }
+    if old == now { return Ok(()); }
+    match current.get("installDiagnostics").and_then(|v| v.get("multipleSigners")) {
+        Some(V::Atom(flag)) if flag == "false" => {
+            if now.strip_prefix(old).is_some_and(|tail| tail.starts_with(','))
+                || (!old.contains(',') && now.split(',').any(|key| key == old)) {
+                return Ok(());
+            }
+        }
+        Some(V::Atom(flag)) if flag == "true" => {
+            let mut before: Vec<_> = old.split(',').collect();
+            let mut after: Vec<_> = now.split(',').collect();
+            before.sort_unstable();
+            after.sort_unstable();
+            if before == after { return Ok(()); }
+        }
+        _ => {}
+    }
+    Err("metadata refresh signing identity mismatch".into())
+}
+
+#[test]
+fn policy_compaction_retains_false_null_and_identity() {
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let row = parse(&r#"{"meteredBackgroundPolicy":"allow","bindAppWidget":false,"installDiagnostics":{"signingSha256":"HASH","multipleSigners":false,"versionCode":1}}"#.replace("HASH", &a)).unwrap();
+    let saved = compact(&row).unwrap();
+    let stored = parse(&saved.emit(false, 0)).unwrap();
+    assert_eq!(stored.get("bindAppWidget").unwrap().emit(false, 0), "false");
+    assert_eq!(stored.get("meteredBackgroundPolicy").unwrap().text(), Some("allow"));
+    let diag = stored.get("installDiagnostics").unwrap();
+    assert_eq!(diag.get("signingSha256").and_then(V::text), Some(a.as_str()));
+    assert_eq!(diag.get("multipleSigners").unwrap().emit(false, 0), "false");
+    assert!(diag.get("versionCode").is_none());
+    let mut entry = obj();
+    entry.put("app_state", stored);
+    assert!(check_refresh_identity(&entry, &row).is_ok());
+    assert!(check_refresh_identity(&entry, &obj()).is_err());
+    for flag in ["true", "false"] {
+        for next in [&b[..], "bad", "", &"Z".repeat(64)] {
+            let current = parse(&r#"{"installDiagnostics":{"signingSha256":"HASH","multipleSigners":FLAG}}"#
+                .replace("HASH", &format!("{a},{next}")).replace("FLAG", flag)).unwrap();
+            assert_eq!(check_refresh_identity(&entry, &current).is_ok(), flag == "false" && next == b);
+        }
+    }
+    let missing = compact(&parse(r#"{"bindAppWidget":null}"#).unwrap()).unwrap();
+    assert!(missing.get("meteredBackgroundPolicy").is_none());
+    assert_eq!(missing.get("bindAppWidget").unwrap().emit(false, 0), "null");
+}
+
 fn state_change(old: &V, entry: &str, state: &V) -> Result<StateChange, String> {
     require_complete_state(state)?;
     let empty = obj();
@@ -844,6 +924,9 @@ fn state_change(old: &V, entry: &str, state: &V) -> Result<StateChange, String> 
                 .map(|s| alt(s, key, atom("null")))
                 .filter(V::truth)
                 .unwrap_or_else(|| alt(oe, legacy, atom("null")));
+            if key == "ssaid" && check_refresh_identity(oe, state).is_err() {
+                continue;
+            }
             if !valid(&alt(&merged, key, atom("null"))) && valid(&oldval) {
                 merged.put(key, oldval)
             }
@@ -1313,6 +1396,7 @@ fn refresh(old: &V, entry: &str, pkg: &str, state: &V) -> Result<V, String> {
     }
     let mut e = pick(oe, REFRESH, true);
     let mut s = compact(state)?;
+    check_refresh_identity(oe, state)?;
     let prev = oe
         .get("app_state")
         .map(|x| alt(x, "ssaid", atom("null")))

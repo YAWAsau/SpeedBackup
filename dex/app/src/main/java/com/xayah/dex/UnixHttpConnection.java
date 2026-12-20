@@ -22,8 +22,13 @@ public final class UnixHttpConnection extends HttpURLConnection {
         super(new URL("http://localhost/")); // Required superclass metadata; never used for transport.
         URI u;
         try{u=URI.create(address);}catch(IllegalArgumentException e){throw new IOException("Invalid Unix endpoint",e);}
-        name=u.getHost();path=u.getRawPath();
-        if(!"unix".equals(u.getScheme())||name==null||!name.matches("sb-ui-[0-9a-f]{64}")||u.getPort()!=-1||u.getRawUserInfo()!=null||u.getRawQuery()!=null||u.getRawFragment()!=null||path==null||!path.matches("/api/[a-z][a-z0-9-]{0,63}"))throw new IOException("Invalid Unix endpoint");
+        name=u.getHost();
+        String query=u.getRawQuery();
+        if(query!=null && (!"/api/schedule-history-log".equals(u.getRawPath()) ||
+                !query.matches("id=[0-9]{13}-[a-fA-F0-9-]{36}&filter=(all|errors)&offset=[0-9]{1,8}&limit=[0-9]{1,4}")))
+            throw new IOException("Invalid history query");
+        path=u.getRawPath()+(query==null?"":"?"+query);
+        if(!"unix".equals(u.getScheme())||name==null||!name.matches("sb-ui-[0-9a-f]{64}")||u.getPort()!=-1||u.getRawUserInfo()!=null||u.getRawFragment()!=null||u.getRawPath()==null||!u.getRawPath().matches("/api/[a-z][a-z0-9-]{0,63}"))throw new IOException("Invalid Unix endpoint");
     }
     @Override public OutputStream getOutputStream()throws IOException {
         if(closed||connected)throw new IOException("Connection already closed or sent");

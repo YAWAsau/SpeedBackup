@@ -341,13 +341,7 @@ fn media(j: &Session, args: &[String], raw: &str, usb: bool) -> Result {
         (root.join("Media"), list)
     };
     let details = folder.join("app_details.json");
-    let _screen = standalone.then(|| {
-        runtime::Screen::start(
-            j.tmp,
-            crate::native_ui::env("setDisplayPowerMode") == "true",
-            false,
-        )
-    });
+    let _screen = standalone.then(|| runtime::Screen::start(j.tmp, false, "backup"));
     let mut previous = 0;
     if !standalone {
         ui("1", "開始備份自定義目錄")?;
@@ -1399,11 +1393,7 @@ impl Run<'_> {
         let release_at = started.elapsed();
         ui_raw(
             "3",
-            &format!(
-                "{text0}{name}{text1}",
-                text0 = tr("正在完成"),
-                text1 = tr("備份收尾...")
-            ),
+            &tr("正在完成 {0} 備份收尾...").replace("{0}", &name),
         )?;
         owner.finish(false)?;
         log(&format!("BACKUP_GUARD_RELEASED pkg={pkg}"))?;
@@ -2760,7 +2750,7 @@ fn data(
                     return ui_raw(
                         "2",
                         &format!(
-                            "{key}{text0}",
+                            "{key} · {text0}",
                             text0 = tr("數據無變化(遠端備份無變化) 跳過備份")
                         ),
                     );
@@ -2808,7 +2798,7 @@ fn data(
             return ui_raw(
                 "2",
                 &format!(
-                    "{key}{text0}",
+                    "{key} · {text0}",
                     text0 = tr("數據無變化 遠端缺檔: 直接上傳本地備份(免重壓)")
                 ),
             );
@@ -2816,7 +2806,7 @@ fn data(
         Decision::Skip => {
             return ui_raw(
                 "2",
-                &format!("{key}{text0}", text0 = tr("數據無發生變化 跳過備份")),
+                &format!("{key} · {text0}", text0 = tr("數據無發生變化 跳過備份")),
             )
         }
         Decision::Pack => {}
@@ -2825,7 +2815,7 @@ fn data(
         ui_raw(
             "2",
             &format!(
-                "{key}{text0}",
+                "{key} · {text0}",
                 text0 = tr("數據無變化但本機無備份檔, 補備份一次")
             ),
         )?;
@@ -2857,7 +2847,7 @@ fn data(
     ui_raw(
         "",
         &format!(
-            "{text0}{key}{text1}",
+            "{text0} {key} {text1}",
             text0 = tr("備份"),
             text1 = tr("數據")
         ),
@@ -3575,7 +3565,6 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         ),
         ("blacklist_mode", env("blacklist_mode"), false),
         ("backup_media", media.clone(), false),
-        ("setDisplayPowerMode", env("setDisplayPowerMode"), false),
         (
             "Background_apps_ignore",
             env("Background_apps_ignore"),
@@ -3747,7 +3736,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         )?;
     }
     let previous = if stream { 0 } else { display::before(root) };
-    let mut screen = runtime::Screen::start(j.tmp, enabled(3), !remote && !stream && n != 0);
+    let mut screen = runtime::Screen::start(j.tmp, !remote && !stream && n != 0, "backup");
     let input = crate::android_settings::InputServices::capture(env("SB_ROOT_SOCKET"), |ime| {
         selected_keyboard(&selection, ime)
     })
@@ -4005,7 +3994,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
             BatchOptions {
                 full: full == "true",
                 exclude: blackmode == "true",
-                protect_active: enabled(4),
+                protect_active: enabled(3),
                 volume,
                 limit: pool,
                 blacklist: &blacklist,

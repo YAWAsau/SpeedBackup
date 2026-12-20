@@ -217,11 +217,11 @@ pub(super) fn stream_summary(args: &[String]) -> Option<String> {
     let title = tr("數據已串流上傳遠端");
     let Some(sent) = bytes(output).filter(|n| *n > 0 && actual == expected) else {
         let amount = format_human_bytes(bytes(source).unwrap_or(0) as f64);
-        return Some(format!("{entry}{title} ({} {amount})", tr("來源目錄大小")));
+        return Some(format!("{entry} · {title} ({} {amount})", tr("來源目錄大小")));
     };
     let out = format_human_bytes(sent as f64);
     let Some(origin) = bytes(input).filter(|n| *n > 0) else {
-        return Some(format!("{entry}{title} ({} {out})", tr("實傳")));
+        return Some(format!("{entry} · {title} ({} {out})", tr("實傳")));
     };
     let input = format_human_bytes(origin as f64);
     let ratio = if compression.eq_ignore_ascii_case("tar") {
@@ -230,10 +230,10 @@ pub(super) fn stream_summary(args: &[String]) -> Option<String> {
         let rate = super::payload_stats::metrics(origin, sent)
             .map(|p| p.0)
             .unwrap_or_else(|_| "-".into());
-        format!("，{}{rate}%", tr("壓縮率"))
+        format!(" · {} {rate}%", tr("壓縮率"))
     };
     Some(format!(
-        "{entry}{title} (input:{input} → output:{out}{ratio})"
+        "{entry} · {title} (input: {input} → output: {out}{ratio})"
     ))
 }
 pub(super) fn local_summary(input: &str, stored: &str, path: &str) -> io::Result<String> {
@@ -247,7 +247,7 @@ pub(super) fn local_summary(input: &str, stored: &str, path: &str) -> io::Result
     };
     let (rate, _) = super::payload_stats::metrics(input, output)?;
     Ok(format!(
-        "{}{rate}% {}{}",
+        "{} {rate}% · {} {}",
         tr("壓縮率"),
         tr("大小"),
         super::shell_helpers::format_human_bytes(output as f64)

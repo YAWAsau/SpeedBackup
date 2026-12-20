@@ -281,6 +281,31 @@ public final class AppListReturn {
         if(se==null||suffix==null||!(se+suffix).matches("[A-Za-z0-9_:=.,-]{1,1024}"))throw new SecurityException("host seinfo");
         return "UI_META\t"+app.uid+"\t"+se+suffix;
     }
+    // Standalone app_process has no AMS ApplicationThread record. Use the
+    // system caller's real Binder identity and only the pinned launcher.
+    static void openPillHost(int uid) throws Exception {
+        if (!pillHost(uid)) return;
+        int user = uid / 100000;
+        Intent intent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .setClassName(PACKAGE, PACKAGE + ".LauncherActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        Object atm = activity();
+        Object result;
+        try {
+            result = call(atm, "startActivityAsUser", null, "root", null, intent, null, null, null, 0, 0, null, null, user);
+        } catch (NoSuchMethodException older) {
+            result = call(atm, "startActivityAsUser", null, "root", intent, null, null, null, 0, 0, null, null, user);
+        }
+        if (!(result instanceof Integer) || (Integer)result < 0 || (Integer)result > 4)
+            throw new IllegalStateException("launcher rejected");
+    }
+
+    static boolean pillHost(int uid) throws Exception {
+        int user = GuardLifecycle.hostUser();
+        if (android.os.Process.myUid() != 0 || uid / 100000 != user
+                || number(call(HiddenApiServices.activity(),"getCurrentUser"),"id",-1) != user) return false;
+        PackageInfo info = installed(user);
+        return trustedLauncherPackage(info) && PACKAGE.equals(info.packageName) && info.applicationInfo.uid == uid;
+    }
     private static boolean trustedLauncherPackage(PackageInfo info) throws Exception {
         if(info==null)return false;
         if(info.signingInfo==null||info.signingInfo.getApkContentsSigners().length!=1)throw new SecurityException("signer");
@@ -753,7 +778,7 @@ public final class AppListReturn {
         finally{process.getInputStream().close();}
     }
     private static boolean returned(String value){return "RETURNED".equals(value)||"ALREADY_ORIGIN".equals(value);}
-    private static ApplicationInfo iconInfo(Object pm, int user, String pkg) throws Exception {
+    static ApplicationInfo iconInfo(Object pm, int user, String pkg) throws Exception {
         ApplicationInfo app;
         try { app=(ApplicationInfo)call(pm,"getApplicationInfo",pkg,0L,user); }
         catch(NoSuchMethodException old){ app=(ApplicationInfo)call(pm,"getApplicationInfo",pkg,0,user); }
@@ -843,7 +868,7 @@ public final class AppListReturn {
     public static void main(String[] args){
         try {
             final long desktopStart=android.os.SystemClock.elapsedRealtime();
-            long metadataAt=0,originAt=0,accessAt=0;
+            long metadataAt=0,originAt=0,accessAt=0,snapshotAt=0,ownerAt=0,pageAt=0;
             DaemonHardening.protectSelf("webview-controller");
             HiddenApiBypassBridge.installExemptionsOnce();
             if(args.length>0&&args[0].equals("--grant-overlay")){
@@ -887,6 +912,7 @@ public final class AppListReturn {
                     if(blocked!=null){System.out.println(blocked);System.exit(65);return;}
                     List<?> current=tasks(atm);if(current.isEmpty())throw new IllegalStateException("terminal absent");
                     Task expected=new Task(current.get(0));
+                    snapshotAt=SystemClock.elapsedRealtime();
                     try {
                         if(parallelOrigin){
                             if(!ownLauncher(expected))throw new SecurityException("desktop foreground");
@@ -909,6 +935,7 @@ public final class AppListReturn {
                         System.err.println("ORIGIN_RETRY "+unavailable.getMessage());
                         ensureOrigin(name,owner,identity,expected);
                     }
+                    ownerAt=SystemClock.elapsedRealtime();
                     blocked=invokerBlock(owner,identity);
                     if(blocked==null)blocked=screenBlock();
                     if(blocked!=null){System.out.println(blocked);System.exit(65);return;}
@@ -974,6 +1001,7 @@ public final class AppListReturn {
                 // checks. Never use a stale URL sampled before controller startup.
                 System.out.println("DESKTOP_TARGET");System.out.flush();
                 url=boundedLine(System.in,256);
+                pageAt=SystemClock.elapsedRealtime();
                 if(!url.matches("unix://sb-ui-[0-9a-f]{64}/#[0-9a-f]{64}"))throw new SecurityException("desktop page");
                 uri=Uri.parse(url);
             }
@@ -1018,10 +1046,15 @@ public final class AppListReturn {
             // A cold desktop opening has no live controller to navigate. Flyme
             // can recreate the previous task's stale intent before delivering
             // SINGLE_TOP. Install the verified Binder as the initial intent.
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|(desktopOrigin
+            // Pie can refocus the launcher after CLEAR_TASK destroys a stopped
+            // MainActivity, leaving its replacement unstarted. For a resident
+            // handoff let the existing validated onNewIntent path rebind it.
+            String consoleUrl=System.getenv("SPEEDBACKUP_CONSOLE_URL");
+            boolean pieRebind=Build.VERSION.SDK_INT==28 && !desktopRequest && consoleUrl!=null;
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|(desktopOrigin && !pieRebind
                     ?Intent.FLAG_ACTIVITY_CLEAR_TASK
                     :Intent.FLAG_ACTIVITY_SINGLE_TOP|Intent.FLAG_ACTIVITY_CLEAR_TOP));
-            Bundle extras=new Bundle();extras.putBinder("session",session);extras.putBoolean("debug","1".equals(System.getenv("SPEEDBACKUP_WEBVIEW_DEBUG")));extras.putBoolean("cancelOnPause","1".equals(System.getenv("SPEEDBACKUP_WEB_CANCEL_ON_PAUSE")));String consoleUrl=System.getenv("SPEEDBACKUP_CONSOLE_URL");
+            Bundle extras=new Bundle();extras.putBinder("session",session);extras.putBoolean("debug","1".equals(System.getenv("SPEEDBACKUP_WEBVIEW_DEBUG")));extras.putBoolean("cancelOnPause","1".equals(System.getenv("SPEEDBACKUP_WEB_CANCEL_ON_PAUSE")));
             // The package for origin.user was verified above. Only this desktop
             // handoff can later resume its existing task through the app icon.
             extras.putBoolean("desktopOrigin",desktopOrigin);
@@ -1047,7 +1080,10 @@ public final class AppListReturn {
                 Bundle answer=context.getContentResolver().call(Uri.parse("content://"+PACKAGE+".desktop"),"launch",null,request);
                 android.util.Log.i("SpeedBackupNative","DESKTOP_TIMING metadataMs="+(metadataAt-desktopStart)
                         +" originMs="+(originAt-metadataAt)+" accessMs="+(accessAt-originAt)
-                        +" handoffMs="+(android.os.SystemClock.elapsedRealtime()-accessAt)+" configured="+configured);
+                        +" handoffMs="+(android.os.SystemClock.elapsedRealtime()-accessAt)+" configured="+configured
+                        +" snapshotMs="+(snapshotAt-metadataAt)+" ownerMs="+(ownerAt-snapshotAt)
+                        +" verifyMs="+(originAt-ownerAt)+" pageMs="+(pageAt-accessAt)
+                        +" dispatchMs="+(SystemClock.elapsedRealtime()-pageAt)+" parallel="+parallelOrigin);
                 if(answer==null||!answer.getBoolean("accepted"))throw new SecurityException("desktop handoff rejected");
             } else {
             Object result;

@@ -1,5 +1,6 @@
 //! Stream tar into zstd. The caller owns destination commit and transfer receipts.
 use super::command_lifecycle::{wait_activity, ExitWait};
+use crate::eventwait::tar_progress::Monitor;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -114,7 +115,7 @@ impl Stage {
         speedbackup_native_rs::check_deployed_tool(std::path::Path::new(cmd.get_program()))?;
         let child = cmd.spawn()?;
         Ok(Self {
-            exit: ExitWait::new(child.id()),
+            exit: ExitWait::owned(child.id()),
             child,
             start,
         })
@@ -194,16 +195,30 @@ pub(super) fn index_stream(
     Ok(())
 }
 fn pair(
+    tar: Command,
+    zstd: Command,
+    perf: &OsString,
+    tt: &OsString,
+    zt: &OsString,
+    limit: Duration,
+) -> io::Result<i32> {
+    pair_monitored(tar, zstd, perf, tt, zt, limit, None)
+}
+fn pair_monitored(
     mut tar: Command,
     mut zstd: Command,
     perf: &OsString,
     tt: &OsString,
     zt: &OsString,
     limit: Duration,
+    mut monitor: Option<Monitor>,
 ) -> io::Result<i32> {
     let start = Instant::now();
     tar.stdout(Stdio::piped());
     let mut producer = Stage::spawn(tar)?;
+    if let Some(m) = monitor.as_mut() {
+        m.attach(producer.child.id());
+    }
     zstd.stdin(
         producer
             .child
@@ -234,10 +249,14 @@ fn pair(
         if start.elapsed() >= limit {
             break 124;
         }
+        if first.is_some() {
+            monitor = None;
+        }
+        let tick = monitor.as_mut().map_or(Duration::MAX, Monitor::next_frame);
         Stage::wait_pair(
             first.is_none().then_some(&producer),
             second.is_none().then_some(&compressor),
-            limit.saturating_sub(start.elapsed()),
+            tick.min(limit.saturating_sub(start.elapsed())),
         )?;
     };
     // Reap both sides before writing diagnostics, even if the receipt volume is full.
@@ -379,28 +398,30 @@ pub(super) fn produce_bound(
     if rest.is_empty() || !(progress == "1" || progress == "0") {
         return Err(io::Error::other("archive mode"));
     }
-    let mut tar = if progress == "1" {
-        let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.args(["eventwait", "tar-progress"]);
+    let mut tar = speedbackup_native_rs::archive_command("tar")?;
+    tar.args(rest).stdin(Stdio::null()).stderr(log.try_clone()?);
+    let mut monitor = if progress == "1" {
         if let Some(binding) = binding {
             if let Some(key) = binding.worker {
-                cmd.env("SPEEDBACKUP_TAR_WORKER", key);
+                tar.env("SPEEDBACKUP_TAR_WORKER", key);
             }
             let worker = binding.worker.is_some()
                 || std::env::var_os("SPEEDBACKUP_TAR_WORKER").is_some_and(|s| !s.is_empty());
-            cmd.env("SPEEDBACKUP_TAR_PROGRESS_KEY", binding.key).env(
+            tar.env("SPEEDBACKUP_TAR_PROGRESS_KEY", binding.key).env(
                 "SPEEDBACKUP_TAR_PROGRESS_ORIGIN",
                 if worker { "" } else { binding.origin },
             );
         }
-        cmd
+        Monitor::prepare(&tar)
     } else {
-        speedbackup_native_rs::archive_command("tar")?
+        None
     };
-    tar.args(rest).stdin(Stdio::null()).stderr(log.try_clone()?);
     if !compressed {
         tar.stdout(out);
         let mut producer = Stage::spawn(tar)?;
+        if let Some(m) = monitor.as_mut() {
+            m.attach(producer.child.id());
+        }
         let start = Instant::now();
         let limit = timeout();
         let code = loop {
@@ -411,7 +432,12 @@ pub(super) fn produce_bound(
                 producer.stop()?;
                 break 124;
             }
-            Stage::wait_pair(Some(&producer), None, limit.saturating_sub(start.elapsed()))?;
+            let tick = monitor.as_mut().map_or(Duration::MAX, Monitor::next_frame);
+            Stage::wait_pair(
+                Some(&producer),
+                None,
+                tick.min(limit.saturating_sub(start.elapsed())),
+            )?;
         };
         producer.receipt("tar", tt, perf, code, ms())?;
         return Ok(code);
@@ -426,7 +452,7 @@ pub(super) fn produce_bound(
     if !debug.is_empty() {
         let _=append(debug,format!("[{}] ZSTD_EFFECTIVE_PARAMS key={} level={} threads={} plannedBytes={} sizeHint={} source=existing-batch-plan\n",hms.to_string_lossy(),key.to_string_lossy(),params.level,params.threads,if planned.is_empty(){"unknown".into()}else{planned.to_string_lossy()},params.hint.map(|n|n.to_string()).unwrap_or_else(||"none".into())));
     }
-    pair(tar, zstd, perf, tt, zt, timeout())
+    pair_monitored(tar, zstd, perf, tt, zt, timeout(), monitor)
 }
 pub fn run(args: &[OsString]) -> i32 {
     if args.len() < 14 || !(args[0] == "0" || args[0] == "1") {

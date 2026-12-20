@@ -165,7 +165,15 @@ impl Session<'_> {
         let conf = env("conf_path");
         let fresh = if !link.health.as_os_str().is_empty() {
             if !remote_health::ready(Path::new(&conf), &link.health) {
-                return fail("自動地址未確認，已停止本次操作");
+                let path = Path::new(&conf);
+                let scheduled = !env("SPEEDBACKUP_SCHEDULE_ID").is_empty();
+                let initial = remote_health::snapshot(path, &link.health);
+                let confirmed = scheduled && remote_health::scheduled_ready(path, &link.health).unwrap_or(false);
+                let _ = log(&format!("REMOTE_READY_GATE scheduled={scheduled} initial={} reason={} confirmed={confirmed}",
+                    initial["status"], initial["reason"]));
+                if !confirmed {
+                    return fail("自動地址未確認，已停止本次操作");
+                }
             }
             None
         } else if link.automatic {
@@ -725,6 +733,7 @@ fn transaction(
     dest: &Path,
     list: &Path,
     parallel: bool,
+    recovery: Option<&serde_json::Value>,
 ) -> Result {
     let raw = read(list)?;
     let items: Vec<_> = raw.lines().filter(|s| !s.is_empty()).collect();
@@ -758,7 +767,16 @@ fn transaction(
         }
         if has_media {
             let path = new.join("Media/app_details.json");
-            if !present(&path) {
+            if let Some(doc) = recovery {
+                let items = j.media_catalog(base, &j.root.join("rescue-check"))?;
+                applist_web::rescue_media::verify(doc, &items, &raw)?;
+                applist_web::rescue_media::verify(
+                    doc,
+                    &applist_web::rescue_media::local(&new.join("Media"))?,
+                    &raw,
+                )?;
+                serde_json::to_writer(fs::File::create_new(&path)?, doc)?;
+            } else if !present(&path) {
                 single(j, &format!("{base}/Media/app_details.json"), &path)?
             }
             exists(&dest.join("Media"))?;
@@ -813,6 +831,7 @@ fn download(
     output: &str,
     selection: &str,
     parallel: bool,
+    recovery: Option<&serde_json::Value>,
 ) -> Result {
     let start = Instant::now();
     ensure(
@@ -840,7 +859,7 @@ fn download(
         "2",
         &format!("{text0}{}", text(&dest)?, text0 = tr("下載到: ")),
     )?;
-    let result = transaction(j, bin, base, &dest, &items, parallel);
+    let result = transaction(j, bin, base, &dest, &items, parallel, recovery);
     let elapsed = start.elapsed().as_secs();
     if result.is_ok() {
         let msg = format!("下載完成: {} 用時{elapsed}秒", text(&dest)?);
@@ -882,8 +901,22 @@ impl Receipts {
     }
     fn put(&mut self, j: &Session, base: &str, rel: &str, file: &str, retry: bool) -> Result {
         guard(j, "upload_webdav_before_put", rel)?;
-        let (rc, http) = dav_job::put(j, &format!("{base}/{rel}"), file, retry)?;
+        let full = format!("{base}/{rel}");
+        let media = if rel == staged_upload::MEDIA_INDEX {
+            let meta = Path::new(file).symlink_metadata()?;
+            ensure(meta.is_file() && meta.len() > 0)?;
+            Some(meta.len())
+        } else {
+            None
+        };
+        let (rc, http) = dav_job::put(j, &full, file, retry)?;
         let pass = rc == 0 && http_ok(&http);
+        if let (true, Some(size)) = (pass, media) {
+            if !j.confirm_media_index(&full, size)? {
+                self.record(file, rel, false, "MEDIA_INDEX_POSTUPLOAD_UNCONFIRMED");
+                return Ok(());
+            }
+        }
         if !pass {
             guard(j, "upload_webdav_put_fail", rel)?;
             dav_reason("0", &http, false)?;
@@ -1061,8 +1094,17 @@ fn upload_smb(
     let script = j.root.join("mkdir");
     if present(&script) {
         guard(j, "upload_smb_before_mkdir", base)?;
-        if !smb_request(j, base, SmbAction::Mkdir(&script, true))?.0 {
+        let (ok, report) = smb_request(j, base, SmbAction::Mkdir(&script, true))?;
+        if !ok {
             guard(j, "upload_smb_mkdir_fail", base)?;
+            if report.lines().any(|line| {
+                line.trim_start()
+                    .starts_with("NT_STATUS_ACCESS_DENIED making remote directory")
+            }) {
+                return fail(
+                    "SMB 建立目錄失敗：伺服器拒絕存取，請檢查共用與目標資料夾的建立及寫入權限",
+                );
+            }
             return fail("SMB 建立目錄失敗");
         }
     }
@@ -2035,7 +2077,7 @@ fn compact(raw: &str) -> String {
         _ => "基本",
     };
     let cleanup = if on("cleanup") { "可清理" } else { "保守" };
-    format!("上傳:{put}；列表:{list}；發布:{publish}；校驗:{verify}；清理:{cleanup}")
+    tr(&format!("上傳:{}；列表:{}；發布:{publish}；校驗:{}；清理:{}", tr(put), tr(list), tr(verify), tr(cleanup)))
 }
 fn profile(p: &DavProfile, force: bool) -> Result {
     let key = p.display_key(&base_url()?)?;
@@ -2486,7 +2528,8 @@ pub(super) fn dav_dirs(j: &Session, timeout: &str, slice: &str, selection: &str)
     let path = j.root.join("progress");
     let mut job = DavJob::dirs(j, &base, &path)?;
     let mut last = None;
-    loop {
+    let step = Duration::from_millis(step as u64);
+    if !job.wait_dirs(&path, limit.saturating_sub(start.elapsed()), step, || {
         if let Ok(raw) = read(&path) {
             let mut values = raw.split_whitespace();
             if let (Some(n), Some(t)) = (values.next(), values.next()) {
@@ -2517,15 +2560,10 @@ pub(super) fn dav_dirs(j: &Session, timeout: &str, slice: &str, selection: &str)
                 }
             }
         }
-        if job.ready()? {
-            break;
-        }
-        let remaining = limit.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            session_code("124")?;
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(step as u64)));
+        Ok(())
+    })? {
+        session_code("124")?;
+        return Err(io::ErrorKind::TimedOut.into());
     }
     ensure(job.finish()?.0 == 0)?;
     let cache = j.tmp.join(".webdav_mkcol_cache");
@@ -2712,9 +2750,11 @@ pub(super) fn verify_sizes(j: &Session, dir: &str) -> Result<bool> {
     .unwrap_or_default();
     log(&format!("WEBDAV_UPLOAD_SIZE_VERIFY rc={rc} {report}"))?;
     if report.ends_with("\tfailed") {
-        for line in fs::read_to_string(&out)?.lines().filter(|l| {
-            l.starts_with("MISSING\t") || l.starts_with("MISMATCH\t")
-        }).take(32) {
+        for line in fs::read_to_string(&out)?
+            .lines()
+            .filter(|l| l.starts_with("MISSING\t") || l.starts_with("MISMATCH\t"))
+            .take(32)
+        {
             let row: Vec<_> = line.split('\t').collect();
             if let [kind, rel, expected, actual] = row.as_slice() {
                 if !rel.chars().any(char::is_control) && expected.parse::<u64>().is_ok() && actual.parse::<i64>().is_ok() {
@@ -2753,6 +2793,7 @@ fn restore_download(j: &Session, params: &[String]) -> Result {
     ensure(relative(base))?;
     let dest = Path::new(output).join(base);
     let original = read(selection)?;
+    let recovery = applist_web::rescue_media::load(j.tmp, selection)?;
     let unchanged = || read(selection).is_ok_and(|s| s == original);
     let changed = || {
         ui("0", "下載清單已變更或無法讀取，已停止還原，請重新選擇")?;
@@ -2766,7 +2807,7 @@ fn restore_download(j: &Session, params: &[String]) -> Result {
     let scope = j.open_resume("restore", &source, &original, true)?;
     let checkpoint =
         |commit| download_checkpoint(&root, Path::new(&scope), &dest, original.as_bytes(), commit);
-    let reusable = if scope.is_empty() {
+    let reusable = if scope.is_empty() || recovery.is_some() {
         false
     } else {
         match checkpoint(false) {
@@ -2788,6 +2829,7 @@ fn restore_download(j: &Session, params: &[String]) -> Result {
             output,
             text(selection)?,
             parallel == "1",
+            recovery.as_ref(),
         );
         finish_watch(j)?;
         result?;
@@ -2847,8 +2889,20 @@ fn inventory(
     out: &mut dyn Write,
     http_out: &mut String,
 ) -> Result {
-    ensure(!rel.is_empty() && clean(rel) && matches!(mode, "list" | "size" | "delete-list"))?;
-    let event = if matches!(mode, "list" | "delete-list") {
+    let comms = mode == "retention";
+    let mode = if comms {
+        ensure(rel == format!("{}/communications", backup_directory()?))?;
+        "list"
+    } else {
+        mode
+    };
+
+    ensure(
+        !rel.is_empty()
+            && clean(rel)
+            && matches!(mode, "list" | "size" | "delete-list" | "media-catalog"),
+    )?;
+    let event = if matches!(mode, "list" | "delete-list" | "media-catalog") {
         "remote_list_files"
     } else {
         "remote_dir_size"
@@ -2857,7 +2911,7 @@ fn inventory(
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     };
-    if matches!(mode, "list" | "delete-list") {
+    if matches!(mode, "list" | "delete-list" | "media-catalog") {
         remove(".remote_smb_last_list_ok")?;
         remove(".remote_webdav_last_list_ok")?;
     }
@@ -2927,11 +2981,12 @@ fn inventory(
     }
     ensure(j.protocol == "webdav")?;
     let started = Instant::now();
+    let depth = if comms { "1" } else { "-1" };
     let data = j.root.join("inventory.tsv");
     let errors = j.root.join("inventory.err");
     let (rc, http) = dav(
         j,
-        &["classifylistrel", rel, "-1"],
+        &["classifylistrel", rel, depth],
         None,
         Some(&data),
         Some(&errors),
@@ -2939,11 +2994,11 @@ fn inventory(
     http_out.clone_from(&http);
     let elapsed = started.elapsed().as_millis();
     log(&format!(
-        "REMOTE_WEBDAV_CLASSIFY_CALL path={rel} depth=-1 elapsedMs={elapsed} rc={rc} http={http}"
+        "REMOTE_WEBDAV_CLASSIFY_CALL path={rel} depth={depth} elapsedMs={elapsed} rc={rc} http={http}"
     ))?;
     let raw = read(&data)?;
     let _ = debug_archive::remote_log(j.debug, "remote_webdav_propfind_raw.log", &raw);
-    if rc == 0 && http == "207" && base_url()? == url {
+    if !comms && rc == 0 && http == "207" && base_url()? == url {
         let name = crate::native_ui::env("_remote_classified_basename");
         let base = if name.is_empty() {
             ".remote_webdav_classified"
@@ -3543,7 +3598,7 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
             scopes,
         ),
         ("download", [base, out, list, parallel, bin]) => {
-            download(j, Path::new(bin), base, out, list, parallel == "1")
+            download(j, Path::new(bin), base, out, list, parallel == "1", None)
         }
         ("single", [base, rel, dest]) => single(j, &format!("{base}/{rel}"), Path::new(dest)),
         ("upload", [backup, base, parallel]) => {

@@ -76,7 +76,7 @@ internal val nativeHomeIconLabels=mapOf(
         val brandRow=byKey["brand"]
         val modelRow=byKey["model"]
         val androidRow=byKey["android"]
-        val systemRow=byKey["system"]?:rows.firstOrNull{val l=it.optString("label").trim();l=="系統"||l=="系统"}
+        val systemRow=byKey["system"]
         val processorRow=byKey["processor"]
         val memoryRow=byKey["memory"]
         val storageRow=byKey["storage"]
@@ -138,7 +138,7 @@ internal val nativeHomeIconLabels=mapOf(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         val cm=context.getSystemService(android.content.ClipboardManager::class.java)
                         cm?.setPrimaryClip(android.content.ClipData.newPlainText(label,value))
-                        android.widget.Toast.makeText(context,NativeLanguage.text(context,"已複製 $label"),android.widget.Toast.LENGTH_SHORT).show()
+                        android.widget.Toast.makeText(context,NativeLanguage.text(context,"已複製 %s").format(label),android.widget.Toast.LENGTH_SHORT).show()
                     }
                     .heightIn(min=44.dp).padding(horizontal=12.dp,vertical=9.dp),
                 verticalArrangement=Arrangement.spacedBy(4.dp)
@@ -333,11 +333,11 @@ internal val nativeHomeIconLabels=mapOf(
                             if(detailsExpanded){
                                 Column(Modifier.padding(top=2.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                                     val permSummary=listOfNotNull(
-                                        selinuxRow?.optString("value")?.takeIf{it.isNotBlank()}?.let{"SELinux $it"},
-                                        userRow?.optString("value")?.takeIf{it.isNotBlank()}?.let{"User $it"},
-                                        mountRow?.optString("value")?.split('；',';')?.firstOrNull()?.trim()?.takeIf{it.isNotBlank()}
+                                        selinuxRow?.optString("value")?.takeIf{it.isNotBlank()}?.let{NativeLanguage.text(context,"SELinux $it")},
+                                        userRow?.optString("value")?.takeIf{it.isNotBlank()}?.let{NativeLanguage.text(context,"使用者")+" "+it},
+                                        mountRow?.optString("value")?.split('；',';')?.firstOrNull()?.trim()?.takeIf{it.isNotBlank()}?.let{NativeLanguage.text(context,it)}
                                     ).joinToString(" · ")
-                                    if(permSummary.isNotEmpty()) DetailKvRow(NativeLanguage.text(context,"權限環境"),NativeLanguage.text(context,permSummary))
+                                    if(permSummary.isNotEmpty()) DetailKvRow(NativeLanguage.text(context,"權限環境"),permSummary)
                                     managerRow?.optString("value")?.takeIf{it.isNotBlank()}?.let{ v ->
                                         DetailKvRow(managerRow.getString("label"),NativeLanguage.text(context,v.lines().map{it.trim()}.filter{it.isNotEmpty()}.joinToString(" · ")),mono=true)
                                     }

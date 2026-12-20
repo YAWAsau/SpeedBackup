@@ -2,14 +2,15 @@
 //!
 //! The caller must authenticate the process identity before supplying its context.
 //! This module deliberately does not accept a context from an HTTP request or an
-//! environment variable. Publication is allowed only after `create` returns.
+//! environment variable. Publication is allowed only after `scoped` returns.
+#[cfg(target_os = "android")]
 use std::{
     fs::OpenOptions,
-    io::{self, Read, Write},
-    marker::PhantomData,
-    rc::Rc,
+    io::{Read, Write},
 };
+use std::{io, marker::PhantomData, rc::Rc};
 
+#[cfg(target_os = "android")]
 const ATTRIBUTE: &str = "/proc/thread-self/attr/sockcreate";
 
 fn context_bytes(context: &str) -> io::Result<&[u8]> {
@@ -30,7 +31,9 @@ trait Attribute {
     fn read(&mut self) -> io::Result<Vec<u8>>;
     fn set(&mut self, value: &[u8]) -> io::Result<()>;
 }
+#[cfg(target_os = "android")]
 struct ThreadAttribute;
+#[cfg(target_os = "android")]
 impl Attribute for ThreadAttribute {
     fn read(&mut self) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -116,15 +119,6 @@ fn scoped<A: Attribute, T>(
     result
 }
 
-/// Execute only socket creation here: no spawning threads, Binder, logging,
-/// callbacks, bind/listen, or descriptor publication until this has returned.
-/// A persistent reset failure aborts rather than allowing a contaminated thread
-/// to create any further sockets. UID0 and the process SELinux domain are intact.
-#[allow(dead_code)]
-pub(super) fn create<T>(context: &str, create: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    scoped(&mut ThreadAttribute, context, create)
-}
-
 #[cfg(target_os = "android")]
 pub(super) fn bind_abstract(
     context: &str,
@@ -147,7 +141,8 @@ pub(super) fn bind_abstract(
             "abstract socket name",
         ));
     }
-    let fd = create(context, || {
+    // Keep only socket creation inside the SELinux override.
+    let fd = scoped(&mut ThreadAttribute, context, || {
         let fd = unsafe { socket(1, 1 | 0x80000, 0) };
         if fd < 0 {
             Err(io::Error::last_os_error())

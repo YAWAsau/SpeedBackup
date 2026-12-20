@@ -229,7 +229,7 @@ fn language_lock(dir: &Path) -> io::Result<File> {
 }
 pub(super) fn queue_language(dir: &Path, value: &str) -> io::Result<()> {
     let _lock = language_lock(dir)?;
-    if !matches!(value, "zh-Hant" | "zh-Hans") {
+    if !matches!(value, "zh-Hant" | "zh-Hans" | "en" | "auto") {
         return Err(err("invalid language"));
     }
     super::super::publish_file::publish_bytes_guarded(
@@ -257,10 +257,127 @@ pub(super) fn pending_language() -> io::Result<Option<(PathBuf, String, File)>> 
         return Err(err("invalid language marker"));
     }
     let (value, _) = read(&path)?;
-    if !matches!(value.as_str(), "zh-Hant" | "zh-Hans") {
+    if !matches!(value.as_str(), "zh-Hant" | "zh-Hans" | "en" | "auto") {
         return Err(err("invalid pending language"));
     }
     Ok(Some((path, value, lock)))
+}
+// Use one deadline across connect, dispatch and acknowledgement. Normal console
+// RPC retries busy workers and therefore cannot be used for a transient hint.
+fn hint_remaining(stamp: u64) -> Option<Duration> {
+    crate::native_ui::HINT_WINDOW_MS
+        .checked_sub(crate::native_ui::boot_ms().wrapping_sub(stamp))
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+}
+pub(crate) fn power_hint_at(dir: &Path, task: &str, message: &str) -> io::Result<bool> {
+    let stamp = crate::native_ui::boot_ms();
+    let remaining = || hint_remaining(stamp).ok_or(io::ErrorKind::TimedOut);
+    private(dir)?;
+    let path = dir.join("control");
+    let mut socket = crate::unixsock::connect_unix_socket_timeout(
+        path.to_str().ok_or_else(|| err("console path"))?,
+        Some(remaining()?),
+    )?;
+    if root_peer(&socket).is_none() {
+        return Ok(false);
+    }
+    socket.set_nonblocking(true)?;
+    socket.write_all(format!("POWER_HINT\t{stamp}\t{task}\t{message}\n").as_bytes())?;
+    socket.shutdown(std::net::Shutdown::Write)?;
+    use speedbackup_native_rs::{poll, PollFd, POLLIN};
+    let mut fd = PollFd {
+        fd: socket.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    // Reserve 2 ms for kernel timer rounding and thread scheduling. The
+    // supervisor stops accepting claims earlier so an ACK can still arrive.
+    let budget = remaining()?.as_millis().saturating_sub(2) as i32;
+    let mut ack = [0];
+    unsafe {
+        poll(&mut fd, 1, budget);
+    }
+    // Drain an ACK racing the timeout before deciding to send a banner.
+    Ok(matches!(socket.read(&mut ack), Ok(1)) && ack == [1])
+}
+
+fn connected(fd: i32) -> bool {
+    use speedbackup_native_rs::{poll, PollFd};
+    // POLLERR, POLLHUP and POLLNVAL are always reported. Test on demand
+    // because a dead peer can still be inside the 12 s output wait.
+    let mut probe = PollFd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    (unsafe { poll(&mut probe, 1, 0) }) == 0
+}
+fn offer_power_hint(
+    state: &Shared,
+    c: &UnixStream,
+    stamp: u64,
+    task: &str,
+    message: &str,
+) -> io::Result<()> {
+    if !matches!(task, "backup" | "restore" | "generic")
+        || message.contains(['\r', '\n'])
+        || message.len() > 256
+    {
+        return Ok(());
+    }
+    let mut o = state
+        .output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    o.readers.retain(|fd| connected(*fd));
+    if o.rc.is_some() || o.hint.is_some() || o.readers.is_empty() || hint_remaining(stamp).is_none()
+    {
+        return Ok(());
+    }
+    let reply = c.try_clone()?;
+    reply.set_nonblocking(true)?;
+    o.hint = Some((stamp, reply));
+    append_locked(
+        state,
+        &mut o,
+        format!("WEBUI_EVENT POWER_KEY_GUARD {task} {stamp} {message}\n").as_bytes(),
+    );
+    drop(o);
+    // Wait for worker close (success or timeout), never for another log line.
+    use speedbackup_native_rs::{poll, PollFd};
+    let mut end = PollFd {
+        fd: c.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    if let Some(left) = hint_remaining(stamp) {
+        unsafe {
+            poll(&mut end, 1, left.as_millis() as i32);
+        }
+    }
+    let mut o = state
+        .output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if o.hint.as_ref().is_some_and(|(id, _)| *id == stamp) {
+        o.hint = None;
+    }
+    Ok(())
+}
+fn finish_hint(state: &Shared, stamp: u64, claim: bool) -> bool {
+    let mut o = state
+        .output
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !o.hint.as_ref().is_some_and(|(id, _)| *id == stamp) {
+        return false;
+    }
+    let (_, mut socket) = o.hint.take().unwrap();
+    // A single atomic take arbitrates concurrent requests and late replays.
+    let accepted =
+        claim && hint_remaining(stamp).is_some_and(|left| left > Duration::from_millis(4));
+    socket.write_all(&[u8::from(accepted)]).is_ok() && accepted
 }
 fn rpc_at(dir: &Path, line: &str, limit: usize) -> io::Result<String> {
     for attempt in 0..4 {
@@ -397,7 +514,24 @@ impl Ui {
             .is_some_and(|deadline| deadline > Instant::now())
     }
 }
+use super::super::schedule::history::Replay;
+impl Output {
+    fn record_progress(&mut self) {
+        if let Some(replay) = &mut self.replay {
+            replay.progress(
+                &self.progress,
+                self.tracker
+                    .snapshot_json(console_progress::proc_uptime_secs(), false),
+            );
+        }
+    }
+}
 struct Output {
+    // FDs belong to the authenticated /output handlers, registered only while
+    // they release this mutex in wait_timeout_while. Never use outside the lock.
+    readers: Vec<i32>,
+    hint: Option<(u64, UnixStream)>,
+    replay: Option<Replay>,
     live: console_live::Live,
     bytes: VecDeque<u8>,
     end: u64,
@@ -412,6 +546,7 @@ struct Output {
     failure: Option<(u8, String)>,
     result_notes: Vec<String>,
     restore_receipt: String,
+    restore_receipt_issued: bool,
     tracker: console_progress::ConsoleProgress,
 }
 enum ServerEvent {
@@ -421,7 +556,7 @@ enum ServerEvent {
 struct Shared {
     dir: PathBuf,
     terminal_nonhost: bool,
-    guard: Mutex<(bool, bool)>,
+    guard: Mutex<(bool, bool, bool)>,
     guard_wake: Condvar,
     view: Mutex<&'static str>,
     view_wake: Condvar,
@@ -440,6 +575,9 @@ fn append(s: &Shared, bytes: &[u8]) {
         .output
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    append_locked(s, &mut o, bytes)
+}
+fn append_locked(s: &Shared, o: &mut Output, bytes: &[u8]) {
     if !o.history_failed {
         if let Some(file) = &s.history {
             if file.write_all_at(bytes, o.end).is_err() {
@@ -451,13 +589,25 @@ fn append(s: &Shared, bytes: &[u8]) {
     o.bytes.extend(bytes);
     let n = o.bytes.len().saturating_sub(CAP);
     o.bytes.drain(..n);
-    o.tracker
-        .ingest_bytes(bytes, console_progress::proc_uptime_secs());
+    let now = console_progress::proc_uptime_secs();
+    if o.replay.is_some() {
+        for chunk in bytes.split_inclusive(|&b| b == b'\n') {
+            if let Some(replay) = &mut o.replay {
+                replay.log_bytes(chunk);
+            }
+            o.tracker.ingest_bytes(chunk, now);
+            if chunk.ends_with(b"\n") {
+                o.record_progress();
+            }
+        }
+    } else {
+        o.tracker.ingest_bytes(bytes, now);
+    }
     s.wake.notify_all();
 }
 impl Shared {
     fn sync_guard(&self) {
-        let output = self
+        let mut output = self
             .output
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -466,6 +616,14 @@ impl Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = (output.rc.is_none(), ui.attached);
+        // Handoff also has to wake a quiet publisher (no progress change).
+        let detached = !ui.attached;
+        if output.live.detached != detached {
+            output.live.detached = detached;
+            output.live.background = false;
+            output.revision = output.revision.wrapping_add(1);
+            self.wake.notify_all();
+        }
         let status = if output.rc.is_some() {
             "FINISHED"
         } else if !ui.attached {
@@ -487,8 +645,13 @@ impl Shared {
             .guard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard != next {
-            *guard = next;
+        if (guard.0, guard.1) != next {
+            console_diagnostic(format_args!(
+                "FRONTEND_STATE epochMs={} active={} attached={}",
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
+                next.0, next.1
+            ));
+            (guard.0, guard.1) = next;
             self.guard_wake.notify_all();
         }
     }
@@ -540,6 +703,7 @@ fn progress_snapshot(s: &Shared, line: &str) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if output.tracker.ingest_worker_frame(frame) {
+            output.record_progress();
             output.revision += 1;
             s.wake.notify_all();
         }
@@ -580,6 +744,7 @@ fn progress_snapshot(s: &Shared, line: &str) {
             o.tracker
                 .ingest_progress(&visible, console_progress::proc_uptime_secs());
             o.progress = visible;
+            o.record_progress();
             o.revision += 1;
             s.wake.notify_all();
         }
@@ -1000,6 +1165,12 @@ fn control_request(
     let f: Vec<_> = text.trim_end_matches('\n').split('\t').collect();
     let mut answer = "OK".to_string();
     match f.as_slice() {
+        ["POWER_HINT", stamp, task, message] => {
+            if let Ok(stamp) = stamp.parse() {
+                let _ = offer_power_hint(&state, c, stamp, task, message);
+            }
+            return;
+        }
         ["TOOL", action, event] if short_action(action) => {
             let mut o = state
                 .output
@@ -1040,17 +1211,19 @@ fn control_request(
             o.revision += 1;
             state.wake.notify_all();
         }
-        ["RESULT", "begin", kind @ ..] if matches!(kind, [] | ["backup"] | ["restore"]) => {
+        ["RESULT", "begin", kind @ ..] if matches!(kind, [] | ["backup" | "restore"] | ["backup" | "restore", _]) => {
             let mut o = state
                 .output
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             o.live.begin(kind.first());
+            o.live.socket = kind.get(1).copied().unwrap_or_default().to_owned();
             o.backup_restore_active = !kind.is_empty();
             o.operation_outcome.clear();
             o.failure = None;
             o.result_notes.clear();
             o.restore_receipt.clear();
+            o.restore_receipt_issued = false;
             o.progress.clear();
             o.tracker.reset();
             o.revision += 1;
@@ -1119,13 +1292,18 @@ fn control_request(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !state.stopping.load(std::sync::atomic::Ordering::SeqCst) && o.stop_status.is_empty()
             {
-                match random_hex() {
-                    Ok(id) => {
-                        o.restore_receipt = id;
-                        o.revision += 1;
-                        state.wake.notify_all();
+                // Recycle can fall back to shutdown after acknowledging the
+                // marker. A repeated RPC must not replace or rearm a receipt.
+                if !o.restore_receipt_issued {
+                    match random_hex() {
+                        Ok(id) => {
+                            o.restore_receipt = id;
+                            o.restore_receipt_issued = true;
+                            o.revision += 1;
+                            state.wake.notify_all();
+                        }
+                        Err(_) => answer = "ERROR receipt".into(),
                     }
-                    Err(_) => answer = "ERROR receipt".into(),
                 }
             } else {
                 answer = "ERROR stopping".into();
@@ -1311,6 +1489,32 @@ fn control_request(
     let _ = c.write_all(answer.as_bytes());
 }
 // One controller and Binder session per visible work session, not per page.
+const FIRST_PAGE_LIMIT: Duration = Duration::from_secs(3);
+
+fn defer_initial_console(
+    desktop: bool,
+    origin_ready: bool,
+    revision: u64,
+    reopen: u64,
+    finishing: bool,
+    elapsed: Duration,
+) -> bool {
+    !finishing && elapsed < FIRST_PAGE_LIMIT
+        && (!desktop || (origin_ready && revision == 0 && reopen == 0))
+}
+
+#[test]
+fn desktop_waits_for_first_page_only_after_access() {
+    let startup = Duration::from_millis(120);
+    assert!(!defer_initial_console(true, false, 0, 0, false, startup));
+    assert!(defer_initial_console(true, true, 0, 0, false, startup));
+    assert!(!defer_initial_console(true, true, 1, 0, false, startup));
+    assert!(!defer_initial_console(true, true, 0, 1, false, startup));
+    assert!(!defer_initial_console(true, true, 0, 0, true, startup));
+    assert!(!defer_initial_console(true, true, 0, 0, false, FIRST_PAGE_LIMIT));
+    assert!(defer_initial_console(false, false, 0, 0, false, startup));
+}
+
 fn ui_worker(
     state: Arc<Shared>,
     url: String,
@@ -1392,15 +1596,15 @@ fn ui_worker(
             .rc
             .is_some()
             || state.stopping.load(std::sync::atomic::Ordering::SeqCst);
-        // Only legacy launches defer for PAGE. Desktop negotiates host access
-        // immediately and takes the newest target after the access handshake.
-        let startup_wait = desktop.is_none()
-            && attached
+        // Negotiate desktop access in parallel. Hold the initial, empty console
+        // until PAGE, an explicit action, exit, or the existing startup deadline.
+        let startup_wait = attached
             && task.is_none()
             && !seen_page
             && wanted == url
-            && !finishing
-            && started_at.elapsed() < Duration::from_millis(3000);
+            && defer_initial_console(
+                desktop.is_some(), origin_ready, revision, reopen, finishing, started_at.elapsed(),
+            );
         let defer = startup_wait
             || if gap && !finishing {
                 let entry = console_gap.get_or_insert((revision, Instant::now()));
@@ -1496,6 +1700,11 @@ fn ui_worker(
                             && prepared.view_access(true).as_deref() == Some("DESKTOP_TARGET");
                         if !origin_ready {
                             desktop.take();
+                        } else if revision == 0 && reopen == 0 && !seen_page {
+                            // DESKTOP_TARGET is a one-shot handshake. Resample UI state
+                            // before committing its first URL, even if PAGE is still pending.
+                            seen = u64::MAX;
+                            continue;
                         }
                     }
                     if let Some(handle) = origin_prep.take() {
@@ -1606,7 +1815,7 @@ fn ui_worker(
         // Only handoff and icon deadlines use timed waits; idle UI never polls.
         let timeout = if defer {
             Some(if startup_wait {
-                Duration::from_millis(3000).saturating_sub(started_at.elapsed())
+                FIRST_PAGE_LIMIT.saturating_sub(started_at.elapsed())
             } else if returning {
                 state
                     .ui
@@ -1660,6 +1869,24 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
         );
         return;
     }
+    if req.method == "POST" && req.path == "/api/pill-visibility"
+        && matches!(req.body.as_str(), "foreground" | "background")
+    {
+        let managed = {
+            let mut o = state.output.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let active = o.rc.is_none() && o.replay.is_none() && !o.live.mode.is_empty()
+                && o.operation_outcome.is_empty() && o.live.guardian_ready;
+            let background = active && req.body == "background";
+            if o.live.background != background {
+                o.live.background = background;
+                o.revision = o.revision.wrapping_add(1);
+                state.wake.notify_all();
+            }
+            active
+        };
+        let _ = respond(&mut stream, "200 OK", "text/plain", if managed { "managed" } else { "local" });
+        return;
+    }
     if (req.method == "GET" && req.path == "/api/guard")
         || (req.method == "POST"
             && req.path == "/api/guard-wait"
@@ -1686,14 +1913,15 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
             guard = state
                 .guard_wake
                 .wait_timeout_while(guard, Duration::from_secs(12), |g| {
-                    g.0 && g.1 == (req.body == "1")
+                    g.0 && !g.2 && g.1 == (req.body == "1")
                 })
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
-        let (active, attached) = *guard;
+        let (active, attached, _) = *guard;
+        guard.2 = false;
         drop(guard);
-        let language = web_language(None).unwrap_or_else(|_| "zh-Hant".into());
+        let language = web_language(None).unwrap_or_else(|_| default_ui_language().into());
         let _=respond_output(&mut stream,&format!("{{\"active\":{active},\"attached\":{attached},\"eventDriven\":true,\"uiLanguage\":{}}}",json(&language)));
         return;
     }
@@ -1740,6 +1968,15 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
     }
     if req.path == LANGUAGE_PATH {
         language_request(&mut stream, &req, None, Some(&state.dir));
+        if req.method == "POST" {
+            // Latch the event even between guard-wait requests.
+            state
+                .guard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .2 = true;
+            state.guard_wake.notify_all();
+        }
         return;
     }
     if req.method == "GET" && req.path == "/api/theme" {
@@ -1748,6 +1985,19 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
             "200 OK",
             "application/json",
             &read_theme().unwrap_or_else(|_| "{}".into()),
+        );
+        return;
+    }
+    if req.method == "POST" && req.path == "/api/power-hint" {
+        let claimed = req
+            .body
+            .parse::<u64>()
+            .is_ok_and(|stamp| finish_hint(&state, stamp, true));
+        let _ = respond(
+            &mut stream,
+            "200 OK",
+            "text/plain",
+            if claimed { "1" } else { "0" },
         );
         return;
     }
@@ -1777,6 +2027,9 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
             .output
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        o.readers.push(stream.as_raw_fd());
+        #[cfg(test)]
+        state.wake.notify_all();
         // Both output and UI/progress state participate in the predicate.
         // Writers hold this same mutex while changing state, preventing a
         // PAGE notification just before wait from being lost for 12 seconds.
@@ -1787,6 +2040,13 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
             })
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
+        let delivering = o.readers.contains(&stream.as_raw_fd());
+        o.readers.retain(|fd| *fd != stream.as_raw_fd());
+        let offered = o
+            .hint
+            .as_ref()
+            .filter(|_| delivering && o.readers.is_empty())
+            .map(|(stamp, _)| *stamp);
         let start = o.end - o.bytes.len() as u64;
         let from = cursor.max(start).min(o.end);
         let bytes: Vec<_> = o
@@ -1846,7 +2106,10 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
                 .as_ref()
                 .and_then(|f| inside_overlay_icon(f, from).ok())
                 .unwrap_or(true);
-        let backup_restore_active = o.backup_restore_active
+        // Job ownership survives completion until the review receipt is released.
+        // Active controls overlays only; it cannot identify completed jobs.
+        let backup_restore_session = o.backup_restore_active;
+        let backup_restore_active = backup_restore_session
             && o.rc.is_none()
             && o.operation_outcome.is_empty()
             && pending.is_empty();
@@ -1859,9 +2122,14 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
                     .to_string()
             })
             .unwrap_or_else(|| "null".into());
-        let body=format!("{{\"tool\":{tool},\"backupRestoreActive\":{backup_restore_active},\"iconTail\":{icon_tail},\"failureCode\":{failure_rc},\"failureDetail\":{},\"resultNotes\":{},\"operationOutcome\":{},\"rebootReceipt\":{},\"modal\":{},\"stopStatus\":{},\"revision\":{revision},\"pending\":{},\"from\":{from},\"next\":{},\"data\":{},\"progress\":{},\"telemetry\":{telemetry},\"rc\":{}}}",json(detail),json(&o.result_notes.join("\n")),json(&o.operation_outcome),json(&receipt),json(&modal),json(&o.stop_status),json(&pending),from+bytes.len()as u64,json(&b64(&bytes)),json(&o.progress),o.rc.map(|r|r.to_string()).unwrap_or_else(||"null".into()));
+        let pill_job = &o.live.pill_job;
+        let body=format!("{{\"pillJob\":\"{pill_job}\",\"tool\":{tool},\"backupRestoreSession\":{backup_restore_session},\"backupRestoreActive\":{backup_restore_active},\"iconTail\":{icon_tail},\"failureCode\":{failure_rc},\"failureDetail\":{},\"resultNotes\":{},\"operationOutcome\":{},\"rebootReceipt\":{},\"modal\":{},\"stopStatus\":{},\"revision\":{revision},\"pending\":{},\"from\":{from},\"next\":{},\"data\":{},\"progress\":{},\"telemetry\":{telemetry},\"rc\":{}}}",json(detail),json(&o.result_notes.join("\n")),json(&o.operation_outcome),json(&receipt),json(&modal),json(&o.stop_status),json(&pending),from+bytes.len()as u64,json(&b64(&bytes)),json(&o.progress),o.rc.map(|r|r.to_string()).unwrap_or_else(||"null".into()));
         drop(o);
-        let _ = respond_output(&mut stream, &body);
+        if respond_output(&mut stream, &body).is_err() {
+            if let Some(stamp) = offered {
+                finish_hint(&state, stamp, false);
+            }
+        }
     } else if req.method == "POST" && req.path == "/api/reboot" {
         let mut o = state
             .output
@@ -2275,16 +2543,18 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
     let (ui_signal, ui_events) = mpsc::sync_channel(1);
     // Capture foreground ancestry in parallel with the controller. Keep the
     // verified JVM for the first PAGE, never expose its Binder over stdout.
-    // Pie spends much of a desktop launch loading two independent ART
-    // instances. Only warm the origin process, never capture a second task.
+    // Overlap both ART loads on direct desktop launches. Standby only
+    // accepts the exact snapshot from the verified controller, never a
+    // second foreground selection. Spawn failure keeps the serial path.
     let standby =
-        if direct && crate::speedscan::profile::device_property("ro.build.version.sdk") == "28" {
+        if direct {
             ReturnTask::spawn_view("--origin-standby", None, false)
         } else {
             None
         };
+    let parallel_origin = standby.is_some();
     let desktop = if direct {
-        let mode = if standby.is_some() {
+        let mode = if parallel_origin {
             "--desktop-parallel"
         } else {
             "--desktop"
@@ -2353,13 +2623,15 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
     let state = Arc::new(Shared {
         dir: dir.to_path_buf(),
         terminal_nonhost,
-        guard: Mutex::new((true, true)),
+        guard: Mutex::new((true, true, false)),
         guard_wake: Condvar::new(),
         view: Mutex::new("PENDING"),
         view_wake: Condvar::new(),
         history_view: Mutex::new(None),
         history: Some(history),
         output: Mutex::new(Output {
+            readers: Vec::new(),
+            hint: None,
             live: Default::default(),
             bytes: VecDeque::new(),
             end: 0,
@@ -2374,6 +2646,8 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
             failure: None,
             result_notes: Vec::new(),
             restore_receipt: String::new(),
+            restore_receipt_issued: false,
+            replay: scheduled.then(Replay::new),
             tracker: console_progress::ConsoleProgress::default(),
         }),
         wake: Condvar::new(),
@@ -2428,9 +2702,15 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
     if unsafe { mkfifo(path.as_ptr().cast(), 0o600) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let fifo = OpenOptions::new().read(true).write(true).open(&progress)?;
+    // Keep a writer only until the worker exits. EOF then drains the final frames.
+    let fifo_guard = OpenOptions::new().read(true).write(true).open(&progress)?;
+    let fifo = File::open(&progress)?;
     let st = state.clone();
-    std::thread::spawn(move || drain_progress(fifo, st));
+    let (progress_tx, progress_done) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        drain_progress(fifo, st);
+        let _ = progress_tx.send(());
+    });
     let (reader, writer) = UnixStream::pair()?;
     let out = unsafe { File::from_raw_fd(writer.into_raw_fd()) };
     let debug_session = random_hex()?[..32].to_owned();
@@ -2534,8 +2814,11 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
             .wait()
             .map(|s| s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(1)))
             .unwrap_or(1);
-        if let Some(id) = schedule_id {
-            super::super::schedule::finish(&id, rc, skip_receipt.as_deref());
+        drop(fifo_guard);
+        let summary =
+            schedule_id.map(|id| super::super::schedule::finish(&id, rc, skip_receipt.as_deref()));
+        if summary.is_some() {
+            let _ = progress_done.recv_timeout(Duration::from_secs(2));
         }
         if read_done.recv_timeout(Duration::from_secs(2)).is_ok() {
             let _ = read_thread.join();
@@ -2547,8 +2830,31 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
             // Keep the real terminal result in the same archived log as stdout and stderr.
             append(
                 &st,
-                format!("\n\x1b[38;5;197m工作退出碼：{rc}\x1b[0m\n").as_bytes(),
+                format!(
+                    "\n\x1b[38;5;197m{}{rc}\x1b[0m\n",
+                    match web_language(None).as_deref() {
+                        Ok("en") => "Exit code: ",
+                        Ok("zh-Hans") => "工作退出码：",
+                        _ => "工作退出碼：",
+                    }
+                )
+                .as_bytes(),
             );
+        }
+        if let Some(summary) = summary {
+            let (replay, outcome) = {
+                let mut o = st
+                    .output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                o.record_progress();
+                (o.replay.take(), o.operation_outcome.clone())
+            };
+            if let Some(replay) = replay {
+                if let Err(e) = replay.finish(rc, &outcome, &summary) {
+                    eprintln!("SCHEDULE_HISTORY_FAILED error={e}");
+                }
+            }
         }
         let clean_exit = {
             let mut o = st
@@ -2576,7 +2882,7 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
     });
     if direct {
         console_diagnostic(format_args!(
-            "DESKTOP_SERVICE metadata_ms={metadata_ms} bind_ms={bind_ms} ready_ms={}",
+            "DESKTOP_SERVICE metadata_ms={metadata_ms} bind_ms={bind_ms} ready_ms={} parallel_origin={parallel_origin}",
             clock.elapsed().as_millis()
         ));
     }
@@ -3625,7 +3931,7 @@ fn start_inner(entry: &Path, args: &[String]) -> io::Result<i32> {
         .mode(0o600)
         .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
         .open(dir.join("service.log"))?;
-    let mut cmd = Command::new(&entry);
+    let mut cmd = crate::multicall::native_command(&entry);
     cmd.current_dir("/")
         .env(
             "SPEEDBACKUP_SHARED_CONFIG",
@@ -3656,7 +3962,7 @@ fn start_inner(entry: &Path, args: &[String]) -> io::Result<i32> {
         speedbackup_native_rs::event_condition::PathWake::new(&[&dir.join("ready")]);
     let spawn_at = Instant::now();
     let mut child = cmd.spawn()?;
-    let child_exit = speedbackup_native_rs::event_condition::exit_fd(child.id() as i32);
+    let child_exit = speedbackup_native_rs::ExitEvent::open(child.id() as i32);
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if dir.join("ready").exists() && rpc_at(&dir, "PING", 64).is_ok() {
@@ -3767,7 +4073,7 @@ pub(super) fn run(args: &[String]) -> i32 {
             if managed() {
                 rpc_at(
                     Path::new(&std::env::var("SPEEDBACKUP_CONSOLE_DIR").unwrap_or_default()),
-                    &format!("RESULT\tbegin\t{kind}"),
+                    &format!("RESULT\tbegin\t{kind}{}", console_live::endpoint_suffix()),
                     128,
                 )
                 .map(|_| 0)
@@ -3856,6 +4162,8 @@ mod notification_tests {
         assert_eq!(rpc(&s, "RESULT\tssaid-changed"), "OK");
         let id = s.output.lock().unwrap().restore_receipt.clone();
         assert_eq!(id.len(), 64);
+        assert_eq!(rpc(&s, "RESULT\tssaid-changed"), "OK");
+        assert_eq!(s.output.lock().unwrap().restore_receipt, id);
         assert!(post(&s, "reboot", &id).contains("409 Conflict")); // Still running.
         s.ui.lock().unwrap().held = true;
         assert!(post(&s, "reboot", "stale").contains("409 Conflict"));
@@ -3870,6 +4178,8 @@ mod notification_tests {
         s.ui.lock().unwrap().stop = false;
         s.output.lock().unwrap().rc = Some(1);
         assert!(post(&s, "reboot", &id).contains("202 Accepted"));
+        rpc(&s, "RESULT\tssaid-changed");
+        assert!(s.output.lock().unwrap().restore_receipt.is_empty());
         assert!(post(&s, "reboot", &id).contains("409 Conflict"));
     }
     #[test]
@@ -4154,6 +4464,14 @@ mod notification_tests {
         }
     }
     #[test]
+    fn guard_wait_consumes_pending_language_once() {
+        let s = state();
+        s.guard.lock().unwrap().2 = true;
+        s.sync_guard();
+        assert!(post(&s, "guard-wait", "1").contains("uiLanguage"));
+        assert!(!s.guard.lock().unwrap().2);
+    }
+    #[test]
     fn guard_wait_wakes_on_detach_and_completion() {
         let s = state();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -4174,6 +4492,22 @@ mod notification_tests {
         assert!(post(&s, "guard-wait", "0").contains("\"active\":false"));
     }
     #[test]
+    fn terminal_scope_follows_confirmed_work_through_completion() {
+        let s = state();
+        let output = || post(&s, "output", "0");
+        assert!(output().contains(r#""backupRestoreSession":false"#));
+        for kind in ["backup", "restore"] {
+            assert_eq!(rpc(&s, &format!("RESULT\tbegin\t{kind}")), "OK");
+            assert!(output().contains(r#""backupRestoreSession":true"#));
+            assert_eq!(rpc(&s, "RESULT\tsuccess"), "OK");
+            let result = output();
+            assert!(result.contains(r#""backupRestoreSession":true"#));
+            assert!(result.contains(r#""backupRestoreActive":false"#));
+            assert_eq!(rpc(&s, "RESULT\tbegin"), "OK");
+            assert!(output().contains(r#""backupRestoreSession":false"#));
+        }
+    }
+    #[test]
     fn live_updates_track_operation_and_guard_independently_of_ui() {
         let s = state();
         s.ui.lock().unwrap().attached = false;
@@ -4183,11 +4517,21 @@ mod notification_tests {
         {
             let o = s.output.lock().unwrap();
             assert_eq!(o.live.mode, "backup");
+            assert!(o.live.detached);
             assert!(!o.live.guardian_ready);
             assert_eq!(o.tracker.fallback_overall, Some(42));
         }
         assert!(post(&s, "guard-wait", "1").contains("\"active\":true"));
         assert!(s.output.lock().unwrap().live.guardian_ready);
+        let before = s.output.lock().unwrap().revision;
+        s.ui.lock().unwrap().attached = true;
+        s.sync_guard();
+        assert!(!s.output.lock().unwrap().live.detached);
+        assert!(post(&s, "pill-visibility", "background").contains("managed"));
+        assert!(s.output.lock().unwrap().live.background);
+        assert!(post(&s, "pill-visibility", "foreground").contains("managed"));
+        assert!(!s.output.lock().unwrap().live.background);
+        assert_ne!(s.output.lock().unwrap().revision, before);
         assert_eq!(rpc(&s, "RESULT\tsuccess"), "OK");
         assert_eq!(rpc(&s, "RESULT\tbegin\trestore"), "OK");
         {
@@ -4199,19 +4543,42 @@ mod notification_tests {
         assert_eq!(rpc(&s, "RESULT\tbegin"), "OK");
         assert!(s.output.lock().unwrap().live.mode.is_empty());
     }
+    #[test]
+    fn replay_preserves_utf8_across_pipe_reads() {
+        use std::io::Read;
+        let text = "\x1b[33m通訊📞備份\x1b[0m\n";
+        for offset in 1..text.len() {
+            let s = state();
+            s.output.lock().unwrap().replay = Some(Replay::new());
+            let (a, b) = text.as_bytes().split_at(offset);
+            drain(a.chain(b), s.clone());
+            assert_eq!(
+                s.output
+                    .lock()
+                    .unwrap()
+                    .replay
+                    .as_ref()
+                    .unwrap()
+                    .recorded_logs(),
+                text
+            );
+        }
+    }
     fn state() -> Arc<Shared> {
         let (ui_signal, _) = mpsc::sync_channel(1);
         let (server_signal, _) = mpsc::sync_channel(16);
         Arc::new(Shared {
             dir: PathBuf::new(),
             terminal_nonhost: false,
-            guard: Mutex::new((true, true)),
+            guard: Mutex::new((true, true, false)),
             guard_wake: Condvar::new(),
             view: Mutex::new("PENDING"),
             view_wake: Condvar::new(),
             history_view: Mutex::new(None),
             history: None,
             output: Mutex::new(Output {
+                readers: Vec::new(),
+                hint: None,
                 live: Default::default(),
                 bytes: VecDeque::new(),
                 end: 0,
@@ -4226,6 +4593,8 @@ mod notification_tests {
                 failure: None,
                 result_notes: Vec::new(),
                 restore_receipt: String::new(),
+                restore_receipt_issued: false,
+                replay: None,
                 tracker: console_progress::ConsoleProgress::default(),
             }),
             wake: Condvar::new(),
@@ -4316,6 +4685,87 @@ mod notification_tests {
         c.read_to_string(&mut reply).unwrap();
         t.join().unwrap();
         reply
+    }
+    #[test]
+    fn power_hint_disconnect_live_duplicate_and_deadline() {
+        use std::os::unix::fs::DirBuilderExt;
+        if unsafe { getuid() } != 0 {
+            return;
+        }
+        let dir = PathBuf::from(format!("/data/local/tmp/hint-{}", random_hex().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("control")).unwrap();
+        for mode in ["offline", "closed", "live", "timeout"] {
+            let s = state();
+            let (stale, client) = UnixStream::pair().unwrap();
+            drop(client);
+            if mode != "offline" {
+                s.output.lock().unwrap().readers.push(stale.as_raw_fd());
+            }
+            let consumer = if matches!(mode, "live" | "timeout") {
+                let st = s.clone();
+                let consumer = std::thread::spawn(move || post(&st, "output", "0\t0"));
+                let (o, t) = s
+                    .wake
+                    .wait_timeout_while(s.output.lock().unwrap(), Duration::from_secs(2), |o| {
+                        o.readers.len() < 2
+                    })
+                    .unwrap();
+                assert!(!t.timed_out());
+                drop(o);
+                Some(consumer)
+            } else {
+                None
+            };
+            let st = s.clone();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (mut c, _) = listener.accept().unwrap();
+                    let (tx, _) = mpsc::sync_channel(1);
+                    control_request(&mut c, st, tx, 0);
+                });
+                let worker = scope.spawn(|| {
+                    let now = Instant::now();
+                    let ack = power_hint_at(&dir, "backup", "test").unwrap();
+                    (ack, now.elapsed())
+                });
+                if let Some(t) = consumer {
+                    let reply = t.join().unwrap();
+                    assert!(reply.contains("200 OK"));
+                    let id = {
+                        let o = s.output.lock().unwrap();
+                        let text = String::from_utf8(o.bytes.iter().copied().collect()).unwrap();
+                        assert!(text.starts_with("WEBUI_EVENT POWER_KEY_GUARD backup "));
+                        text.split_whitespace().nth(3).unwrap().to_string()
+                    };
+                    if mode == "live" {
+                        let other = s.clone();
+                        let token = id.clone();
+                        let a = scope.spawn(move || post(&other, "power-hint", &token));
+                        let b = post(&s, "power-hint", &id);
+                        assert_ne!(a.join().unwrap().ends_with('1'), b.ends_with('1'));
+                    } else {
+                        let (ack, elapsed) = worker.join().unwrap();
+                        println!("hint {mode} {elapsed:?}");
+                        assert!(
+                            !ack && elapsed
+                                >= Duration::from_millis(crate::native_ui::HINT_WINDOW_MS - 10)
+                        );
+                        assert!(post(&s, "power-hint", &id).ends_with('0'));
+                        return;
+                    }
+                }
+                let (ack, elapsed) = worker.join().unwrap();
+                println!("hint {mode} {elapsed:?}");
+                assert_eq!(ack, mode == "live");
+                if mode != "live" {
+                    assert_eq!(s.output.lock().unwrap().end, 0);
+                }
+            });
+            assert!(s.output.lock().unwrap().hint.is_none());
+        }
+        fs::remove_file(dir.join("control")).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn history_invalid_utf8_and_incomplete_tail_always_advance() {

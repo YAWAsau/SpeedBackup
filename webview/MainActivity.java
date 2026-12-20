@@ -22,7 +22,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     private android.widget.FrameLayout frame;
     private android.widget.TextView transition;
     private NativeChrome nativeChrome;
-    private NativeSession controller;
+    private volatile NativeSession controller;
     private NativeBackHistory backHistory;
     private String documentAddress;
     String currentDocumentAddress(){return closing ? null : documentAddress;}
@@ -85,7 +85,6 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     private void updateLanguage(String language){
         if(language==null)return;
         NativeLanguage.set(language);
-        if(!NativeLanguage.get().equals(getPreferences(0).getString("uiLanguage",null)))getPreferences(0).edit().putString("uiLanguage",NativeLanguage.get()).apply();
     }
     private void showTransition(Runnable next){if(!closing){next.run();}}
     private void loadDocument(String address){
@@ -322,11 +321,17 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
     @Override public void onCreate(Bundle state){
         super.onCreate(state);
-        updateLanguage(getIntent().getStringExtra("uiLanguage")!=null?getIntent().getStringExtra("uiLanguage"):getPreferences(0).getString("uiLanguage","zh-Hant"));
+        updateLanguage(getIntent().getStringExtra("uiLanguage")!=null?getIntent().getStringExtra("uiLanguage"):NativeLanguage.saved(this));
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
         frame=new android.widget.FrameLayout(this);
-        nativeChrome=new NativeChrome(this,(id,epoch)->{if("native:refresh".equals(id)){if(controller!=null)controller.refresh();return;}if(controller!=null)controller.dispatch(id,epoch);});
+        nativeChrome=new NativeChrome(this,(id,epoch)->{if("native:refresh".equals(id)){if(controller!=null)controller.refresh();return;}if(controller!=null)controller.dispatch(id,epoch);},(epoch,route)->{
+            NativeSession session=controller;
+            if(session==null || !session.getEpoch().equals(epoch) ||
+                    !(route.equals("schedule-history") || route.startsWith("schedule-history-log?")))
+                throw new java.io.IOException("Expired schedule session");
+            return session.getApi().get(route);
+        });
         frame.addView(nativeChrome.getView(),new android.widget.FrameLayout.LayoutParams(-1,-1));
         transition=new android.widget.TextView(this);transition.setText(NativeLanguage.openingText());transition.setGravity(Gravity.CENTER);transition.setTextSize(18);transition.setPadding(24,24,24,24);transition.setClickable(true);
         boolean dark=(getResources().getConfiguration().uiMode&android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES;

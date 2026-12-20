@@ -79,7 +79,7 @@ internal class NativeSelection(private val context:android.content.Context) {
         synchronized(prefs){
             if(prefs.getString("owner",null)!=memoryOwner || prefs.getString("sourceRevision",null)!=sourceRevision)return
             val edits=prefs.edit()
-            for(row in rows)if(!row.optBoolean("removed")&&!row.optBoolean("missingMetadata")){
+            for(row in rows)if(!row.optBoolean("rescue")&&!row.optBoolean("removed")&&!row.optBoolean("missingMetadata")){
                 val value=if(!row.getBoolean("selected"))0 else if(row.getBoolean("apk"))2 else 1
                 edits.putInt(memoryKey(row),value)
             }
@@ -198,6 +198,26 @@ internal class NativeSelection(private val context:android.content.Context) {
         return applySort(result.sortedBy{val v=searchText.getValue(it).lowerLabel;if(v.startsWith(q))0 else if(v.contains(q))1 else 2})
     }
     fun draft(extra:JSONObject=JSONObject()):String=lease+"\n"+extra.put("sourceRevision",sourceRevision).put("timeline",timeline).put("page",page).put("search",search).put("filter",filter).put("sort",sort)
-        .put("choices",arr(changed().filterNot{it.optBoolean("removed")}.map{arr(listOf(it.getString("pkg"),it.getBoolean("selected"),it.getBoolean("apk")))})).toString()
-    fun submission():String=apps.filterNot{it.optBoolean("removed")}.joinToString("\n"){it.getString("pkg")+"\t"+(if(it.getBoolean("selected"))1 else 0)+"\t"+(if(it.getBoolean("apk"))1 else 0)}
+        .put("choices",arr(changed().filterNot{it.optBoolean("removed")||it.optBoolean("rescue")}.map{arr(listOf(it.getString("pkg"),it.getBoolean("selected"),it.getBoolean("apk")))})).toString()
+    fun offerRecovery(items:JSONObject,remote:Boolean){
+        if(items.length()==0)return
+        val rows=if(remote)items.keys().asSequence().sorted().mapIndexed{i,name->
+            obj("pkg" to "@rescue:$i","label" to name,"original" to false,"originalApk" to false)
+        }.toList() else apps.filter{!it.optBoolean("removed")&&items.has(it.getString("label"))}
+        for(row in rows)row.put("rescue",true).put("original",false).put("originalApk",false).put("selected",false).put("apk",false)
+            .put("missingMetadata",true).put("dataBytes",items.getLong(row.getString("label")))
+        if(remote)apps=apps+rows
+    }
+    fun submission():String=buildList<String>{
+        for(row in apps){
+            if(row.optBoolean("removed"))continue
+            if(!row.getString("pkg").startsWith("@rescue:"))add(row.getString("pkg")+"\t"+(if(row.getBoolean("selected"))1 else 0)+"\t"+(if(row.getBoolean("apk"))1 else 0))
+            if(row.optBoolean("rescue")&&row.getBoolean("selected")){
+                val path=row.optString("destination")
+                require(!row.optBoolean("missingMetadata")&&path.startsWith("/")){"請先選擇恢復路徑"}
+                add("@rescue:"+row.getString("label")+"\t"+path)
+            }
+        }
+    }.joinToString("\n")
+
 }

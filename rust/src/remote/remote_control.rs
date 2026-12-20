@@ -208,7 +208,9 @@ pub fn address(args: &[String]) -> i32 {
 pub fn smb_reason(text: &str) -> &'static str {
     let t = text.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
-    if has(&[
+    if text.lines().any(|line| line.trim() == "SB_SMB_GUEST_REJECTED") {
+        "guest_rejected"
+    } else if has(&[
         "nt_status_account_locked_out",
         "nt_status_account_disabled",
         "nt_status_account_expired",
@@ -250,6 +252,7 @@ pub fn smb_class(text: &str) -> (&'static str, &'static str, &'static str) {
 }
 pub fn smb_reason_class(reason: &str) -> (&'static str, &'static str, &'static str) {
     match reason {
+        "guest_rejected" => ("1", "SMB 伺服器僅授予訪客或匿名身分。若要匿名連線，請清空帳號與密碼。", "請確認 SMB 帳號與密碼；Windows Hello PIN 不能用於 SMB 登入"),
         "account_missing" | "password_missing" | "auth_failed" => (
             "1",
             "SMB 帳號或密碼錯誤",
@@ -373,6 +376,7 @@ mod tests {
             smb_reason("NT_STATUS_ACCOUNT_LOCKED_OUT"),
             "account_unavailable"
         );
+        assert_eq!(smb_reason("SB_SMB_GUEST_REJECTED\nNT_STATUS_LOGON_FAILURE"), "guest_rejected");
         assert_eq!(smb_reason("NT_STATUS_IO_TIMEOUT"), "timeout");
     }
     #[test]

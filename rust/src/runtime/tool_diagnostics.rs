@@ -32,10 +32,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn diagnostic_command(path: &Path) -> io::Result<Command> {
+    if path.file_name().is_some_and(|name| name == "speednative") {
+        // Resolve relative inputs like the diagnostic file open, never via PATH.
+        return Ok(crate::multicall::native_command(std::path::absolute(path)?));
+    }
+    Ok(Command::new(path))
+}
+
 fn head(path: &Path, args: &[&str], count: usize) -> io::Result<String> {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     let (mut source, sink) = UnixStream::pair()?;
-    let mut cmd = Command::new(path);
+    let mut cmd = diagnostic_command(path)?;
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(sink.try_clone()?)))
@@ -230,6 +238,18 @@ pub(crate) fn versions(args: &[String]) -> i32 {
         }
     }
 }
+#[test]
+fn diagnostic_native_name_never_searches_path() -> io::Result<()> {
+    for input in ["speednative", "/tools/speednative"] {
+        let cmd = diagnostic_command(Path::new(input))?;
+        assert_eq!(
+            Path::new(cmd.get_program()),
+            std::env::current_dir()?.join(input)
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn version_fields_and_argv() {
     assert_eq!(

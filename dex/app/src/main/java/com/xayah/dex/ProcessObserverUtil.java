@@ -1,10 +1,12 @@
 package com.xayah.dex;
 
 import android.net.LocalSocket;
-import android.net.LocalSocketAddress;
 import android.app.ActivityManager;
 import android.app.AppOpsManager;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ComponentInfo;
+import android.content.pm.ResolveInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -33,7 +35,6 @@ import java.io.InputStream;
 import java.io.BufferedReader;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.lang.reflect.Proxy;
@@ -69,8 +70,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class ProcessObserverUtil {
     private static boolean audioBlocksPrimarySafe(int userId, String packageName) {
         if (!AudioPlaybackGuard.blocks(userId, packageName)) return false;
-        if (CgroupFreezeUtil.hasActivePrimaryAppScopeSession(userId, packageName, -1))
-            CgroupFreezeUtil.markPrimaryIntegrityFailure(userId, packageName, "audio-guard-primary");
+        if (GuardEvents.hasActivePrimaryAppScopeSession(userId, packageName, -1))
+            GuardEvents.markPrimaryIntegrityFailure(userId, packageName, "audio-guard-primary");
         return true;
     }
 
@@ -150,8 +151,7 @@ final class ProcessObserverUtil {
 
     private static String finishRetainingOwnership(int token, WatchSession session, String reason) {
         String result = session.finish(reason);
-        boolean complete;
-        synchronized (session) { complete = session.cgroupFreezeTokens.isEmpty(); }
+        boolean complete = "false".equals(summaryValue(result, "stateRetained", "true"));
         if (complete) {
             synchronized (ProcessObserverUtil.class) {
                 if (SESSIONS.get(token) == session) SESSIONS.remove(token);
@@ -186,7 +186,7 @@ final class ProcessObserverUtil {
                     + AppWakeBlockUtil.restorePersistedObserverToken(token, "process-observer-stop-missing-" + token, expectedUserId, expectedPackageName);
         }
         String result = session.finish("stop-token-" + token);
-        boolean released = session.cgroupFreezeTokens.isEmpty() && !result.contains("stateRetained=true");
+        boolean released = "false".equals(summaryValue(result, "stateRetained", "true")) && !result.contains("stateRetained=true");
         if (released) { SESSIONS.remove(token); deleteBatchState(token); }
         return new OperationResult("observer-stop", released).token(token)
                 .restoration(released, released).appendTo(result);
@@ -430,6 +430,60 @@ final class ProcessObserverUtil {
         return new RestoreSessionActionDecision(isRestoreHardFreezePackage(pkg) ? "guard-stop" : "guard-stop:nologd", "policy-smart");
     }
 
+    static boolean canStopRestoreRespawn(int user, String pkg, int uid) {
+        String home = resolveDefaultHomePackage(user), ime = resolveDefaultImePackage(user);
+        if (pkg.equals(home) || pkg.equals(ime)) return false;
+        if (home.isEmpty() || ime.isEmpty()) {
+            try {
+                PackageManager pm = NotificationUtil.notificationUser(HiddenApiHelper.getContext(), user)
+                        .getPackageManager();
+                if (!excludedFromMissingRoles(pm, user, pkg, uid, home.isEmpty(), ime.isEmpty())) return false;
+            } catch (Exception | LinkageError unavailable) {
+                return false;
+            }
+        }
+        return !AudioPlaybackGuard.blocks(user, pkg);
+    }
+
+    // Only on a witnessed respawn with an unresolved role. Never cache a negative
+    // across a stop, install or writer promotion. The daemon runs as root.
+    private static boolean excludedFromMissingRoles(PackageManager pm, int user, String pkg,
+            int uid, boolean home, boolean ime) throws Exception {
+        if (uid < 0 || uid / 100000 != user || uid % 100000 < 10000 || uid % 100000 > 19999) return false;
+        int flags = PackageManager.MATCH_DIRECT_BOOT_AWARE | PackageManager.MATCH_DIRECT_BOOT_UNAWARE
+                | PackageManager.MATCH_DISABLED_COMPONENTS | PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS;
+        ApplicationInfo target = pm.getApplicationInfo(pkg, flags);
+        if (target == null || target.uid != uid || !pkg.equals(target.packageName)) return false;
+        String[] owners = pm.getPackagesForUid(uid);
+        if (owners == null || owners.length != 1 || !pkg.equals(owners[0])) return false;
+        if (home && !outsideCandidates(pm, user, pkg, uid, flags, true)) return false;
+        return !ime || outsideCandidates(pm, user, pkg, uid, flags, false);
+    }
+
+    private static boolean outsideCandidates(PackageManager pm, int user, String pkg, int uid,
+            int flags, boolean home) {
+        Intent intent = home ? new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                : new Intent(android.view.inputmethod.InputMethod.SERVICE_INTERFACE);
+        intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+        List<ResolveInfo> candidates = home ? pm.queryIntentActivities(intent, flags)
+                : pm.queryIntentServices(intent, flags);
+        // An empty global result cannot distinguish a missing role from a failed query.
+        if (candidates == null || candidates.isEmpty()) return false;
+        for (ResolveInfo candidate : candidates) {
+            if (candidate == null) return false;
+            ComponentInfo c = home ? candidate.activityInfo : candidate.serviceInfo;
+            if (c == null || c.applicationInfo == null || c.packageName == null || c.packageName.isEmpty()
+                    || !c.packageName.equals(c.applicationInfo.packageName)
+                    || c.applicationInfo.uid < 0 || c.applicationInfo.uid / 100000 != user
+                    || pkg.equals(c.packageName) || uid == c.applicationInfo.uid) return false;
+        }
+        // Cross-check the specific target in case an OEM trims broad results.
+        intent.setPackage(pkg);
+        List<ResolveInfo> direct = home ? pm.queryIntentActivities(intent, flags)
+                : pm.queryIntentServices(intent, flags);
+        return direct != null && direct.isEmpty();
+    }
+
     private static String resolveDefaultHomePackage(int userId) {
         try {
             AppStateEngine.EngineResponse response = AppStateEngine.defaultHome(userId);
@@ -539,7 +593,7 @@ final class ProcessObserverUtil {
                     versionCode = longVersionCode(pi);
                     if (pm != null) {
                         try {
-                            CharSequence cs = pi.applicationInfo.loadLabel(pm);
+                            CharSequence cs = PackageManagerUtil.label(pm, pi.applicationInfo);
                             if (cs != null && cs.length() > 0) finalLabel = cs.toString();
                         } catch (Throwable ignored) {}
                     }
@@ -756,7 +810,7 @@ final class ProcessObserverUtil {
                         throw new java.io.IOException("batch token identity mismatch");
                     String summary = session.finish("batch-stop-token-" + token);
                     long stopMs = Math.max(0L, System.currentTimeMillis() - stopT0);
-                    if (!BackupGuardRelease.observerRestored(summary)) throw new java.io.IOException("batch guard restore incomplete");
+                    if (!GuardEvents.observerRestored(summary)) throw new java.io.IOException("batch guard restore incomplete");
                     SESSIONS.remove(token);
                     boolean deleted = deleteBatchState(token);
                     if (deleted) {
@@ -787,7 +841,7 @@ final class ProcessObserverUtil {
                     appendBatchStopSummaryRow(summaryTsv, token, pkg, label, "failed", false, false, session.action,
                             String.valueOf(session.events.get()), String.valueOf(session.matches.get()), String.valueOf(session.actions.get()),
                             String.valueOf(session.taskEvents.get()), String.valueOf(session.nativeLogdEvents.get()), String.valueOf(session.nativeLogdMatches.get()),
-                            String.valueOf(session.cgroupFreezeTokens.size()), String.valueOf(session.wakeBlockToken), String.valueOf(stopMs),
+                            "-1", String.valueOf(session.wakeBlockToken), String.valueOf(stopMs),
                             t.getClass().getSimpleName(), "exception");
                     summaryRows++;
                 }
@@ -994,7 +1048,7 @@ final class ProcessObserverUtil {
         String wake = "";
         String cgroup = "";
         try { wake = AppWakeBlockUtil.restorePersistedObserverToken(token, reason, userId, safePkg); } catch (Throwable t) { wake = "APP_WAKE_BLOCK_PERSISTENT_RESTORE_FAILED exception=" + sanitize(t.getClass().getName()) + " message=" + sanitize(t.getMessage()) + "\n"; }
-        try { cgroup = CgroupFreezeUtil.restoreObserverPackage(userId, safePkg, reason); } catch (Throwable t) { cgroup = "CGROUP_FREEZE_PERSISTENT_RESTORE_PACKAGE_FAILED exception=" + sanitize(t.getClass().getName()) + " message=" + sanitize(t.getMessage()) + "\n"; }
+        try { cgroup = GuardEvents.restoreObserverPackage(userId, safePkg, reason); } catch (Throwable t) { cgroup = "CGROUP_FREEZE_PERSISTENT_RESTORE_PACKAGE_FAILED exception=" + sanitize(t.getClass().getName()) + " message=" + sanitize(t.getMessage()) + "\n"; }
         out.append(sanitizeMultiLineLocal(wake)).append('\n');
         out.append(sanitizeMultiLineLocal(cgroup)).append('\n');
         boolean wakeOk = OperationResult.isOk(wake, "wake-restore-observer");
@@ -1049,9 +1103,9 @@ final class ProcessObserverUtil {
                 + " directTopCheck=1 dumpsys=0\n";
     }
 
-    static boolean resumePausedPids(int userId, String pkg, String csv) {
-        if (csv.equals("-")) return true;
-        return CgroupFreezeUtil.resumePackagePids(userId, pkg, csv);
+    static String guardPids(int user, String pkg) {
+        String csv = pidCsv(findAliveProcesses(user, pkg, -1));
+        return csv.isEmpty() ? "none" : csv;
     }
 
     static String wchanStatus(int userId, String packageName, String expect) {
@@ -1064,7 +1118,7 @@ final class ProcessObserverUtil {
             // Same fresh package PID scan as foregroundStatus; top activity is
             // irrelevant to WCHAN, so no ActivityTask query is necessary.
             String pids = pidCsv(findAliveProcesses(userId, pkg, -1));
-            String nativeOut = pids.isEmpty() ? "" : CgroupFreezeUtil.wchanPidList(userId, pids, expect);
+            String nativeOut = pids.isEmpty() ? "" : GuardEvents.wchanPidList(userId, pids, expect);
             if (!pids.isEmpty() && !nativeOut.contains("CGFREEZER_WCHAN_DONE ")) {
                 return "PROCESS_OBSERVER_WCHAN_ERROR reason=native_response\n";
             }
@@ -1213,9 +1267,9 @@ final class ProcessObserverUtil {
                 || !service.isBinderAlive()) return "NOT_READY\n";
         for (WatchSession session : sessionsSnapshot()) {
             if (session.userId != userId || !pkg.equals(session.packageName)) continue;
-            int token = CgroupFreezeUtil.nativeBackupObserverToken(userId, pkg);
+            int token = GuardEvents.nativeBackupObserverToken(userId, pkg);
             if (token <= 0 || !Integer.toString(token).equals(expectedToken)
-                    || CgroupFreezeUtil.primaryIntegrityFailed()) return "NOT_READY\n";
+                    || GuardEvents.primaryIntegrityFailed()) return "NOT_READY\n";
             NativeLogdObserver source = session.nativeLogdObserver;
             // Restore batches deliberately use Binder without a logd reader.
             // A required but disconnected reader must never count as this mode.
@@ -1225,7 +1279,7 @@ final class ProcessObserverUtil {
                 // The batch may predate APK installation. Bind only a missing
                 // UID, and only to the PM owner of this exact live scope.
                 int current = resolveTargetUid(userId, pkg);
-                if (!CgroupFreezeUtil.matchesRespawnUid(userId, pkg, token, current)) return "NOT_READY\n";
+                if (!GuardEvents.matchesRespawnUid(userId, pkg, token, current)) return "NOT_READY\n";
                 session.targetUid = uid = current;
             }
             // Reject an observation gap even if the global listener has
@@ -1253,7 +1307,8 @@ final class ProcessObserverUtil {
                     || source.kernelEvents.getActiveCount() != 0 || !source.kernelEvents.getQueue().isEmpty())) {
                 return "NOT_READY\n";
             }
-            if (CgroupFreezeUtil.matchesRespawnUid(userId, pkg, token, uid)
+            if (session.nativeLogdObserver == source && session.targetUid == uid
+                    && GuardEvents.matchesRespawnUid(userId, pkg, token, uid)
                     && generation == GLOBAL_LOSS_GENERATION.get() && service == GLOBAL_PROCESS_SERVICE
                     && service.isBinderAlive() && (binderOnly || source.subscribed) && session.running.get()
                     && !session.gapPending.get() && session.matches.get() == seen
@@ -1721,7 +1776,7 @@ final class ProcessObserverUtil {
             return "APP_KILL_GUARD_FAILED reason=empty-package\n";
         }
         int uid = resolveTargetUid(userId, pkg);
-        GuardResult result = runGuardStop(userId, pkg, uid, mode, "direct", -1, -1, "");
+        GuardResult result = runGuardStop(userId, pkg, uid, mode, "direct", -1, -1, "", -1, cgroupFreezerPreferredForAction(pkg, mode));
         for (String line : result.lines) {
             out.append(now()).append(' ').append(line).append('\n');
         }
@@ -1947,7 +2002,7 @@ final class ProcessObserverUtil {
     }
 
     private static final class WatchSession {
-        private final StringBuilder stopDetails = new StringBuilder();
+        final boolean preferFreeze;
         final int userId;
         final String packageName;
         final long durationMs;
@@ -1974,9 +2029,6 @@ final class ProcessObserverUtil {
         final AtomicInteger nativeLogdMatches = new AtomicInteger(0);
         final AtomicInteger nativeLogdStarts = new AtomicInteger(0);
         final AtomicInteger nativeLogdDeaths = new AtomicInteger(0);
-        final List<Integer> cgroupFreezeTokens = new ArrayList<>();
-        final List<Integer> cgroupFrozenPids = new ArrayList<>();
-        final Map<Integer, List<Integer>> cgroupTokenPids = new HashMap<>();
         final CountDownLatch done = new CountDownLatch(1);
         volatile int targetUid = -1;
         volatile Object observer;
@@ -2000,6 +2052,8 @@ final class ProcessObserverUtil {
             this.durationMs = durationMs;
             this.nativeLogdEnabled = nativeLogdEnabledFromAction(action);
             this.action = normalizeAction(action);
+            this.preferFreeze = !"monitor".equals(this.action) && !"log".equals(this.action)
+                    && cgroupFreezerPreferredForAction(packageName, this.action);
             this.wakeBlockMode = ""; // Retain the legacy status field only.
             this.logPath = logPath == null ? "" : logPath.trim();
         }
@@ -2033,17 +2087,27 @@ final class ProcessObserverUtil {
             running.set(false);
             signalProvider();
             stopNativeLogdObserverIfNeeded(reason);
-            synchronized (this) {
-                stopIntegratedCgroupFreezerIfNeeded(reason);
+            String stop = "cgroupFreezeTokens=0 cgroupFrozenPids=0 stateRetained=false\n";
+            if (preferFreeze) synchronized (this) {
+                try {
+                    stop = GuardEvents.call("observerFinish", token, userId, packageName, reason);
+                    if (!stop.startsWith("cgroupFreezeTokens=") || stop.indexOf('\n') < 0)
+                        throw new IllegalStateException("invalid observer release receipt");
+                } catch (RuntimeException failure) {
+                    stop = "cgroupFreezeTokens=-1 cgroupFrozenPids=-1 stateRetained=true\n"
+                            + "PROCESS_OBSERVER_CGROUP_FREEZER_STOP_FAILED error=" + sanitize(failure.toString()) + "\n";
+                }
             }
+            int split = stop.indexOf('\n');
+            String stopDetails = stop.substring(split + 1);
+            if (!stopDetails.isEmpty()) logLine(stopDetails.trim());
             String summary = "PROCESS_OBSERVER_DONE reason=" + sanitize(reason)
                     + " user=" + userId
                     + " package=" + packageName
                     + " targetUid=" + targetUid
                     + " wakeBlockMode=" + (wakeBlockMode.isEmpty() ? "none" : wakeBlockMode)
                     + " wakeBlockToken=" + wakeBlockToken
-                    + " cgroupFreezeTokens=" + cgroupFreezeTokens.size()
-                    + " cgroupFrozenPids=" + cgroupFrozenPids.size()
+                    + " " + stop.substring(0, split)
                     + " events=" + events.get()
                     + " matches=" + matches.get()
                     + " actions=" + actions.get()
@@ -2071,7 +2135,7 @@ final class ProcessObserverUtil {
             if (line.startsWith("CGFREEZER_LOGD_WATCH_START")) {
                 logdListenMs = android.os.SystemClock.elapsedRealtime();
                 logdStartup = "listening";
-                logLine("PROCESS_OBSERVER_NATIVE_LOGD_START helper=1 detail=" + sanitize(line));
+                logLine("PROCESS_OBSERVER_NATIVE_LOGD_START transport=guard detail=" + sanitize(line));
                 return;
             }
             if (line.startsWith("CGFREEZER_LOGD_DISCONNECTED")) {
@@ -2084,7 +2148,7 @@ final class ProcessObserverUtil {
             }
             if (line.startsWith("CGFREEZER_LOGD_WATCH_DONE")) {
                 if (logdListenMs < 0) logdStartup = "ended-before-listen-" + sanitize(valueOfLineKey(line, "reason"));
-                logLine("PROCESS_OBSERVER_NATIVE_LOGD_DONE helper=1 detail=" + sanitize(line));
+                logLine("PROCESS_OBSERVER_NATIVE_LOGD_DONE transport=guard detail=" + sanitize(line));
                 return;
             }
             if (!line.startsWith("CGFREEZER_LOGD_EVENT")) {
@@ -2109,7 +2173,7 @@ final class ProcessObserverUtil {
                 nativeLogdStarts.incrementAndGet();
                 if (callbacksReady && uid == targetUid && packageName.equals(processName)
                         && !"monitor".equals(action) && !"log".equals(action)) {
-                    CgroupFreezeUtil.hintMainBirth(userId, packageName, uid, pid);
+                    GuardEvents.hintMainBirth(userId, packageName, uid, pid);
                 }
             }
             if ("am_proc_died".equals(type)) nativeLogdDeaths.incrementAndGet();
@@ -2141,7 +2205,7 @@ final class ProcessObserverUtil {
                     // A wakeup alone cannot replace the normal RESCAN.
                     if ("RESCAN".equals(fastOutcome) && pid > 0 && uid == targetUid
                             && packageName.equals(processName) && !audioBlocksPrimarySafe(userId, packageName)
-                            && CgroupFreezeUtil.reconcileBoundRename(userId, packageName, uid, pid, true)) {
+                            && GuardEvents.reconcileBoundRename(userId, packageName, uid, pid, true)) {
                         logLine("PROCESS_OBSERVER_START_RENAME_VERIFIED pid=" + pid);
                         return;
                     }
@@ -2150,13 +2214,13 @@ final class ProcessObserverUtil {
             } else if ("am_proc_bound".equals(type) && uid == targetUid && pid > 0
                     && !audioBlocksPrimarySafe(userId, packageName)) {
                 String result = fastOutcome != null ? fastOutcome
-                        : CgroupFreezeUtil.observePrimaryUidBound(userId, packageName, uid, pid);
+                        : GuardEvents.observePrimaryUidBound(userId, packageName, uid, pid);
                 logLine("PROCESS_OBSERVER_UID_BOUND pid=" + pid + " outcome=" + result);
                 if ("RESCAN".equals(result)
                         && !(processName.equals(packageName)
-                            && CgroupFreezeUtil.reconcileBoundRename(userId, packageName, uid, pid))
+                            && GuardEvents.reconcileBoundRename(userId, packageName, uid, pid))
                         && primaryEventNeedsCoverage(pid)
-                        && !CgroupFreezeUtil.isOwnedPidFrozen(userId, packageName, pid)) {
+                        && !GuardEvents.isOwnedPidFrozen(userId, packageName, pid)) {
                     performAction("native-logd-am_proc_bound", pid, uid, processName, fastOutcome);
                 }
             }
@@ -2212,7 +2276,7 @@ final class ProcessObserverUtil {
             if (!callbacksReady || pid <= 0 || uid != targetUid || "monitor".equals(action) || "log".equals(action)
                     || AudioPlaybackGuard.blocks(userId, packageName)) return null;
             long start = android.os.SystemClock.elapsedRealtime();
-            String result = CgroupFreezeUtil.observeBackupProcessFast(userId, packageName, uid, pid, event);
+            String result = GuardEvents.observeBackupProcessFast(userId, packageName, uid, pid, event);
             if (result != null) logLine("PROCESS_OBSERVER_UID_FAST package=" + packageName
                     + " event=" + event + " pid=" + pid + " outcome=" + result
                     + " handlerMs=" + (android.os.SystemClock.elapsedRealtime() - start));
@@ -2226,7 +2290,7 @@ final class ProcessObserverUtil {
         private boolean nativeBackupEventsReady() {
             NativeLogdObserver observer = nativeLogdObserver;
             return callbacksReady && observer != null && observer.subscribed
-                    && CgroupFreezeUtil.nativeBackupObserverToken(userId, packageName) > 0;
+                    && GuardEvents.nativeBackupObserverToken(userId, packageName) > 0;
         }
 
         private boolean primaryEventNeedsCoverage(int pid) {
@@ -2238,8 +2302,8 @@ final class ProcessObserverUtil {
 
         private boolean refreshPrimaryCgroupIfActive(String callback, List<PidInfo> alive, String stage, int eventPid, String priorObservation) {
             // Primary ownership overrides observer policy, including guard-stop for IME.
-            if (!CgroupFreezeUtil.hasActivePrimaryAppScopeSession(userId, packageName, -1)) return false;
-            if (CgroupFreezeUtil.primaryIntegrityFailed()) return true;
+            if (!GuardEvents.hasActivePrimaryAppScopeSession(userId, packageName, -1)) return false;
+            if (GuardEvents.primaryIntegrityFailed()) return true;
             try {
             long nowMs = System.currentTimeMillis();
             boolean died = isProcessDiedCallback(callback);
@@ -2252,21 +2316,21 @@ final class ProcessObserverUtil {
             if (eventPid > 0 && "RESCAN".equals(priorObservation)
                     && "native-logd-am_proc_start".equals(callback)
                     && nativeBackupEventsReady()
-                    && CgroupFreezeUtil.hasNativeLeafObserver(userId, packageName)) {
+                    && GuardEvents.hasNativeLeafObserver(userId, packageName)) {
                 String latest = observeBackupProcessFast(eventPid, targetUid, "refresh");
                 if (nativeCoveredEvent(latest)) {
                     logLine("PROCESS_OBSERVER_RECONCILED_START pid=" + eventPid + " outcome=" + latest);
                     return true;
                 }
                 if ("HARD".equals(latest)) {
-                    CgroupFreezeUtil.markPrimaryIntegrityFailure(userId, packageName, "observer-start-recheck");
+                    GuardEvents.markPrimaryIntegrityFailure(userId, packageName, "observer-start-recheck");
                     return true;
                 }
             }
             String observation = "RESCAN".equals(priorObservation) ? priorObservation
-                    : CgroupFreezeUtil.observePrimaryUid(userId, packageName, targetUid, eventPid, died);
+                    : GuardEvents.observePrimaryUid(userId, packageName, targetUid, eventPid, died);
             if ("HARD".equals(observation)) {
-                CgroupFreezeUtil.markPrimaryIntegrityFailure(userId, packageName, "observer-uid-guard-unconfirmed");
+                GuardEvents.markPrimaryIntegrityFailure(userId, packageName, "observer-uid-guard-unconfirmed");
                 return true;
             }
             if (!"RESCAN".equals(observation)) {
@@ -2280,10 +2344,10 @@ final class ProcessObserverUtil {
             // for every coverage check if native handling is incomplete.
             boolean exactStart = alive == null && eventPid > 0 && "RESCAN".equals(priorObservation)
                     && "native-logd-am_proc_start".equals(callback) && nativeBackupEventsReady()
-                    && CgroupFreezeUtil.hasNativeLeafObserver(userId, packageName);
+                    && GuardEvents.hasNativeLeafObserver(userId, packageName);
             if (alive == null && !exactStart) alive = findAliveProcesses(userId, packageName, targetUid);
             if (died && alive != null && alive.isEmpty()
-                    && CgroupFreezeUtil.recordPrimaryProcessDeath(userId, packageName, targetUid, eventPid)) {
+                    && GuardEvents.recordPrimaryProcessDeath(userId, packageName, targetUid, eventPid)) {
                 logLine("PROCESS_OBSERVER_PRIMARY_DEATH_RECORDED pid=" + eventPid + " package=" + packageName);
                 return true;
             }
@@ -2291,11 +2355,11 @@ final class ProcessObserverUtil {
             boolean covered = alive != null && elapsed >= 0L && elapsed < 250L && !alive.isEmpty();
             if (covered) {
                 for (PidInfo info : alive) {
-                    if (info == null || !CgroupFreezeUtil.isOwnedPidFrozen(userId, packageName, info.pid)) { covered = false; break; }
+                    if (info == null || !GuardEvents.isOwnedPidFrozen(userId, packageName, info.pid)) { covered = false; break; }
                 }
             }
             if (covered && primaryEventNeedsCoverage(eventPid)
-                    && !CgroupFreezeUtil.isOwnedPidFrozen(userId, packageName, eventPid)) covered = false;
+                    && !GuardEvents.isOwnedPidFrozen(userId, packageName, eventPid)) covered = false;
             if (covered) {
                 logLine("PROCESS_OBSERVER_PRIMARY_CGROUP_REFRESH_SKIP reason=debounce"
                         + " stage=" + sanitize(stage)
@@ -2306,7 +2370,7 @@ final class ProcessObserverUtil {
                 lastFinalOkMs = nowMs;
                 return true;
             }
-            String result = CgroupFreezeUtil.refreshPrimaryAppScopePackageFreeze(userId, packageName,
+            String result = GuardEvents.refreshPrimaryAppScopePackageFreeze(userId, packageName,
                     "processObserver-" + safeWord(stage) + "-" + safeWord(callback), 1000,
                     "RESCAN".equals(priorObservation) ? eventPid : -1);
             if ("native-logd-am_proc_start".equals(callback) && eventPid > 0
@@ -2319,15 +2383,15 @@ final class ProcessObserverUtil {
             // am_proc_start may precede the child's package cmdline. A package scan
             // can otherwise succeed for only the old parent and miss this sole event.
             if (primaryCoveragePending(alive, eventPid)
-                    && CgroupFreezeUtil.hasActivePrimaryAppScopeSession(userId, packageName, -1)
+                    && GuardEvents.hasActivePrimaryAppScopeSession(userId, packageName, -1)
                     && OperationResult.isCompleted(result, "cgroup-refresh")) {
                 // Wait only on the identified rename notification. It
                 // carries no coverage authority. Recheck live receipts
                 // and reconcile once through the native package guard.
                 if (eventPid > 0 && !died)
-                    CgroupFreezeUtil.reconcileBoundRename(userId, packageName, targetUid, eventPid);
+                    GuardEvents.reconcileBoundRename(userId, packageName, targetUid, eventPid);
                 if (primaryCoveragePending(alive, eventPid))
-                    result = CgroupFreezeUtil.refreshPrimaryAppScopePackageFreeze(userId, packageName,
+                    result = GuardEvents.refreshPrimaryAppScopePackageFreeze(userId, packageName,
                             "processObserver-event-pid", 1000);
             }
             boolean eventCovered = !primaryCoveragePending(alive, eventPid);
@@ -2353,18 +2417,18 @@ final class ProcessObserverUtil {
                     logLine(sanitize(line));
                 }
             }
-            String reconciled = CgroupFreezeUtil.reconcileBackupObserverRefresh(userId, packageName, targetUid, eventPid);
+            String reconciled = GuardEvents.reconcileBackupObserverRefresh(userId, packageName, targetUid, eventPid);
             if (!"HARD".equals(reconciled)) {
                 logLine("PROCESS_OBSERVER_PRIMARY_REFRESH_RECONCILED package=" + packageName
                         + " callback=" + sanitize(callback) + " pid=" + eventPid + " outcome=" + reconciled);
                 return true;
             }
-            if (CgroupFreezeUtil.hasActivePrimaryAppScopeSession(userId, packageName, -1))
-                CgroupFreezeUtil.markPrimaryIntegrityFailure(userId, packageName, OperationResult.isSkipped(result, "cgroup-refresh") ? "observer-refresh-live-event-uncovered" : "observer-refresh-failed");
+            if (GuardEvents.hasActivePrimaryAppScopeSession(userId, packageName, -1))
+                GuardEvents.markPrimaryIntegrityFailure(userId, packageName, OperationResult.isSkipped(result, "cgroup-refresh") ? "observer-refresh-live-event-uncovered" : "observer-refresh-failed");
             return true; // handled: never fall through to force-stop a protected package
             } catch (Throwable failure) {
-                if (CgroupFreezeUtil.hasActivePrimaryAppScopeSession(userId, packageName, -1))
-                    CgroupFreezeUtil.markPrimaryIntegrityFailure(userId, packageName, "observer-refresh-exception");
+                if (GuardEvents.hasActivePrimaryAppScopeSession(userId, packageName, -1))
+                    GuardEvents.markPrimaryIntegrityFailure(userId, packageName, "observer-refresh-exception");
                 logLine("PROCESS_OBSERVER_PRIMARY_CGROUP_REFRESH_EXCEPTION package=" + packageName
                         + " exception=" + failure.getClass().getSimpleName() + " killFallback=false");
                 return true;
@@ -2372,7 +2436,7 @@ final class ProcessObserverUtil {
         }
 
         private boolean acknowledgeDepartedBackupPid(String callback, int pid) {
-            if (!CgroupFreezeUtil.observeDepartedBackupPid(userId, packageName, targetUid, pid)) return false;
+            if (!GuardEvents.observeDepartedBackupPid(userId, packageName, targetUid, pid)) return false;
             logLine("PROCESS_OBSERVER_DEPARTED_CALLBACK pid=" + pid
                     + " package=" + packageName + " callback=" + sanitize(callback));
             return true;
@@ -2454,13 +2518,13 @@ final class ProcessObserverUtil {
             // a verified frozen receipt can finish this callback early.
             if (pid > 0 && "RESCAN".equals(priorObservation)
                     && !isProcessDiedCallback(callback) && nativeBackupEventsReady()
-                    && CgroupFreezeUtil.hasNativeLeafObserver(userId, packageName)
-                    && CgroupFreezeUtil.observeLeafProcessHint(userId, packageName, pid)) {
+                    && GuardEvents.hasNativeLeafObserver(userId, packageName)
+                    && GuardEvents.observeLeafProcessHint(userId, packageName, pid)) {
                 logLine("PROCESS_OBSERVER_RESCAN_EXACT pid=" + pid + " callback=" + sanitize(callback));
                 return;
             }
             boolean exactV1Event = pid > 0 && "RESCAN".equals(priorObservation)
-                    && CgroupFreezeUtil.hasV1BackupScope(userId, packageName);
+                    && GuardEvents.hasV1BackupScope(userId, packageName);
             if (refreshPrimaryCgroupIfActive(callback, exactV1Event ? java.util.Collections.emptyList() : null,
                     "action", pid, priorObservation)) return;
             List<PidInfo> alive = findAliveProcesses(userId, packageName, targetUid >= 0 ? targetUid : uid);
@@ -2471,7 +2535,8 @@ final class ProcessObserverUtil {
             boolean targetTop = top != null && packageName.equals(top.packageName);
             long rawElapsed = lastFinalOkMs > 0L ? nowMs - lastFinalOkMs : Long.MAX_VALUE;
             long elapsed = rawElapsed < 0L ? 0L : rawElapsed;
-            if (eventPidAlreadyFrozen(pid)) {
+            String[] probe = preferFreeze ? observerProbe(pid, alive) : null;
+            if (probe != null && "event".equals(probe[0])) {
                 logLine("PROCESS_OBSERVER_ACTION actionNo=" + n
                         + " DEBOUNCE_SKIP reason=pid-already-cgroup-frozen"
                         + " pid=" + pid
@@ -2483,12 +2548,11 @@ final class ProcessObserverUtil {
                         + " callback=" + sanitize(callback));
                 return;
             }
-            if (cgroupFreezerPreferredForAction(packageName, action)) pruneStaleCgroupTokens(alive, callback);
-            if (cgroupFreezerPreferredForAction(packageName, action) && pid <= 0 && allAlivePidsAlreadyFrozen(alive)) {
+            if (probe != null && "all".equals(probe[0])) {
                 logLine("PROCESS_OBSERVER_ACTION actionNo=" + n
                         + " PROCESS_OBSERVER_CGROUP_FREEZE_REUSE reason=package-pids-already-frozen"
                         + " pid=-1"
-                        + " cgroupTokens=" + cgroupFreezeTokens.size()
+                        + " cgroupTokens=" + probe[1]
                         + " alivePids=" + pidCsv(alive)
                         + " topPackage=" + (top == null ? "" : sanitize(top.packageName))
                         + " topTarget=" + targetTop
@@ -2496,18 +2560,18 @@ final class ProcessObserverUtil {
                 lastFinalOkMs = System.currentTimeMillis();
                 return;
             }
-            if (cgroupFreezerPreferredForAction(packageName, action) && pid <= 0 && !targetTop) {
+            if (preferFreeze && pid <= 0 && !targetTop) {
                 logLine("PROCESS_OBSERVER_ACTION actionNo=" + n
                         + " PACKAGE_SCOPE_TRIGGER reason=target-alive-not-top-cgroup-freeze"
                         + " pid=-1"
-                        + " cgroupTokens=" + cgroupFreezeTokens.size()
+                        + " cgroupTokens=" + probe[1]
                         + " alive=" + (!alive.isEmpty())
                         + " alivePids=" + pidCsv(alive)
                         + " topPackage=" + (top == null ? "" : sanitize(top.packageName))
                         + " topTarget=false"
                         + " callback=" + sanitize(callback));
             }
-            if (cgroupFreezerPreferredForAction(packageName, action) && pid <= 0 && targetTop) {
+            if (preferFreeze && pid <= 0 && targetTop) {
                 logLine("PROCESS_OBSERVER_ACTION actionNo=" + n
                         + " PACKAGE_SCOPE_TRIGGER reason=taskstack-top-target"
                         + " pid=-1 alivePids=" + pidCsv(alive)
@@ -2525,13 +2589,7 @@ final class ProcessObserverUtil {
                         + " callback=" + sanitize(callback));
                 return;
             }
-            GuardResult result = runGuardStop(userId, packageName, targetUid >= 0 ? targetUid : uid, action, callback, pid, uid, processName);
-            if (result.cgroupToken > 0) {
-                cgroupFreezeTokens.add(result.cgroupToken);
-                List<Integer> tokenPids = new ArrayList<>();
-                for (Integer frozenPid : CgroupFreezeUtil.ownedPids(result.cgroupToken)) addFrozenPid(frozenPid, tokenPids);
-                cgroupTokenPids.put(result.cgroupToken, tokenPids);
-            }
+            GuardResult result = runGuardStop(userId, packageName, targetUid >= 0 ? targetUid : uid, action, callback, pid, uid, processName, token, preferFreeze);
             if (!result.finalAlive && !result.skipped) {
                 lastFinalOkMs = System.currentTimeMillis();
             }
@@ -2540,89 +2598,41 @@ final class ProcessObserverUtil {
             }
         }
 
-        private void addFrozenPid(int pid, List<Integer> tokenPids) {
-            if (pid <= 0) return;
-            if (!cgroupFrozenPids.contains(pid)) cgroupFrozenPids.add(pid);
-            if (tokenPids != null && !tokenPids.contains(pid)) tokenPids.add(pid);
-        }
-
-        private void pruneStaleCgroupTokens(List<PidInfo> alive, String callback) {
-            if (cgroupFreezeTokens.isEmpty() || cgroupTokenPids.isEmpty()) return;
-            Set<Integer> aliveSet = new HashSet<>();
-            if (alive != null) {
-                for (PidInfo info : alive) {
-                    if (info != null && info.pid > 0) aliveSet.add(info.pid);
-                }
+        private String[] observerProbe(int pid, List<PidInfo> alive) {
+            String raw = GuardEvents.call("observerProbe", token, userId, packageName, pid, pidCsv(alive));
+            int end = raw.indexOf('\n');
+            if (end >= 0 && end + 1 < raw.length()) logLine(raw.substring(end + 1).trim());
+            String[] receipt = (end >= 0 ? raw.substring(0, end) : raw).split("\t", -1);
+            int count = receipt.length == 2 ? guardNumber(receipt[1]) : -1;
+            if (count < 0 || !("event".equals(receipt[0]) || "all".equals(receipt[0])
+                    || "none".equals(receipt[0]))) {
+                GuardEvents.markPrimaryIntegrityFailure(userId, packageName, "observer-probe-invalid");
+                return new String[]{"none","0"};
             }
-            if (aliveSet.isEmpty()) return;
-            List<Integer> staleTokens = new ArrayList<>();
-            for (Integer token : new ArrayList<>(cgroupFreezeTokens)) {
-                if (token == null || token <= 0) continue;
-                List<Integer> pids = cgroupTokenPids.get(token);
-                if (pids == null || pids.isEmpty()) continue;
-                boolean anyAlive = false;
-                for (Integer oldPid : pids) {
-                    if (oldPid != null && aliveSet.contains(oldPid)) { anyAlive = true; break; }
-                }
-                if (!anyAlive) staleTokens.add(token);
-            }
-            for (Integer token : staleTokens) {
-                if (token == null || token <= 0) continue;
-                List<Integer> oldPids = cgroupTokenPids.get(token);
-                String stopResult = CgroupFreezeUtil.stop(token, userId, packageName);
-                boolean released = OperationResult.isOk(stopResult, "cgroup-stop");
-                if (released) { cgroupTokenPids.remove(token); cgroupFreezeTokens.remove(token); }
-                if (released && oldPids != null) {
-                    for (Integer oldPid : oldPids) {
-                        if (oldPid != null) cgroupFrozenPids.remove(oldPid);
-                    }
-                }
-                logLine("PROCESS_OBSERVER_CGROUP_TOKEN_PRUNE reason=stale-frozen-pids-gone"
-                        + " token=" + token
-                        + " oldPids=" + intPidCsv(oldPids)
-                        + " alivePids=" + pidCsv(alive)
-                        + " callback=" + sanitize(callback)
-                        + " result=" + sanitize(stopResult));
-            }
-        }
-
-        private boolean eventPidAlreadyFrozen(int pid) {
-            return pid > 0 && cgroupFrozenPids.contains(pid) && CgroupFreezeUtil.isOwnedPidFrozen(userId, packageName, pid);
-        }
-
-        private boolean allAlivePidsAlreadyFrozen(List<PidInfo> alive) {
-            if (alive == null || alive.isEmpty() || cgroupFreezeTokens.isEmpty()) return false;
-            for (PidInfo info : alive) {
-                if (info == null || info.pid <= 0 || !eventPidAlreadyFrozen(info.pid)) return false;
-            }
-            return true;
+            return receipt;
         }
 
         private synchronized boolean tryFastCgroupFreezeTopTarget(String callback, List<PidInfo> alive) {
             if (!running.get() || "monitor".equals(action) || "log".equals(action)) return false;
             if (audioBlocksPrimarySafe(userId, packageName)) return true;
-            if (!cgroupFreezerPreferredForAction(packageName, action)) return false;
+            if (!preferFreeze) return false;
             if (alive == null || alive.isEmpty()) return false;
             if (refreshPrimaryCgroupIfActive(callback, alive, "top-fast", -1, null)) return true;
-            pruneStaleCgroupTokens(alive, callback);
-            if (allAlivePidsAlreadyFrozen(alive)) {
+            String[] probe = observerProbe(-1, alive);
+            if ("all".equals(probe[0])) {
                 logLine("PROCESS_OBSERVER_CGROUP_FREEZE_REUSE reason=top-target-fast-already-frozen"
                         + " package=" + packageName
-                        + " tokenCount=" + cgroupFreezeTokens.size()
+                        + " tokenCount=" + probe[1]
                         + " alivePids=" + pidCsv(alive)
                         + " callback=" + sanitize(callback));
                 lastFinalOkMs = System.currentTimeMillis();
                 return true;
             }
             long startMs = System.currentTimeMillis();
-            String freezeResult = CgroupFreezeUtil.start(userId, packageName, -1, 1000, "processObserver-fast-top");
-            int freezeToken = CgroupFreezeUtil.parseToken(freezeResult);
-            boolean freezeOk = CgroupFreezeUtil.isStartOk(freezeResult) && freezeToken > 0;
-            if (freezeToken > 0) cgroupFreezeTokens.add(freezeToken);
+            String freezeResult = GuardEvents.call("observerStart", token, userId, packageName, -1, 1000, "processObserver-fast-top");
+            int freezeToken = GuardEvents.parseToken(freezeResult);
+            boolean freezeOk = GuardEvents.isStartOk(freezeResult) && freezeToken > 0;
             if (freezeOk) {
-                List<Integer> tokenPids = new ArrayList<>();
-                for (Integer frozenPid : CgroupFreezeUtil.ownedPids(freezeToken)) addFrozenPid(frozenPid, tokenPids);
-                cgroupTokenPids.put(freezeToken, tokenPids);
                 lastFinalOkMs = System.currentTimeMillis();
                 logLine("PROCESS_OBSERVER_CGROUP_FAST_FREEZE_OK reason=top-target-fast-freeze"
                         + " package=" + packageName
@@ -2658,27 +2668,17 @@ final class ProcessObserverUtil {
                 logLine("PROCESS_OBSERVER_NATIVE_LOGD_SKIP reason=action-nologd optional=1 action=" + sanitize(action));
                 return;
             }
-            String daemonSocket = CgroupFreezeUtil.nativeDaemonSocketPath();
-            String helper = daemonSocket == null || daemonSocket.isEmpty() ? CgroupFreezeUtil.nativeHelperPath() : daemonSocket;
-            boolean daemonMode = daemonSocket != null && !daemonSocket.isEmpty();
-            if (helper == null || helper.isEmpty()) {
-                logdStartup = "no-helper";
-                logLine("PROCESS_OBSERVER_NATIVE_LOGD_UNAVAILABLE reason=no-helper optional=1");
-                return;
-            }
             try {
-                NativeLogdObserver observer = new NativeLogdObserver(this, helper, daemonMode);
+                NativeLogdObserver observer = new NativeLogdObserver(this);
                 logdStartup = "starting";
                 nativeLogdObserver = observer;
                 observer.start();
-                logLine("PROCESS_OBSERVER_NATIVE_LOGD_LISTEN_STARTING helper=" + sanitize(helper)
-                        + " daemon=" + daemonMode
+                logLine("PROCESS_OBSERVER_NATIVE_LOGD_LISTEN_STARTING transport=guard"
                         + " event_source=LOG_ID_EVENTS tags=am_proc_start,am_proc_bound,am_proc_died optional=1");
             } catch (Throwable t) {
                 nativeLogdObserver = null;
                 logdStartup = "start-failed";
-                logLine("PROCESS_OBSERVER_NATIVE_LOGD_LISTEN_FAILED helper=" + sanitize(helper)
-                        + " daemon=" + daemonMode
+                logLine("PROCESS_OBSERVER_NATIVE_LOGD_LISTEN_FAILED transport=guard"
                         + " exception=" + sanitize(t.getClass().getName())
                         + " message=" + sanitize(t.getMessage())
                         + " optional=1");
@@ -2692,38 +2692,6 @@ final class ProcessObserverUtil {
             String result = observer.stop(reason);
             logLine("PROCESS_OBSERVER_NATIVE_LOGD_STOP reason=" + sanitize(reason)
                     + " result=" + sanitize(result));
-        }
-
-        private void stopIntegratedCgroupFreezerIfNeeded(String reason) {
-            if (cgroupFreezeTokens.isEmpty()) {
-                return;
-            }
-            List<Integer> tokens = new ArrayList<>(cgroupFreezeTokens);
-
-            for (Integer token : tokens) {
-                if (token == null || token <= 0) continue;
-                if (CgroupFreezeUtil.hasActivePrimaryAppScopeSession(userId, packageName, token)) {
-                    String result = CgroupFreezeUtil.deferProcessObserverTokenToPrimaryScope(token, userId, packageName, reason);
-                    if (result != null && result.contains("CGROUP_FREEZE_STOP_PROCESS_OBSERVER_DEFER_OK")) {
-                        cgroupFreezeTokens.remove(token);
-                        cgroupTokenPids.remove(token);
-                        stopDetails.append(result).append('\n');
-                        logLine("PROCESS_OBSERVER_CGROUP_FREEZER_STOP_DEFER integrated=1 token=" + token
-                                + " reason=" + sanitize(reason)
-                                + " result=" + sanitize(result));
-                        continue;
-                    }
-                    logLine("PROCESS_OBSERVER_CGROUP_FREEZER_STOP_DEFER_FALLBACK integrated=1 token=" + token
-                            + " reason=" + sanitize(reason)
-                            + " result=" + sanitize(result));
-                }
-                String result = CgroupFreezeUtil.stop(token, userId, packageName);
-                if (OperationResult.isOk(result, "cgroup-stop")) { cgroupFreezeTokens.remove(token); cgroupTokenPids.remove(token); }
-                stopDetails.append(result).append('\n');
-                logLine("PROCESS_OBSERVER_CGROUP_FREEZER_STOP integrated=1 token=" + token
-                        + " reason=" + sanitize(reason)
-                        + " result=" + sanitize(result));
-            }
         }
 
         private void runPreGuardIfNeeded() {
@@ -2850,7 +2818,7 @@ final class ProcessObserverUtil {
                 if (new File(new File(candidate, uidName), "cgroup.events").isFile()) { base = candidate; break; }
                 if (base == null && new File(candidate, "cgroup.controllers").isFile()) base = candidate;
             }
-            if (CgroupFreezeUtil.hasV1BackupScope(session.userId, session.packageName)) {
+            if (GuardEvents.hasV1BackupScope(session.userId, session.packageName)) {
                 // Android's v1 cpuacct hierarchy publishes per-UID process
                 // groups. It supplies candidates only and has no freezer authority.
                 File accounting = new File("/acct");
@@ -2941,7 +2909,7 @@ final class ProcessObserverUtil {
             // Never arm or attach here. Native validates membership, UID,
             // birth, mount and identity at the actual freeze boundary.
             if (session.running.get() && session.callbacksReady
-                    && CgroupFreezeUtil.observeLeafProcessHint(session.userId, session.packageName,
+                    && GuardEvents.observeLeafProcessHint(session.userId, session.packageName,
                             pid, () -> prepareEmptyLeaf(pid))) {
                 session.logLine("PROCESS_OBSERVER_CGROUP_PID_EVENT pid=" + pid + " outcome=covered source=cpuacct");
             }
@@ -2981,8 +2949,8 @@ final class ProcessObserverUtil {
             synchronized (this) {
                 if (closed || leafEvents.get(pid) != observer) return;
             }
-            String result = CgroupFreezeUtil.hasNativeLeafObserver(session.userId, session.packageName)
-                    ? (CgroupFreezeUtil.observeLeafProcessHint(session.userId, session.packageName, pid) ? "COVERED" : "RESCAN")
+            String result = GuardEvents.hasNativeLeafObserver(session.userId, session.packageName)
+                    ? (GuardEvents.observeLeafProcessHint(session.userId, session.packageName, pid) ? "COVERED" : "RESCAN")
                     : session.observeBackupProcessFast(pid, session.targetUid, "bound");
             if ("COVERED".equals(result)) {
                 session.logLine("PROCESS_OBSERVER_CGROUP_PID_EVENT pid=" + pid + " outcome=covered");
@@ -3009,9 +2977,6 @@ final class ProcessObserverUtil {
 
     private static final class NativeLogdObserver {
         final WatchSession session;
-        final String helper;
-        final boolean daemonMode;
-        volatile Process process;
         volatile LocalSocket socket;
         volatile Thread readerThread;
         final AtomicBoolean active = new AtomicBoolean(false);
@@ -3023,10 +2988,8 @@ final class ProcessObserverUtil {
         final CgroupPidObserver kernelObserver;
         volatile boolean subscribed;
 
-        NativeLogdObserver(WatchSession session, String helper, boolean daemonMode) {
+        NativeLogdObserver(WatchSession session) {
             this.session = session;
-            this.helper = helper;
-            this.daemonMode = daemonMode;
             startEvents = eventExecutor("start", session.token, 32, new ThreadPoolExecutor.AbortPolicy());
             boundEvents = eventExecutor("bound", session.token, 32, new ThreadPoolExecutor.AbortPolicy());
             gapEvents = eventExecutor("gap", session.token, 1, new ThreadPoolExecutor.DiscardPolicy());
@@ -3091,48 +3054,40 @@ final class ProcessObserverUtil {
 
         private InputStream connect() throws Exception {
             long remaining = deadlineMs == 0L ? 0L : Math.max(1L, deadlineMs - android.os.SystemClock.elapsedRealtime());
-            if (daemonMode) {
-                LocalSocket s = new LocalSocket();
-                try {
-                    synchronized (transportLock) {
-                        if (!active.get() || !session.running.get()) throw new InterruptedException("session stopped");
-                        socket = s;
-                    }
-                    s.connect(new LocalSocketAddress(helper, LocalSocketAddress.Namespace.FILESYSTEM));
-                    OutputStream os = s.getOutputStream();
-                    os.write(("SUBSCRIBE " + session.packageName + " " + session.userId + " " + remaining + "\n").getBytes(StandardCharsets.UTF_8));
-                    os.flush();
-                    try { s.shutdownOutput(); } catch (Throwable ignored) {}
-                    synchronized (transportLock) {
-                        if (!active.get() || !session.running.get()) throw new InterruptedException("session stopped");
-                        socket = s;
-                        return s.getInputStream();
-                    }
-                } catch (Exception e) { try { s.close(); } catch (Throwable ignored) {} throw e; }
+            if (!active.get() || !session.running.get()) throw new InterruptedException("session stopped");
+            LocalSocket connected = GuardEvents.subscribe(session.packageName, session.userId, remaining);
+            boolean attached = false;
+            try {
+                synchronized (transportLock) {
+                    // stop() can win while the coordinator opens a subscription.
+                    if (!active.get() || !session.running.get()) throw new InterruptedException("session stopped");
+                    InputStream stream = connected.getInputStream();
+                    socket = connected;
+                    attached = true;
+                    return stream;
+                }
+            } finally {
+                if (!attached) disconnect(connected);
             }
-            ProcessBuilder pb = new ProcessBuilder(helper, "cgfreezer", "watch-logd", session.packageName, String.valueOf(session.userId), String.valueOf(remaining));
-            pb.redirectErrorStream(true);
-            Process p = CgroupFreezeUtil.startPinned(pb);
+        }
+
+        private static void disconnect(LocalSocket s) {
+            if (s == null) return;
+            try { s.shutdownOutput(); } catch (Throwable ignored) {}
+            try { s.shutdownInput(); } catch (Throwable ignored) {}
+            try { s.close(); } catch (Throwable ignored) {}
+        }
+
+        private LocalSocket detachTransport() {
             synchronized (transportLock) {
-                if (!active.get() || !session.running.get()) { p.destroy(); throw new InterruptedException("session stopped"); }
-                process = p;
-                return p.getInputStream();
+                LocalSocket current = socket;
+                socket = null;
+                return current;
             }
         }
 
         private void closeTransport() {
-            LocalSocket s; Process p;
-            synchronized (transportLock) { s = socket; socket = null; p = process; process = null; }
-            if (s != null) {
-                try { s.shutdownOutput(); } catch (Throwable ignored) {}
-                try { s.shutdownInput(); } catch (Throwable ignored) {}
-                try { s.close(); } catch (Throwable ignored) {}
-            }
-            if (p != null) {
-                p.destroy();
-                try { if (!p.waitFor(300, TimeUnit.MILLISECONDS)) p.destroyForcibly(); }
-                catch (InterruptedException e) { p.destroyForcibly(); Thread.currentThread().interrupt(); }
-            }
+            disconnect(detachTransport());
         }
 
         void start() {
@@ -3160,8 +3115,7 @@ final class ProcessObserverUtil {
                                     subscribed = true;
                                     gapChecked = false;
                                     if (reconnects.get() == 0) kernelEvents.execute(kernelObserver::start);
-                                    session.logLine("PROCESS_OBSERVER_NATIVE_LOGD_LISTEN_OK helper=" + sanitize(helper)
-                                            + " daemon=" + daemonMode + " reconnects=" + reconnects.get());
+                                    session.logLine("PROCESS_OBSERVER_NATIVE_LOGD_LISTEN_OK transport=guard reconnects=" + reconnects.get());
                                     queueLogdGap(reconnects.get() > 0 ? "subscription-reconnect" : "subscription-ready");
                                 }
                             }
@@ -3205,8 +3159,7 @@ final class ProcessObserverUtil {
             kernelEvents.shutdownNow();
             Thread stoppingReader = readerThread;
             if (stoppingReader != null) stoppingReader.interrupt();
-            LocalSocket s; Process p;
-            synchronized (transportLock) { s = socket; socket = null; p = process; process = null; }
+            LocalSocket s = detachTransport();
             boolean inputShutdown = s == null;
             boolean outputShutdown = s == null;
             boolean socketClosed = s == null;
@@ -3215,17 +3168,12 @@ final class ProcessObserverUtil {
                 // close alone can leave a Linux blocking read holding the socket
                 // alive. Finish both directions before close so the reader wakes
                 // and the Rust SUBSCRIBE peer watcher receives full shutdown/HUP.
-                // Request-side half-close in start() remains unchanged.
                 try { s.shutdownOutput(); outputShutdown = true; }
                 catch (Throwable e) { stopError = "shutdownOutput:" + e.getClass().getSimpleName(); }
                 try { s.shutdownInput(); inputShutdown = true; }
                 catch (Throwable e) { stopError = "shutdownInput:" + e.getClass().getSimpleName(); }
                 try { s.close(); socketClosed = true; }
                 catch (Throwable e) { stopError = "close:" + e.getClass().getSimpleName(); }
-            }
-            if (p != null) {
-                try { p.destroy(); } catch (Throwable ignored) {}
-                try { if (!p.waitFor(300, TimeUnit.MILLISECONDS)) p.destroyForcibly(); } catch (Throwable ignored) { try { p.destroyForcibly(); } catch (Throwable ignored2) {} }
             }
             Thread t = readerThread;
             if (t != null && t != Thread.currentThread()) {
@@ -3236,7 +3184,7 @@ final class ProcessObserverUtil {
                 session.logLine("PROCESS_OBSERVER_NATIVE_LOGD_STOP_WARN readerStopped=" + readerStopped
                         + " socketClosed=" + socketClosed + " error=" + sanitize(stopError));
             }
-            return "helper=" + sanitize(helper) + " daemon=" + daemonMode + " lines=" + lines.get()
+            return "transport=guard lines=" + lines.get()
                     + " reason=" + sanitize(reason) + " inputShutdown=" + inputShutdown
                     + " outputShutdown=" + outputShutdown + " socketClosed=" + socketClosed
                     + " readerStopped=" + readerStopped + " stopError=" + sanitize(stopError);
@@ -3295,20 +3243,20 @@ final class ProcessObserverUtil {
     }
     private static boolean coveragePending(int userId, String packageName, int targetUid, List<PidInfo> alive, int eventPid) {
         if (candidateNeedsCoverage(packageName, targetUid, eventPid)
-                && !CgroupFreezeUtil.isOwnedPidFrozen(userId, packageName, eventPid)) return true;
+                && !GuardEvents.isOwnedPidFrozen(userId, packageName, eventPid)) return true;
         if (alive != null) for (PidInfo info : alive) {
             if (info != null && candidateNeedsCoverage(packageName, targetUid, info.pid)
-                    && !CgroupFreezeUtil.isOwnedPidFrozen(userId, packageName, info.pid)) return true;
+                    && !GuardEvents.isOwnedPidFrozen(userId, packageName, info.pid)) return true;
         }
         return false;
     }
 
     private static GuardResult runGuardStop(int userId, String packageName, int targetUid, String action,
-                                           String callback, int eventPid, int eventUid, String eventProcess) {
+                                           String callback, int eventPid, int eventUid, String eventProcess, int observerToken, boolean preferFreeze) {
         GuardResult result = new GuardResult();
         try {
             return runGuardStopTracked(result, userId, packageName, targetUid, action,
-                    callback, eventPid, eventUid, eventProcess);
+                    callback, eventPid, eventUid, eventProcess, observerToken, preferFreeze);
         } catch (Throwable failure) {
             // A successful freeze must remain reachable even if later observation fails.
             if (result.cgroupToken <= 0) throw new IllegalStateException("guard observation failed", failure);
@@ -3321,14 +3269,13 @@ final class ProcessObserverUtil {
 
     private static GuardResult runGuardStopTracked(GuardResult result, int userId, String packageName,
                                            int targetUid, String action, String callback,
-                                           int eventPid, int eventUid, String eventProcess) {
+                                           int eventPid, int eventUid, String eventProcess, int observerToken, boolean preferFreeze) {
         if (audioBlocksPrimarySafe(userId, packageName)) {
             result.finalAlive = true;
             result.lines.add("ACTION_RESULT stage=audio-playback-guard skipped=true noForceStop=true noCgroup=true");
             return result;
         }
         String normalized = normalizeAction(action);
-        boolean cgroupFallbackInstantKill = false;
         int uid = targetUid;
         if (uid < 0) uid = resolveTargetUid(userId, packageName);
         TopSnapshot topBefore = findTopApp(userId);
@@ -3347,130 +3294,61 @@ final class ProcessObserverUtil {
         result.lines.add(verifyLine("before", before));
         result.lines.add(killContextLine(killState, topBefore, before, packageName, callback, eventProcess));
 
-        if ("already-dead".equals(killState) && isProcessDiedCallback(callback)
-                && (before == null || before.isEmpty())) {
-            result.finalAlive = false;
-            result.lines.add("ACTION_RESULT stage=already-dead-skip ok=true"
-                    + " pid=" + eventPid
-                    + " noCgroup=true noForceStop=true"
-                    + " reason=dead-event-no-alive");
-            result.lines.add("FINAL result=ok alive=false topTarget="
-                    + isTargetTop(topBefore, packageName)
-                    + " finalStage=already-dead-skip forceStopOk=skipped directKillOk=skipped");
+        String reply = GuardEvents.call("observerAction", observerToken, userId, packageName, uid,
+                normalized, sanitize(callback), eventPid, pidCsv(before), isTargetTop(topBefore, packageName),
+                preferFreeze, killState);
+        int split = reply.indexOf('\n');
+        String[] fields = split < 0 ? new String[0] : reply.substring(0, split).split("\t", -1);
+        int token = fields.length == 3 ? guardNumber(fields[0]) : Integer.MIN_VALUE;
+        if (token < -1 || !("true".equals(fields[1]) || "false".equals(fields[1]))
+                || !("true".equals(fields[2]) || "false".equals(fields[2]))) {
+            GuardEvents.markPrimaryIntegrityFailure(userId, packageName, "observer-action-invalid");
+            result.finalAlive = true;
+            result.lines.add("FINAL result=still-alive-or-unverified reason=malformed-observer-action");
             return result;
         }
-
-        boolean packageScopeTrigger = eventPid <= 0 && before != null && !before.isEmpty()
-                && (isTargetTop(topBefore, packageName) || isTargetAliveNotTopCallback(callback));
-        if (cgroupFreezerPreferredForAction(packageName, action) && (eventPid > 0 || packageScopeTrigger)) {
-            int pidForFreeze = eventPid > 0 ? eventPid : -1;
-            String freezeScope = pidForFreeze > 0 ? "pid" : "package";
-            String freezeResult = CgroupFreezeUtil.start(userId, packageName, pidForFreeze, 1500, "processObserver-" + freezeScope);
-            int freezeToken = CgroupFreezeUtil.parseToken(freezeResult);
-            boolean freezeOk = CgroupFreezeUtil.isStartOk(freezeResult) && freezeToken > 0;
-            result.lines.add("ACTION_RESULT stage=cgroup-freeze outcome="
-                    + (OperationResult.isSkipped(freezeResult, "cgroup-start") ? "skipped" : freezeOk ? "ok" : "failed") + " ok=" + freezeOk
-                    + " token=" + freezeToken
-                    + " pid=" + pidForFreeze
-                    + " scope=" + freezeScope
-                    + " trigger=" + sanitize(callback)
-                    + " detail=" + sanitize(freezeResult));
-            if (freezeToken > 0) result.cgroupToken = freezeToken;
-            if (freezeOk) {
-                TopSnapshot topAfterFreeze = findTopApp(userId);
-                result.lines.add(topLine("after-cgroup-freeze", topAfterFreeze, packageName));
-                List<PidInfo> aliveAfterFreeze = findAliveProcesses(userId, packageName, uid);
-                result.lines.add(verifyLine("after-cgroup-freeze", aliveAfterFreeze));
-                result.finalAlive = false;
-                result.lines.add("FINAL result=ok alive=false frozen=true topTarget="
-                        + isTargetTop(topAfterFreeze, packageName)
-                        + " finalStage=cgroup-freeze scope=" + freezeScope
-                        + " token=" + freezeToken
-                        + " frozenPids=" + pidCsv(before)
-                        + " fallback=not-needed");
-                return result;
-            }
-            if (OperationResult.isSkipped(freezeResult, "cgroup-start")
-                    && !coveragePending(userId, packageName, uid, before, eventPid)) {
-                result.skipped = true;
-                result.finalAlive = false;
-                result.lines.add("FINAL result=skipped finalStage=no_alive_pid monitoring=active");
-                return result;
-            }
-            // onProcessDied can arrive for a pid that has already vanished while
-            // sibling processes of the same high-risk app are still alive.  Freezing the
-            // dead event pid returns false and previously fell through to force-stop,
-            // even though package-scope cgroup freeze is the desired cgroup-first
-            // policy.  Retry a package-scope freeze before any kill/force-stop fallback.
-            if (result.cgroupToken <= 0 && pidForFreeze > 0 && isProcessDiedCallback(callback) && before != null && !before.isEmpty()) {
-                String packageFreezeResult = CgroupFreezeUtil.start(userId, packageName, -1, 1500,
-                        "processObserver-package-retry-after-dead-pid");
-                int packageFreezeToken = CgroupFreezeUtil.parseToken(packageFreezeResult);
-                boolean packageFreezeOk = CgroupFreezeUtil.isStartOk(packageFreezeResult) && packageFreezeToken > 0;
-                result.lines.add("ACTION_RESULT stage=cgroup-freeze-package-retry outcome="
-                        + (OperationResult.isSkipped(packageFreezeResult, "cgroup-start") ? "skipped" : packageFreezeOk ? "ok" : "failed") + " ok=" + packageFreezeOk
-                        + " token=" + packageFreezeToken
-                        + " pid=-1"
-                        + " scope=package"
-                        + " trigger=" + sanitize(callback)
-                        + " reason=dead-event-pid"
-                        + " detail=" + sanitize(packageFreezeResult));
-                if (packageFreezeToken > 0) result.cgroupToken = packageFreezeToken;
-                if (OperationResult.isSkipped(packageFreezeResult, "cgroup-start")
-                        && !coveragePending(userId, packageName, uid, before, eventPid)) {
-                    result.skipped = true;
-                    result.finalAlive = false;
-                    result.lines.add("FINAL result=skipped finalStage=no_alive_pid monitoring=active");
-                    return result;
-                }
-                if (packageFreezeOk) {
-                    TopSnapshot topAfterPackageFreeze = findTopApp(userId);
-                    result.lines.add(topLine("after-cgroup-freeze-package-retry", topAfterPackageFreeze, packageName));
-                    List<PidInfo> aliveAfterPackageFreeze = findAliveProcesses(userId, packageName, uid);
-                    result.lines.add(verifyLine("after-cgroup-freeze-package-retry", aliveAfterPackageFreeze));
-                    result.finalAlive = false;
-                    result.lines.add("FINAL result=ok alive=false frozen=true topTarget="
-                            + isTargetTop(topAfterPackageFreeze, packageName)
-                            + " finalStage=cgroup-freeze-package-retry"
-                            + " scope=package"
-                            + " token=" + packageFreezeToken
-                            + " frozenPids=" + pidCsv(before)
-                            + " fallback=not-needed"
-                            + " reason=dead-event-pid");
-                    return result;
-                }
-            }
-            // A live event not covered by the scan must still take the protective path.
-            cgroupFallbackInstantKill = true;
-            result.lines.add("CGROUP_FREEZER_FALLBACK reason=barrier_unestablished next=native-kill-package-live-rescan scope="
-                    + freezeScope + " eventPid=" + eventPid
-                    + " order=force-stop,native-kill-live-rescan"
-                    + " numericPidFallback=false");
-        }
-
-        boolean forceStopOk = true;
-        boolean killRequested = cgroupFallbackInstantKill || usesKillUid(normalized)
-                || usesProcessGroupKill(normalized) || "kill".equals(normalized);
-        if (usesForceStop(normalized) || cgroupFallbackInstantKill) {
-            forceStopOk = ActivityCompat.forceStopPackageNoThrow(packageName, userId);
-            result.lines.add("ACTION_RESULT stage=force-stop ok=" + forceStopOk);
-        }
-        boolean nativeOk = true;
-        if (killRequested) {
-            String nativeResult = CgroupFreezeUtil.killPackage(userId, packageName, -1, 700, "processObserver-live-rescan");
-            nativeOk = CgroupFreezeUtil.isNativePackageKillOk(nativeResult);
-            result.lines.add("ACTION_RESULT stage=native-kill-package ok=" + nativeOk + " detail=" + sanitize(nativeResult));
-        }
-        TopSnapshot finalTop = findTopApp(userId);
-        List<PidInfo> finalPids = findAliveProcesses(userId, packageName, uid);
-        result.finalAlive = !nativeOk || !forceStopOk || !finalPids.isEmpty() || isTargetTop(finalTop, packageName);
-        result.lines.add("FINAL result=" + (result.finalAlive ? "still-alive-or-unverified" : "ok")
-                + " alive=" + result.finalAlive + " pids=" + pidCsv(finalPids) + " nativeIdentityChecked=true");
+        result.cgroupToken = token;
+        result.finalAlive = !"false".equals(fields[1]);
+        result.skipped = "true".equals(fields[2]);
+        for (String line : reply.substring(split + 1).split("\n")) if (!line.isEmpty()) result.lines.add(line);
         return result;
     }
 
-    private static boolean isTargetAliveNotTopCallback(String callback) {
-        return callback != null && callback.contains("target-alive-not-top");
+    // Only live Android observations and the ActivityManager operation. The
+    // coordinator checks ownership and chooses any follow-up action.
+    private static int guardNumber(String raw) {
+        try {
+            int n = Integer.parseInt(raw);
+            return Integer.toString(n).equals(raw) ? n : Integer.MIN_VALUE;
+        } catch (NumberFormatException invalid) { return Integer.MIN_VALUE; }
+    }
+
+    static String guardActionFacts(String[] args) {
+        int user = Integer.parseInt(args[2]);
+        String pkg = args[3];
+        int uid = Integer.parseInt(args[4]);
+        switch (args[1]) {
+            case "force":
+                return Boolean.toString(ActivityCompat.forceStopPackageNoThrow(pkg, user));
+            case "coverage":
+                if (args[5].isEmpty()) return "none";
+                StringBuilder pending = new StringBuilder();
+                for (String item : args[5].split(",")) {
+                    int pid = Integer.parseInt(item);
+                    if (candidateNeedsCoverage(pkg, uid, pid)) {
+                        if (pending.length() != 0) pending.append(',');
+                        pending.append(pid);
+                    }
+                }
+                return pending.length() == 0 ? "none" : pending.toString();
+            case "snapshot":
+                TopSnapshot top = findTopApp(user);
+                List<PidInfo> alive = findAliveProcesses(user, pkg, uid);
+                return isTargetTop(top, pkg) + "\t" + pidCsv(alive) + "\n"
+                        + topLine(args[5], top, pkg) + "\n" + verifyLine(args[5], alive);
+            default:
+                throw new IllegalArgumentException("invalid observer query");
+        }
     }
 
     private static boolean usesCgroupFreezeAction(String action) {
@@ -3479,39 +3357,7 @@ final class ProcessObserverUtil {
     }
 
     private static boolean cgroupFreezerPreferredForAction(String packageName, String action) {
-        return usesCgroupFreezeAction(action) || cgroupFreezerPreferred(packageName);
-    }
-
-    private static boolean cgroupFreezerPreferred(String packageName) {
-        // keep cgroup freeze as the primary path only for the hardcoded high-risk set.
-        // TOP and targetAlive-not-top task-stack events both use package-scope freeze first;
-        // duplicate events reuse existing frozen pid sets to avoid redundant cgroup tokens,
-        // while ordinary packages still use immediate force-stop/kill guard.
-        if (packageName == null || packageName.isEmpty()) return false;
-        switch (packageName) {
-            case "com.tencent.mm":
-            case "com.tencent.mobileqq":
-            case "com.tencent.tim":
-            case "com.tencent.wework":
-            case "com.eg.android.AlipayGphone":
-            case "com.taobao.taobao":
-            case "com.ss.android.ugc.aweme":
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    private static boolean usesForceStop(String action) {
-        return "stop-app".equals(action) || "guard-stop".equals(action) || "kill-stop".equals(action) || "guard-kill".equals(action);
-    }
-
-    private static boolean usesKillUid(String action) {
-        return "guard-stop".equals(action) || "kill-stop".equals(action) || "guard-kill".equals(action);
-    }
-
-    private static boolean usesProcessGroupKill(String action) {
-        return "guard-stop".equals(action) || "kill-stop".equals(action) || "guard-kill".equals(action) || "kill".equals(action);
+        return usesCgroupFreezeAction(action) || Boolean.parseBoolean(GuardEvents.call("observerPreferred",packageName));
     }
 
     private static final class UidObserverLog {

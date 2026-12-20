@@ -306,13 +306,13 @@ pub fn wait_checked(
 /// Open once while the caller still owns the unreaped child. Readiness is
 /// only a wakeup: the owner retains sole responsibility for try_wait/reaping.
 pub(crate) enum ExitWait {
-    Native(Option<std::os::fd::OwnedFd>),
+    Native(Option<speedbackup_native_rs::ExitEvent>),
     Observer(WakeStream, std::sync::Arc<std::sync::atomic::AtomicBool>),
 }
 impl ExitWait {
     // Only direct children support waitid. Never apply this to owner/peer PIDs.
-    fn owned(pid: u32) -> Self {
-        let native = Self::new(pid);
+    pub(crate) fn owned(pid: u32) -> Self {
+        let native = Self::pidfd_only(pid);
         if native.fd().is_some()
             || std::env::var("SPEEDBACKUP_NATIVE_WAIT_BACKEND").as_deref() == Ok("poll")
         {
@@ -357,7 +357,20 @@ impl ExitWait {
         Ok(Self::Observer(read, failed))
     }
 
+    // Detached workers and peers cannot be observed using waitid. The caller
+    // rechecks its condition after every wake, including a perf hangup.
     pub(crate) fn new(pid: u32) -> Self {
+        if std::env::var("SPEEDBACKUP_NATIVE_WAIT_BACKEND").as_deref() == Ok("poll") {
+            return Self::Native(None);
+        }
+        Self::Native(
+            i32::try_from(pid)
+                .ok()
+                .and_then(speedbackup_native_rs::ExitEvent::open),
+        )
+    }
+
+    fn pidfd_only(pid: u32) -> Self {
         Self::Native(
             if std::env::var("SPEEDBACKUP_NATIVE_WAIT_BACKEND").as_deref() == Ok("poll") {
                 None
@@ -365,6 +378,7 @@ impl ExitWait {
                 i32::try_from(pid)
                     .ok()
                     .and_then(speedbackup_native_rs::event_condition::exit_fd)
+                    .map(speedbackup_native_rs::ExitEvent::native)
             },
         )
     }
@@ -457,7 +471,17 @@ pub fn wait_events(
     child: &mut OwnedChild,
     timeout: Duration,
     events: &[std::os::fd::RawFd],
+    check: impl FnMut() -> io::Result<()>,
+) -> io::Result<std::process::ExitStatus> {
+    wait_with_tick(child, timeout, events, check, || Duration::MAX)
+}
+
+pub(crate) fn wait_with_tick(
+    child: &mut OwnedChild,
+    timeout: Duration,
+    events: &[std::os::fd::RawFd],
     mut check: impl FnMut() -> io::Result<()>,
+    mut tick: impl FnMut() -> Duration,
 ) -> io::Result<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -473,10 +497,11 @@ pub fn wait_events(
             return Err(io::Error::new(io::ErrorKind::TimedOut, "child timeout"));
         }
         let descriptor = child.exit_event();
+        let interval = tick();
         wait_activity(
             &[descriptor],
             events,
-            deadline.saturating_duration_since(Instant::now()),
+            interval.min(deadline.saturating_duration_since(Instant::now())),
             10,
         )?;
     }
@@ -534,7 +559,7 @@ pub fn bounded(args: &[String]) -> i32 {
         Err(_) => return 125,
     };
     let mut child = match OwnedChild::spawn(
-        Command::new(exe)
+        crate::multicall::native_command(exe)
             .arg("speedscan")
             .args(&args[3..])
             .stdin(Stdio::null())
@@ -895,6 +920,24 @@ mod lifecycle_tests {
         );
         drop(child);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+    #[test]
+    fn display_tick_does_not_reset_child_deadline() {
+        let mut child = OwnedChild::spawn(Command::new("/system/bin/sleep").arg("30")).unwrap();
+        let mut samples = 0;
+        let err = wait_with_tick(
+            &mut child,
+            Duration::from_millis(100),
+            &[],
+            || Ok(()),
+            || {
+                samples += 1;
+                Duration::from_millis(10)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(samples > 0);
     }
     #[test]
     fn cancellation_wakes_wait() {

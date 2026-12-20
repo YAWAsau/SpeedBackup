@@ -171,6 +171,12 @@ fn webdav_code_budget(
     cancel: Option<&CancelEvent>,
     budget: Duration,
 ) -> io::Result<i64> {
+    let budget = budget.min(Duration::from_secs(12));
+    if let Some(reply) =
+        super::applist_web::snapshot_until("webdav-probe", body, 4096, budget, cancel)
+    {
+        return parse_probe_reply(&reply?);
+    }
     let mut cmd = Command::new("/system/bin/app_process");
     cmd.current_dir("/");
     cmd.env("CLASSPATH", tools.join("classes.dex")).args([
@@ -230,11 +236,10 @@ pub(crate) fn smb_command(
     let mut cmd = Command::new(tools.join("smbclient"));
     cmd.args(["-t", "3", "-m", "SMB3", "-p", &port.to_string(), "-s"])
         .arg(conf);
-    if user.is_empty() {
-        cmd.arg("-N");
+    if let Some(material) = super::smb_runtime::auth_material(user, pass)? {
+        cmd.arg("-A").arg(scratch.file("auth", &material)?);
     } else {
-        cmd.arg("-A")
-            .arg(scratch.file("auth", &format!("username = {user}\npassword = {pass}\n"))?);
+        cmd.arg("-N");
     }
     let host = if host.contains(':') {
         format!("[{host}]")
@@ -429,12 +434,122 @@ fn probe_impl(
     committed: &mut dyn FnMut(&str, &str, &str, &str),
     candidate: Option<(&str, &str, &str, &str, bool)>,
 ) -> Result<String, String> {
+    let begin = Instant::now();
+    let map = settings(conf).map_err(|_| "invalid_config".to_owned())?;
+    probe_profile(
+        conf, cancel, track, recovering, committed, candidate, begin, map,
+    )
+}
+
+type Profile = std::collections::BTreeMap<String, String>;
+
+// A switch preview never changes settings or supplies a proof for saving.
+// Only an already pinned peer may receive saved credentials. For legacy
+// fixed addresses an anonymous auth challenge indicates a live service.
+fn switch_profile(map: &mut Profile, protocol: &str, url: &str) -> Option<bool> {
+    if !matches!(protocol, "webdav" | "smb")
+        || url.is_empty()
+        || map.get(&format!("{protocol}_url"))? != url
+    {
+        return None;
+    }
+    let pinned = map
+        .get(&format!("remote_{protocol}_identity"))
+        .is_some_and(|id| !id.is_empty());
+    if !pinned {
+        map.remove(&format!("{protocol}_remote_user"));
+        map.remove(&format!("{protocol}_remote_pass"));
+    }
+    map.insert("remote_type".into(), protocol.into());
+    map.insert(
+        "remote_address_mode".into(),
+        if pinned { "auto" } else { "manual" }.into(),
+    );
+    Some(pinned)
+}
+
+pub(crate) fn switch_available(
+    conf: &Path,
+    protocol: &str,
+    url: &str,
+    cancel: &CancelEvent,
+) -> bool {
+    let Ok(mut map) = settings(conf) else {
+        return false;
+    };
+    let Some(pinned) = switch_profile(&mut map, protocol, url) else {
+        return false;
+    };
+    let result = probe_profile(
+        conf,
+        Some(cancel),
+        false,
+        false,
+        &mut |_, _, _, _| {},
+        None,
+        Instant::now(),
+        map,
+    );
+    result.is_ok() || (!pinned && matches!(result, Err(reason) if reason == "account_missing"))
+}
+
+#[test]
+fn switch_only_probes_exact_saved_addresses() {
+    for kind in ["smb", "webdav"] {
+        let mut map = Profile::new();
+        map.insert(format!("{kind}_url"), "saved".into());
+        map.insert(format!("{kind}_remote_user"), "test".into());
+        map.insert(format!("{kind}_remote_pass"), "test".into());
+        assert_eq!(switch_profile(&mut map, kind, "other"), None);
+        let mut fixed = map.clone();
+        assert_eq!(switch_profile(&mut fixed, kind, "saved"), Some(false));
+        assert!(!fixed.contains_key(&format!("{kind}_remote_pass")));
+        assert!(!fixed.contains_key(&format!("{kind}_remote_user")));
+        map.insert(format!("remote_{kind}_identity"), "id".into());
+        assert_eq!(switch_profile(&mut map, kind, "saved"), Some(true));
+        assert_eq!(map["remote_address_mode"], "auto");
+        assert_eq!(map["remote_type"], kind);
+    }
+}
+
+// Only the tracked, unchanged URL reaches this branch after discovery.
+// Missing trust does not prove either an IP change or a username edit.
+fn peer_failure_reason(
+    failure: super::applist_web::lan_discovery::PeerFailure,
+    unchanged: bool,
+    empty_store: bool,
+) -> &'static str {
+    use super::applist_web::lan_discovery::PeerFailure;
+    if empty_store {
+        "trust_required"
+    } else if unchanged && failure == PeerFailure::MissingGrant {
+        "account_unverified"
+    } else {
+        "address_changed"
+    }
+}
+
+#[test]
+fn account_reverification_is_not_a_move() {
+    use super::applist_web::lan_discovery::PeerFailure::*;
+    assert_eq!(peer_failure_reason(MissingGrant, true, false), "account_unverified");
+    assert_eq!(peer_failure_reason(MissingGrant, true, true), "trust_required");
+    assert_eq!(peer_failure_reason(MissingGrant, false, false), "address_changed");
+    assert_eq!(peer_failure_reason(Unavailable, true, false), "address_changed");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_profile(
+    conf: &Path,
+    cancel: Option<&CancelEvent>,
+    track: bool,
+    recovering: bool,
+    committed: &mut dyn FnMut(&str, &str, &str, &str),
+    candidate: Option<(&str, &str, &str, &str, bool)>,
+    begin: Instant,
+    map: Profile,
+) -> Result<String, String> {
     let mut run = || -> io::Result<Result<String, String>> {
-        let begin = Instant::now();
-        let map = match settings(conf) {
-            Ok(v) => v,
-            Err(_) => return Ok(Err("invalid_config".into())),
-        };
         let protocol = map.get("remote_type").cloned().unwrap_or_default();
         if !matches!(protocol.as_str(), "smb" | "webdav") {
             return Ok(Err("invalid_config".into()));
@@ -503,7 +618,7 @@ fn probe_impl(
             }
             // Run identity tracking in an owned helper so cancellation also bounds discovery.
             let scratch = Scratch::new()?;
-            let mut cmd = Command::new(std::env::current_exe()?);
+            let mut cmd = crate::multicall::native_command(std::env::current_exe()?);
             cmd.args(["speedscan", "remote-resolve", &identity, &url]);
             let mut changed = false;
             let found = super::applist_web::lan_discovery::track_health_address(
@@ -534,12 +649,16 @@ fn probe_impl(
                 committed,
             )?;
             if !found {
-                return Ok(Err(if changed {
-                    "address_changed"
-                } else {
-                    "discovery_failed"
-                }
-                .into()));
+                return Ok(Err(
+                    if changed && super::applist_web::lan_discovery::no_grant_store() {
+                        "trust_required"
+                    } else if changed {
+                        "address_changed"
+                    } else {
+                        "discovery_failed"
+                    }
+                    .into(),
+                ));
             }
             if changed {
                 return Ok(Ok(String::new()));
@@ -567,12 +686,13 @@ fn probe_impl(
                     .get(&format!("{protocol}_remote_user"))
                     .map(String::as_str)
                     .unwrap_or("");
-                let Some(check) = super::applist_web::lan_discovery::check_peer(
-                    &protocol, id, &url, account, resolved,
-                ) else {
-                    return Ok(Err("address_changed".into()));
-                };
-                Some(check)
+                use super::applist_web::lan_discovery::{inspect_peer, no_grant_store};
+                match inspect_peer(&protocol, id, &url, account, resolved) {
+                    Ok(check) => Some(check),
+                    Err(failure) => return Ok(Err(peer_failure_reason(
+                        failure, track && candidate.is_none(), resolved && no_grant_store(),
+                    ).into())),
+                }
             } else {
                 None
             };
@@ -593,6 +713,9 @@ fn probe_impl(
             .get(&format!("{protocol}_remote_pass"))
             .map(String::as_str)
             .unwrap_or("");
+        if user.trim().is_empty() && (!user.is_empty() || !pass.is_empty()) {
+            return Ok(Err("account_missing".into()));
+        }
         if [user, pass]
             .iter()
             .any(|s| s.len() > 4096 || s.chars().any(char::is_control))
@@ -634,6 +757,10 @@ fn probe_impl(
         let mut cmd = smb_command(tools, &scratch, &host, port, user, pass, share)?;
         cmd.args(["-d", "6"]);
         let (ok, text) = execute(cmd, &scratch, None, cancel)?;
+        // -A rejects Guest/Null at SESSION_SETUP, before any tree connect.
+        if !user.is_empty() && text.lines().any(|line| line.trim() == "Anonymous login successful") {
+            return Ok(Err("auth_failed".into()));
+        }
         // Verbose GENSEC can report failed Kerberos before successful NTLM.
         // Successful exit plus the client's tree-connect marker proves access.
         if ok && (text.lines().any(|line| line.trim() == "tconx ok") || !smb_failed(ok, &text)) {

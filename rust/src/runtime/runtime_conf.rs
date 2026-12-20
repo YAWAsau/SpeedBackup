@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-const KNOWN: &str = "Background_apps_ignore|Backup_Mode|Backup_suffix|Compression_method|Custom_path|Output_path|Shell_LANG|Zstd_level|Zstd_size_hint|Zstd_small_max_bytes|Zstd_small_threads|Zstd_threads|backup_calllogs|backup_location|backup_media|backup_messages|blacklist|blacklist_mode|list_location|local_parallel_apps|low_battery_mode|media_recovery|mount_point|notification_enable|pc_auto_shutdown|recovery_mode|remote_keep_local|remote_stream|remote_address_mode|remote_tracking_preference|remote_smb_identity|remote_webdav_identity|remote_type|remote_upload_per_app|restore_allow_low_target_sdk|restore_calllogs|restore_messages|rgb_a|rgb_b|rgb_c|setDisplayPowerMode|smb_remote_pass|smb_remote_user|smb_url|system|user|webdav_remote_pass|webdav_remote_user|webdav_url|whitelist";
+const KNOWN: &str = "Background_apps_ignore|Backup_Mode|Backup_suffix|Compression_method|Custom_path|Output_path|Shell_LANG|Zstd_level|Zstd_size_hint|Zstd_small_max_bytes|Zstd_small_threads|Zstd_threads|backup_calllogs|backup_location|backup_media|backup_messages|blacklist|blacklist_mode|display_control_mode|list_location|local_parallel_apps|low_battery_mode|media_recovery|mount_point|notification_enable|pc_auto_shutdown|recovery_mode|remote_keep_local|remote_stream|remote_address_mode|remote_tracking_preference|remote_smb_identity|remote_webdav_identity|remote_type|remote_upload_per_app|restore_allow_low_target_sdk|restore_calllogs|restore_messages|rgb_a|rgb_b|rgb_c|smb_remote_pass|smb_remote_user|smb_url|system|user|webdav_remote_pass|webdav_remote_user|webdav_url|whitelist";
 
 pub fn assignments(text: &str, only: &str) -> io::Result<String> {
     Ok(quoted_assignments(
@@ -81,12 +81,18 @@ pub(super) fn with_unset_header(values: &str) -> String {
 }
 
 pub(super) fn read(path: &Path) -> io::Result<String> {
+    read_snapshot(path).map(|(text, _)| text)
+}
+
+// Pair data with the original descriptor, never a second pathname lookup.
+pub(super) fn read_snapshot(path: &Path) -> io::Result<(String, fs::Metadata)> {
     use std::io::Read;
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
         .open(path)?;
-    if !f.metadata()?.is_file() {
+    let meta = f.metadata()?;
+    if !meta.is_file() {
         return Err(io::Error::other("configuration must be regular"));
     }
     let mut s = String::new();
@@ -94,7 +100,7 @@ pub(super) fn read(path: &Path) -> io::Result<String> {
     if s.len() > 262144 {
         return Err(io::Error::other("configuration limit"));
     }
-    Ok(s)
+    Ok((s, meta))
 }
 
 pub fn commit(source: &Path, target: &Path) -> io::Result<()> {
@@ -256,7 +262,8 @@ pub fn command(args: &[String]) -> i32 {
 const BACKUP_INSERTS: &[(&str, &str, &str)] = &[
     ("Backup_Mode", "local_parallel_apps", "1"),
     ("low_battery_mode", "notification_enable", "1"),
-    ("notification_enable", "pc_auto_shutdown", "0"),
+    ("notification_enable", "display_control_mode", "power"),
+    ("display_control_mode", "pc_auto_shutdown", "0"),
     ("Compression_method", "Zstd_level", "6"),
     ("Zstd_level", "Zstd_threads", "0"),
     ("Zstd_threads", "Zstd_small_max_bytes", "1048576"),
@@ -283,7 +290,8 @@ const BACKUP_INSERTS: &[(&str, &str, &str)] = &[
 
 const RESTORE_INSERTS: &[(&str, &str, &str)] = &[
     ("low_battery_mode", "notification_enable", "1"),
-    ("notification_enable", "pc_auto_shutdown", "0"),
+    ("notification_enable", "display_control_mode", "power"),
+    ("display_control_mode", "pc_auto_shutdown", "0"),
     ("Compression_method", "rgb_a", "220"),
     ("rgb_a", "rgb_b", "51"),
     ("rgb_b", "rgb_c", "213"),
@@ -291,7 +299,15 @@ const RESTORE_INSERTS: &[(&str, &str, &str)] = &[
 
 fn migrate(text: &str, backup: bool) -> io::Result<String> {
     let mut fields = super::web_settings::parse_runtime(text)?;
+    for field in &mut fields {
+        if field.key == "display_control_mode" && field.value != "volume" {
+            field.value = "power".into();
+        }
+    }
     let common = [
+        // Retire legacy display power toggle and preview-only subsetting on upgrades.
+        "setDisplayPowerMode",
+        "displayPowerKeyGuard",
         "update",
         "cdn",
         "background_execution",
@@ -475,6 +491,32 @@ mod tests {
             .contains("log_max_size_mb"));
     }
 
+    #[test]
+    fn legacy_display_power_mode_retired_across_upgrades() {
+        for backup in [true, false] {
+            for mode in ["0", "1"] {
+                let input = format!("setDisplayPowerMode='{mode}'\ndisplayPowerKeyGuard='0'\n");
+                let out = migrate(&input, backup).unwrap();
+                assert!(!out.contains("setDisplayPowerMode"));
+                assert!(!out.contains("displayPowerKeyGuard"));
+                assert!(out.contains("display_control_mode"));
+                assert_eq!(
+                    assignments(&out, "display_control_mode").unwrap(),
+                    "display_control_mode='power'\n"
+                );
+            }
+            let disabled = migrate("display_control_mode='off'\n", backup).unwrap();
+            assert_eq!(
+                assignments(&disabled, "display_control_mode").unwrap(),
+                "display_control_mode='power'\n"
+            );
+            let vol = migrate("display_control_mode='volume'\n", backup).unwrap();
+            assert_eq!(
+                assignments(&vol, "display_control_mode").unwrap(),
+                "display_control_mode='volume'\n"
+            );
+        }
+    }
     #[test]
     fn both_migrations_keep_values_without_conf_comments() {
         let input = "# user note\nShell_LANG='0' # language\nwebdav_remote_pass='secret # value'\nCustom_path='/sdcard/資料 #1\n# /sdcard/disabled'\n";

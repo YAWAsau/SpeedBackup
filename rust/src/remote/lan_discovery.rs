@@ -5,6 +5,8 @@ pub(crate) mod discovery_broker;
 mod discovery_target;
 #[path = "multicast_guard.rs"]
 mod multicast_guard;
+#[path = "webdav_discovery.rs"]
+mod webdav_discovery;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde_json::{json, Value};
 use std::os::unix::net::UnixStream as UiStream;
@@ -53,6 +55,7 @@ pub struct Discovery {
     resolving: Arc<AtomicBool>,
     target_cancel: Mutex<Option<(String, Arc<CancelEvent>)>>,
     verified: Arc<Mutex<Option<(Value, Instant)>>>,
+    pending_peer: Arc<Mutex<Option<(Value, Instant)>>>,
 }
 impl Discovery {
     pub fn verified(&self, request: &Value) -> bool {
@@ -146,6 +149,11 @@ impl Discovery {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let verified = self.verified.clone();
+        let pending = self.pending_peer.clone();
+        let previous = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let cancel = Arc::new(CancelEvent::new()?);
         *self
             .target_cancel
@@ -157,15 +165,36 @@ impl Discovery {
             .spawn(move || {
                 let _busy = busy;
                 let mut request = request;
+                if request["previewSaved"] == true {
+                    let available = config.as_deref().is_some_and(|path| {
+                        super::super::remote_probe::switch_available(
+                            path, request["protocol"].as_str().unwrap_or(""),
+                            request["url"].as_str().unwrap_or(""), &cancel,
+                        )
+                    }) && !cancel.load(Ordering::Acquire);
+                    let _ = super::respond(&mut stream, "200 OK", "application/json",
+                        &json!({"available": available}).to_string());
+                    return;
+                }
                 if request["reuseSaved"]==true {
                     let result=config.as_deref().and_then(|path| reconnect(path,Some(&request),&cancel).ok());
+                    // Re-enrollment is possible only from an explicit selection. Never
+                    // use an mDNS name, a config import or an automatic probe as consent.
+                    let result = match (result,config.as_deref()) {
+                        (Some(Err("not_enrolled")),Some(path)) if request["offerTrust"]==true => {
+                            enroll_selected(path,&request,previous,&pending,&cancel).ok()
+                        }
+                        (other,_)=>other,
+                    };
                     let reply=match result {
                         Some(Ok(proof)) if !cancel.load(Ordering::Acquire)=>{
                             let reply=json!({"verified":true,"url":proof["url"],"identity":proof["identity"]});
                             *verified.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some((proof,Instant::now()));
                             reply
                         }
-                        Some(Err("new"))=>json!({"reason":"new","error":"請驗證此設備的連線帳密。"}),
+                        Some(Err("account_unverified"))=>json!({"reason":"new","error":"請為目前帳號重新選擇並驗證設備。"}),
+                        Some(Err("confirm_peer"))=>json!({"reason":"confirm_peer","error":"請確認這是你的伺服器。"}),
+                        Some(Err("new" | "not_enrolled"))=>json!({"reason":"new","error":"請驗證此設備的連線帳密。"}),
                         Some(Err("auth_failed"))=>json!({"reason":"auth_failed","error":"已儲存的帳密未通過驗證。"}),
                         _=>json!({"reason":"retry","error":"尚未確認原伺服器，已保留自動追蹤與帳密，請重新搜尋。"}),
                     };
@@ -422,25 +451,29 @@ fn scan(
     Ok(())
 }
 fn run_scan(
+    run: Arc<Run>,
+    rx: mpsc::Receiver<Event>,
     parameters: &[String],
     mut emit: impl FnMut(Value) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (tx, rx) = mpsc::sync_channel(64);
-    let run = Arc::new(Run {
-        id: String::new(),
-        cancel: CancelEvent::new()?,
-        events: tx,
-    });
     let result = if parameters.is_empty() {
         discover(&run, rx, true, true, emit)
     } else {
         let mut results = BTreeMap::new();
         emit(snapshot(&results, true))?;
-        webdav_probe(&run, parameters, Duration::from_secs(32), |row| {
+        let _lease = multicast_guard::MulticastGuard::acquire().ok();
+        webdav_probe(&run, parameters, Duration::from_secs(30), |row| {
             results.insert(row["url"].as_str().unwrap_or("").to_owned(), vec![row]);
             emit(snapshot(&results, true))
         })
-        .and_then(|_| emit(snapshot(&results, false)))
+        .and_then(|_| {
+            let mut state = snapshot(&results, false);
+            if !webdav_discovery::tls_available() {
+                eprintln!("DISCOVERY_TLS_UNAVAILABLE reason=platform_library");
+                state["warning"] = json!("無法載入系統 TLS 函式庫，HTTPS 服務需手動輸入。");
+            }
+            emit(state)
+        })
     };
     run.cancel.store(true, Ordering::Release);
     result
@@ -505,6 +538,10 @@ fn discover(
     }
     if smb {
         start_smb_probe(run, mdns);
+    }
+    let tls_unavailable = smb && mdns && !webdav_discovery::tls_available();
+    if tls_unavailable {
+        eprintln!("DISCOVERY_TLS_UNAVAILABLE reason=platform_library");
     }
     if smb && mdns {
         start_webdav_probe(run);
@@ -641,7 +678,13 @@ fn discover(
         }
     }
     let mut final_state = snapshot(&results, false);
-    if partial {
+    if tls_unavailable {
+        final_state["error"] = json!(if partial {
+            "部分搜尋未完成，已保留找到的服務。HTTPS 服務需手動輸入。"
+        } else {
+            "無法載入系統 TLS 函式庫，HTTPS 服務需手動輸入。"
+        });
+    } else if partial {
         final_state["error"] = json!("部分搜尋未完成；已保留找到的服務，請重試或手動設定。");
     }
     emit(final_state)
@@ -673,83 +716,9 @@ fn webdav_probe(
     run: &Run,
     parameters: &[String],
     timeout: Duration,
-    mut emit: impl FnMut(Value) -> io::Result<()>,
+    emit: impl FnMut(Value) -> io::Result<()>,
 ) -> io::Result<()> {
-    let scratch = super::super::remote_probe::Scratch::new()?;
-    let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new("/system/bin/app_process");
-    cmd.current_dir("/");
-    cmd.env(
-        "SPEEDBACKUP_MDNS_INTERFACES",
-        lan_interfaces()?
-            .iter()
-            .map(|i| i.name.as_str())
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    cmd.env("CLASSPATH", exe.with_file_name("classes.dex"))
-        .args([
-            "/system/bin",
-            "com.xayah.dex.WebDavDiscoveryUtil",
-            "scanWebDavStream",
-        ])
-        .args(parameters)
-        .args([
-            if timeout.as_secs() > 14 {
-                "30000"
-            } else {
-                "12000"
-            },
-            "96",
-            "1",
-        ]);
-    let (_, output) = super::super::remote_probe::execute_stream(
-        cmd,
-        &scratch,
-        None,
-        Some(&run.cancel),
-        timeout,
-        |line| {
-            let fields = line.split('\t').collect::<Vec<_>>();
-            if fields.len() != 6 {
-                return Ok(());
-            }
-            let Ok((scheme, host, _)) = authority(fields[0]) else {
-                return Ok(());
-            };
-            if !matches!(scheme, "http" | "https") {
-                return Ok(());
-            }
-            let Some((ip, _)) = host.rsplit_once(':') else {
-                return Ok(());
-            };
-            let Ok(ip) = ip.parse::<std::net::Ipv4Addr>() else {
-                return Ok(());
-            };
-            if !ip.is_private() && !ip.is_link_local() {
-                return Ok(());
-            }
-            let label = match fields[1] {
-                "confirmed" => "WebDAV 服務",
-                "confirmed_auth_required" => "WebDAV 服務（需要認證）",
-                "auth_unconfirmed" => "WebDAV 候選（需要認證）",
-                "tls_unconfirmed" => "WebDAV 候選（憑證待確認）",
-                _ => return Ok(()),
-            };
-            emit(
-                json!({"name":format!("{label} · {ip}"),"type":"WebDAV","address":ip.to_string(),"url":fields[0],"identity":"","candidate":!fields[1].starts_with("confirmed"),"diagnostic":fields}),
-            )
-        },
-    )?;
-    if !output.lines().any(|line| {
-        matches!(
-            line,
-            "SPEEDBACKUP_DISCOVERY_DONE\t0" | "SPEEDBACKUP_DISCOVERY_DONE\t1"
-        )
-    }) {
-        return Err(io::Error::other("WebDAV 搜尋未完成，請重試或手動設定"));
-    }
-    Ok(())
+    webdav_discovery::scan(&run.cancel, parameters, timeout, emit)
 }
 pub fn discovery_command(args: &[String]) -> i32 {
     let run = || -> io::Result<()> {
@@ -1341,9 +1310,25 @@ pub(crate) fn check_peer(
     user: &str,
     resolved: bool,
 ) -> Option<PeerCheck> {
+    inspect_peer(protocol, id, url, user, resolved).ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PeerFailure {
+    Unavailable,
+    MissingGrant,
+}
+
+pub(crate) fn inspect_peer(
+    protocol: &str,
+    id: &str,
+    url: &str,
+    user: &str,
+    resolved: bool,
+) -> Result<PeerCheck, PeerFailure> {
     let request = json!({"protocol":protocol,"identity":id,"url":url,"user":user});
-    let peer = peer_for(&request)?;
-    let direct = recorded(&trust_file(&request, &peer)?);
+    let peer = peer_for(&request).ok_or(PeerFailure::Unavailable)?;
+    let direct = recorded(&trust_file(&request, &peer).ok_or(PeerFailure::Unavailable)?);
     let lan = lan_file(&request);
     let check = PeerCheck {
         request,
@@ -1355,6 +1340,7 @@ pub(crate) fn check_peer(
         || (check.lan.as_deref().is_some_and(recorded)
             && (resolved || check.cache().as_deref().is_some_and(recorded))))
     .then_some(check)
+    .ok_or(PeerFailure::MissingGrant)
 }
 fn trusted_peer(protocol: &str, id: &str, url: &str, user: &str) -> bool {
     check_peer(protocol, id, url, user, false).is_some()
@@ -1441,6 +1427,15 @@ pub fn resolve_command(args: &[String]) -> i32 {
 // A TCP-only fallback row carries no identity. Never promote it or copy a
 // password into the UI. Resolve a fresh announcement and verify the original
 // account, port and share against an existing local grant before reuse.
+pub(crate) fn no_grant_store() -> bool {
+    std::env::var_os("SPEEDBACKUP_FILES").is_some_and(|root| {
+        std::path::Path::new(&root)
+            .join(".speedbackup/trusted-peers-v1")
+            .try_exists()
+            .is_ok_and(|present| !present)
+    })
+}
+
 fn missing_match(has_grant_store: bool, identified: bool) -> &'static str {
     // Silence is never evidence of another device or an authentication failure.
     if identified && !has_grant_store {
@@ -1449,6 +1444,85 @@ fn missing_match(has_grant_store: bool, identified: bool) -> &'static str {
         "retry"
     }
 }
+fn approval_matches(old: &Value, new: &Value, elapsed: Duration) -> bool {
+    elapsed < Duration::from_secs(60) && old == new
+}
+
+// Called only after reconnect found the same durable identity but no local trust
+// store. Repeat discovery on confirmation, then verify the selected route and MAC
+// before and after the same read-only explicit login used by the manual form.
+fn enroll_selected(
+    path: &std::path::Path,
+    req: &Value,
+    previous: Option<(Value, Instant)>,
+    pending: &Mutex<Option<(Value, Instant)>>,
+    cancel: &CancelEvent,
+) -> io::Result<Result<Value, &'static str>> {
+    let state = super::Session::new(path, false)?;
+    let revision = super::super::sha256_reader_hex(state.original.as_bytes())?;
+    let map = super::super::web_settings::parse_runtime(&state.original)?
+        .into_iter()
+        .map(|f| (f.key, f.value))
+        .collect::<BTreeMap<_, _>>();
+    let get = |k: &str| map.get(k).map(String::as_str).unwrap_or("");
+    let proto = get("remote_type");
+    let id = get(&format!("remote_{proto}_identity"));
+    let old = get(&format!("{proto}_url"));
+    let selected = req["url"].as_str().unwrap_or("");
+    let iface = req["interface"].as_str().unwrap_or("");
+    let hint = req["identity"].as_str().unwrap_or("");
+    if !no_grant_store()
+        || req["revision"] != revision
+        || req["protocol"] != proto
+        || iface.is_empty()
+        || get("remote_address_mode") != "auto"
+        || get("remote_tracking_preference") != "auto"
+        || hint.is_empty()
+        || !identity_matches(hint, id, serde_json::from_str::<Value>(id).ok().as_ref())
+        || !allowed_move(proto, id, old, selected)
+        || tracked_url(old, selected)? != selected
+    {
+        return Ok(Err("new"));
+    }
+    let user = get(&format!("{proto}_remote_user"));
+    let pass = get(&format!("{proto}_remote_pass"));
+    if user.is_empty() && pass.is_empty() {
+        return Ok(Err("new"));
+    }
+    let mut proof = json!({"protocol":proto,"identity":id,"url":selected,"interface":iface,"revision":revision,"reuseSaved":true});
+    let Some(peer) = peer_for(&proof) else {
+        return Ok(Err("retry"));
+    };
+    proof["_confirmedPeer"] = json!(peer);
+    if req["confirmPeer"] != true {
+        *pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((proof, Instant::now()));
+        return Ok(Err("confirm_peer"));
+    }
+    if !previous.is_some_and(|(p, t)| approval_matches(&p, &proof, t.elapsed()))
+        || cancel.load(Ordering::Acquire)
+    {
+        return Ok(Err("retry"));
+    }
+    if super::Session::new(path, false)?.original != state.original {
+        return Ok(Err("retry"));
+    }
+    proof["user"] = json!(user);
+    proof["password"] = json!(pass);
+    let result = discovery_target::resolve(&proof.to_string(), Some(cancel))?;
+    if cancel.load(Ordering::Acquire)
+        || peer_for(&proof).as_ref() != Some(&peer)
+        || super::Session::new(path, false)?.original != state.original
+    {
+        return Ok(Err("retry"));
+    }
+    if result["verified"] != true {
+        return Ok(Err("new"));
+    }
+    Ok(Ok(proof))
+}
+
 fn reconnect(
     path: &std::path::Path,
     selection: Option<&Value>,
@@ -1507,6 +1581,7 @@ fn reconnect(
     }
     let mut matched = None;
     let mut untrusted = false;
+    let mut prompt_login = false;
     // Retry a missed multicast response once. A live broker job is shared,
     // a completed generation is refreshed. Both attempts remain cancellable.
     for ms in [2200, 4200] {
@@ -1540,8 +1615,19 @@ fn reconnect(
                 {
                     continue;
                 }
-                if check_peer(proto, id, &wanted, user, true).is_none() {
+                if let Err(failure) = inspect_peer(proto, id, &wanted, user, true) {
+                    // Only a fresh explicit login can authorize a different account.
+                    if selection.is_some() && !saved.is_empty() && old == wanted
+                        && failure == PeerFailure::MissingGrant && !no_grant_store()
+                    {
+                        prompt_login = true;
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
                     untrusted = true;
+                    // A second multicast round cannot create a missing local grant.
+                    if selection.is_some() && no_grant_store() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
                     continue;
                 }
                 matched = Some(id.to_owned());
@@ -1549,17 +1635,23 @@ fn reconnect(
             }
             Ok(())
         });
-        if matched.is_some() {
+        if prompt_login || matched.is_some() || (untrusted && selection.is_some() && no_grant_store()) {
             break;
         }
     }
+    if cancel.load(Ordering::Acquire) { return Ok(Err("retry")); }
+    if prompt_login { return Ok(Err("account_unverified")); }
     let Some(id) = matched else {
         let grants = std::env::var_os("SPEEDBACKUP_FILES").is_some_and(|root| {
             std::path::Path::new(&root)
                 .join(".speedbackup/trusted-peers-v1")
                 .is_dir()
         });
-        return Ok(Err(missing_match(grants, untrusted)));
+        return Ok(Err(if untrusted && !grants && no_grant_store() {
+            "not_enrolled"
+        } else {
+            missing_match(grants, untrusted)
+        }));
     };
     if cancel.load(Ordering::Acquire) {
         return Ok(Err("retry"));
@@ -1966,6 +2058,17 @@ mod tests {
         assert!(v["user"] == "fixture");
     }
     #[test]
+    fn approval_binds_every_field_and_expires() {
+        let p = json!({"protocol":"webdav","identity":"a","url":"http://192.168.1.2/","interface":"wlan0","_confirmedPeer":"a","revision":"1"});
+        assert!(approval_matches(&p, &p, Duration::from_secs(59)));
+        assert!(!approval_matches(&p, &p, Duration::from_secs(60)));
+        for key in p.as_object().unwrap().keys() {
+            let mut changed = p.clone();
+            changed[key] = json!("other");
+            assert!(!approval_matches(&p, &changed, Duration::ZERO));
+        }
+    }
+    #[test]
     fn trust_scope_follows_ip_only_on_an_approved_peer() {
         assert!(dav_id(Some(" "), Some("123456789abcdef0123456789abcdef0")).is_none());
         for (proto, scheme) in [("webdav", "https"), ("smb", "smb")] {
@@ -1986,6 +2089,35 @@ mod tests {
             }
         }
     }
+    // Opt in on a disposable Android test root. Only neighbor observation
+    // uses TCP here, no application bytes are sent and no login is performed.
+    #[test]
+    #[ignore = "requires isolated SPEEDBACKUP_FILES and a reachable LAN TCP endpoint"]
+    fn live_account_grants_are_separate() {
+        let addr: std::net::SocketAddrV4 = std::env::var("SPEEDBACKUP_TEST_PEER")
+            .unwrap().parse().unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("SPEEDBACKUP_FILES").unwrap());
+        assert!(root.is_absolute() && root.starts_with("/data/local/tmp"));
+        std::fs::create_dir(&root).unwrap();
+        let guid = "0123456789abcdef0123456789abcdef";
+        for (proto, scheme, id) in [
+            ("webdav", "http", webdav_identity("http", "a", "b", Some("generic"), Some(guid))),
+            ("smb", "smb", format!("smb:{guid}")),
+        ] {
+            let url = format!("{scheme}://{addr}/share");
+            let req = json!({"protocol":proto,"identity":id,"url":url,"user":"first"});
+            let peer = peer_for(&req).expect("direct peer");
+            record(trust_file(&req, &peer));
+            let check = inspect_peer(proto, &id, &url, "first", false).ok().unwrap();
+            assert!(check.direct && check.finish());
+            for resolved in [false, true] {
+                assert!(matches!(inspect_peer(proto, &id, &url, "second", resolved),
+                    Err(PeerFailure::MissingGrant)));
+            }
+            assert!(check_peer(proto, &id, &url, "first", false).is_some());
+        }
+    }
+
     #[test]
     fn cross_nic_scope_requires_durable_identity_and_same_lan() {
         let guid = "0123456789abcdef0123456789abcdef";

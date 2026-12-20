@@ -45,7 +45,7 @@ final class LegacyDeveloperPolicyRecovery {
         int read() throws Exception { return LegacyDeveloperPolicyRestore.read(service,user); }
         void write(int expected,int target) throws Exception {
             android.content.pm.ApplicationInfo provider=LegacyDeveloperPolicyRestore.provider(service,user);
-            String nativePath=CgroupFreezeUtil.nativeHelperPath();
+            String nativePath=NativeHelperLocator.nativeHelperPath();
             if(nativePath==null)throw new IOException("native missing");
             String cp=System.getenv("CLASSPATH");
             if(cp==null||cp.isEmpty())throw new IOException("classpath missing");
@@ -103,7 +103,7 @@ final class LegacyDeveloperPolicyRecovery {
             } finally { android.system.Os.close(fd); }
             File output=safe(new File(DIR,"user-"+user+".reply"));
             try(FileOutputStream out=new FileOutputStream(output)){android.system.Os.chmod(output.getPath(),0600);}
-            Process child=CgroupFreezeUtil.startPinned(new ProcessBuilder(new File(new File(nativePath).getParentFile(),"speednative").getPath(),
+            Process child=NativeHelperLocator.startPinned(new ProcessBuilder(new File(new File(nativePath).getParentFile(),"speednative").getPath(),
                     "uidexec",Integer.toString(provider.uid),Integer.toString(provider.uid),work.getPath(),
                     "--classpath",cp,"--","/system/bin/app_process","/system/bin",
                     "com.xayah.dex.LegacyDeveloperPolicyRestore",Integer.toString(user),Integer.toString(expected),Integer.toString(target))

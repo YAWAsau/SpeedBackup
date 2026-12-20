@@ -434,7 +434,7 @@ pub fn init_command(args: &[String]) -> i32 {
     );
     0
 }
-fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = String::new();
     let mut start = 0;

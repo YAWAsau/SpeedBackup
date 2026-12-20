@@ -19,9 +19,26 @@ use std::cell::RefCell;
 mod attempt_stage;
 #[path = "../guard/cgroup_lease.rs"]
 mod cgroup_lease;
+#[path = "../guard/local_core.rs"]
+pub(crate) mod local_core;
+#[path = "../guard/freezer_sessions.rs"]
+mod freezer_sessions;
+#[path = "../guard/coordinator.rs"]
+pub(crate) mod coordinator;
+
+pub(crate) fn standalone_leases(path: &str) -> String {
+    // Stale-run recovery must not inherit a different owner's state file.
+    let Some(dir) = std::path::Path::new(path).parent() else { return String::new() };
+    match freezer_sessions::transaction(&dir.join(freezer_sessions::NAME), "SESSION_V1 LEASES\n.\n") {
+        Ok(data) => format!("SESSION_OK\n{data}\nSESSION_END\n"),
+        Err(_) => String::new(),
+    }
+}
 #[path = "../runtime/subscription_watch.rs"]
 mod subscription_watch;
 use cgroup_lease::backup_scope;
+#[path = "../guard/proc_scan.rs"]
+mod proc_scan;
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 #[path = "../runtime/task_rename_events.rs"]
 mod task_rename_events;
@@ -679,12 +696,34 @@ fn parse_status_uid_c(pid: i32) -> i32 {
     let Some(body) = read_proc_bounded(file, &mut storage) else {
         return -1;
     };
-    for line in body.split(|&b| b == b'\n') {
-        if let Some(rest) = line.strip_prefix(b"Uid:") {
-            return atoi_prefix_i32(&String::from_utf8_lossy(rest));
-        }
+    real_uid(body)
+}
+
+fn real_uid(body: &[u8]) -> i32 {
+    body.split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"Uid:"))
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .and_then(|s| s.split_ascii_whitespace().next())
+        .and_then(|s| s.parse::<u32>().ok())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(-1)
+}
+
+#[cfg(test)]
+#[test]
+fn freezer_proc_fields_match_observer_contract() {
+    let stat = "7 (a ) b) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 123456 0";
+    let birth = |s: &str| {
+        speedbackup_native_rs::proc_stat::starttime(s).and_then(|v| v.parse::<u64>().ok())
+    };
+    assert_eq!(birth(stat), Some(123456));
+    assert_eq!(birth("7 (b) R"), None);
+    assert_eq!(birth(&stat.replace("123456", "123X")), None);
+    assert_eq!(real_uid(b"Name: x\nUid:\t10201 10202 10203 10204"), 10201);
+    assert_eq!(real_uid(b"Uid: 0 0 0 0"), 0);
+    for text in ["Uid:\n12", "BadUid: 1", "Uid: 2147483648", "Uid: -1"] {
+        assert_eq!(real_uid(text.as_bytes()), -1)
     }
-    -1
 }
 
 fn write_file_c(path: &str, value: &str) -> io::Result<()> {
@@ -1437,11 +1476,9 @@ fn member_departure(group: &Path, member: i32, uid: i32, remaining: Duration) ->
     if uid < 0 || parse_status_uid_c(member) != uid || remaining.is_zero() {
         return false;
     }
-    let raw = unsafe { syscall(SYS_PIDFD_OPEN, member as c_ulong, 0u64) };
-    if raw < 0 {
+    let Some(fd) = speedbackup_native_rs::ExitEvent::open(member) else {
         return absent();
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw as c_int) };
+    };
     if absent() {
         return true;
     }
@@ -1463,7 +1500,7 @@ fn member_departure(group: &Path, member: i32, uid: i32, remaining: Duration) ->
     let ms = remaining.as_millis().min(i32::MAX as u128) as i32;
     ms > 0
         && unsafe { poll(fds.as_mut_ptr(), fds.len(), ms) } > 0
-        && fds[0].revents & 1 != 0
+        && fds[0].revents & (1 | 16) != 0
         && fds[1].revents == 0
         && absent()
 }
@@ -2870,38 +2907,28 @@ fn collect_uid_paths_and_pids(
             }
         }
     }
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries {
-            let ent = match entry {
-                Ok(ent) => ent,
+    if let Ok(entries) = proc_scan::Scan::new() {
+        for &task in &entries.tasks {
+            let pid = task.pid;
+            let actual_uid = match entries.real(task) {
+                Ok(Some(id)) => id,
+                Ok(None) => continue,
                 Err(_) => {
                     complete = false;
                     continue;
                 }
             };
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if !name
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_digit())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let pid: i32 = match name.parse() {
-                Ok(v) if v > 0 => v,
-                _ => continue,
-            };
-            let actual_uid = parse_status_uid_c(pid);
             let matches = if let Some((pkg, user)) = package {
                 actual_uid >= 10000
                     && user_id_from_uid_rs(actual_uid as u32) == user
-                    && package_process_identity(
-                        pid,
-                        actual_uid,
-                        &read_cmdline_c(pid, 512).unwrap_or_default(),
-                        pkg,
-                    )
+                    && match entries.name(task, pkg) {
+                        Ok(Some(cmd)) => package_process_identity(pid, actual_uid, &cmd, pkg),
+                        Ok(None) => false,
+                        Err(_) => {
+                            complete = false;
+                            false
+                        }
+                    }
             } else {
                 actual_uid == uid
             };
@@ -2952,6 +2979,17 @@ fn cmd_thaw_package(pkg: &str, user: i32, timeout: i64) -> i32 {
     );
     rc
 }
+fn thaw_budget(elapsed: Duration, per_path_ms: i64) -> Option<i64> {
+    let left = Duration::from_secs(90).saturating_sub(elapsed).as_millis() as i64;
+    (left > 0).then_some(left.min(per_path_ms))
+}
+#[test]
+fn thaw_paths_share_one_deadline() {
+    assert_eq!(thaw_budget(Duration::ZERO, 5000), Some(5000));
+    assert_eq!(thaw_budget(Duration::from_millis(89993), 5000), Some(7));
+    assert_eq!(thaw_budget(Duration::from_secs(90), 5000), None);
+    assert_eq!(thaw_budget(Duration::from_secs(125), 5000), None);
+}
 fn cmd_thaw_scope(uid_u: u32, timeout: i64, package: Option<(&str, i32)>) -> i32 {
     let st = Instant::now();
     let uid = uid_u as i32;
@@ -2968,13 +3006,29 @@ fn cmd_thaw_scope(uid_u: u32, timeout: i64, package: Option<(&str, i32)>) -> i32
     } else {
         timeout
     };
+    // Share one monotonic budget across discovery, v2, v1 and Binder.
+    // Leave 30s for unwinding before the independent 120s owner watchdog.
+    // A blocked syscall still needs that watchdog. Never retire unseen leases.
+    macro_rules! remaining_thaw {
+        () => {
+            match thaw_budget(st.elapsed(), timeout_ms) {
+                Some(ms) => ms,
+                None => {
+                    println!("CGFREEZER_THAW_UID_DONE ok=false uid={} reason=total_deadline emergencyOnly=true elapsedMs={}", uid, monotonic_ms(&st));
+                    return 74;
+                }
+            }
+        };
+    }
     let (mut paths, mut pids, scan_complete) = collect_uid_paths_and_pids(uid, package);
+    remaining_thaw!();
     if backup_scope::restrict_sweep(uid, package) {
         // Normal restoration uses the recorded original state. An emergency
         // sweep may release remaining owned PID leases, never an external UID
         // parent or Binder endpoint. Read the entire plan before the first write.
         let mut selected_paths = Vec::new();
         for path in paths {
+            remaining_thaw!();
             match backup_scope::owns_sweep_member(-1, Some(&path)) {
                 Ok(true) => selected_paths.push(path),
                 Ok(false) => {}
@@ -2983,6 +3037,7 @@ fn cmd_thaw_scope(uid_u: u32, timeout: i64, package: Option<(&str, i32)>) -> i32
         }
         let mut selected_pids = Vec::new();
         for pid in pids {
+            remaining_thaw!();
             match backup_scope::owns_sweep_member(pid, None) {
                 Ok(true) => selected_pids.push(pid),
                 Ok(false) => {}
@@ -2995,6 +3050,7 @@ fn cmd_thaw_scope(uid_u: u32, timeout: i64, package: Option<(&str, i32)>) -> i32
     let mut v1_states = std::collections::HashSet::new();
     if let Some(mount) = find_v1_freezer_mount() {
         for pid in &pids {
+            remaining_thaw!();
             if let Some(rel) = parse_v1_freezer_relpath(*pid) {
                 let procs = join_v1_path(&mount, &rel, "cgroup.procs");
                 // Never thaw another app as a side effect of emergency cleanup.
@@ -3033,9 +3089,10 @@ fn cmd_thaw_scope(uid_u: u32, timeout: i64, package: Option<(&str, i32)>) -> i32
     let mut fail_paths = 0u64;
     let mut thawed = std::collections::HashSet::new();
     for p in &paths {
+        remaining_thaw!();
         let wr = write_file_c(p, "0\n");
         let (mut ev, last, waited) = if wr.is_ok() {
-            wait_frozen(Path::new(p), '0', timeout_ms)
+            wait_frozen(Path::new(p), '0', remaining_thaw!())
         } else {
             (false, '-', 0)
         };
@@ -3070,6 +3127,7 @@ fn cmd_thaw_scope(uid_u: u32, timeout: i64, package: Option<(&str, i32)>) -> i32
     }
     let mut v1_ok = 0i32;
     for v1s in &v1_states {
+        remaining_thaw!();
         let w_ok = CString::new(v1s.as_str())
             .ok()
             .map(|c| unsafe { access(c.as_ptr(), W_OK) == 0 })
@@ -3077,7 +3135,7 @@ fn cmd_thaw_scope(uid_u: u32, timeout: i64, package: Option<(&str, i32)>) -> i32
         if w_ok {
             let wr = write_file_c(v1s, "THAWED\n");
             let (ev, last, waited) = if wr.is_ok() {
-                wait_v1_state(v1s, '0', timeout_ms)
+                wait_v1_state(v1s, '0', remaining_thaw!())
             } else {
                 (false, '-', 0)
             };
@@ -3116,6 +3174,7 @@ fn cmd_thaw_scope(uid_u: u32, timeout: i64, package: Option<(&str, i32)>) -> i32
     }
     let (mut binder_ok, mut binder_fail, mut binder_unsupported) = (0u64, 0u64, 0u64);
     for pid in &pids {
+        remaining_thaw!();
         let bs = binder_freeze_set(*pid, false, 0);
         let binder_released = bs.ok || !bs.supported || matches!(bs.err, ENOTTY | EINVAL | 2 | 3);
         if binder_released {
@@ -3137,6 +3196,7 @@ fn cmd_thaw_scope(uid_u: u32, timeout: i64, package: Option<(&str, i32)>) -> i32
             binder_fail += 1;
         }
     }
+    // All I/O has completed. Report the actual readbacks even at the deadline.
     let nothing_found = paths.is_empty() && v1_ok == 0 && pids.is_empty();
     let ok = scan_complete && fail_paths == 0 && binder_fail == 0 && v1_ok >= 0;
     println!(
@@ -3261,63 +3321,34 @@ fn scan_package_checked(
 ) -> ScanPackageResult {
     scan_package_rows(pkg, user_id, print_lines, guard_uid, exclusive, false)
 }
-fn proc_entry_pid(entry: fs::DirEntry) -> Option<i32> {
-    let name = entry.file_name();
-    let text = name.to_str()?;
-    if !text.as_bytes().first()?.is_ascii_digit() {
-        return None;
-    }
-    text.parse::<i32>().ok().filter(|pid| *pid > 0)
-}
-
-// Only the read-only, unguarded refresh scan may fan out. Iterate /proc
-// once, retain matching rows only, and preserve kernel enumeration order.
-// No child can be forked or cgroup changed until the helper has joined.
+// A prefix miss cannot match the package or either app zygote name.
+// Every possible match still goes through status and the full birth snapshot.
 fn refresh_rows(
-    entries: fs::ReadDir,
+    entries: &proc_scan::Scan,
     pkg: &str,
     user: i32,
-) -> io::Result<Vec<(usize, i32, i32, String, Option<KillTarget>)>> {
-    let entries = std::sync::Mutex::new(entries.enumerate());
-    let inspect = || -> io::Result<Vec<_>> {
-        let mut rows = Vec::new();
-        loop {
-            let next = entries.lock().map_err(|_| io::ErrorKind::Other)?.next();
-            let Some((index, entry)) = next else {
-                break;
-            };
-            let Some(pid) = proc_entry_pid(entry?) else {
-                continue;
-            };
-            let uid = parse_status_uid_c(pid);
-            if uid >= 0 && user_id_from_uid_rs(uid as u32) != user {
-                continue;
-            }
-            let cmd = read_cmdline_c(pid, 512).unwrap_or_default();
-            if !package_process_identity(pid, uid, &cmd, pkg) {
-                continue;
-            }
-            let identity = read_proc_start_time(pid).and_then(|birth| {
-                snapshot_package_target(pid, pkg, user)
-                    .filter(|t| t.uid == uid && t.process == cmd && t.start_time == birth)
-            });
-            rows.push((index, pid, uid, cmd, identity));
-            if rows.len() > MAX_TEXT / 5 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
+) -> io::Result<Vec<(i32, i32, String, Option<KillTarget>)>> {
+    entries.inspect(|task| {
+        let pid = task.pid;
+        let Some(cmd) = entries.name(task, pkg)? else {
+            return Ok(None);
+        };
+        let Some(owner) = entries.owner(task)? else {
+            return Ok(None);
+        };
+        let Some(ids) = entries.creds(task)? else {
+            return Ok(None);
+        };
+        let uid = i32::try_from(ids[0]).map_err(|_| io::ErrorKind::InvalidData)?;
+        if user_id_from_uid_rs(ids[0]) != user || !package_process_identity(pid, uid, &cmd, pkg) {
+            return Ok(None);
         }
-        Ok(rows)
-    };
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("cgfreezer".into())
-            .spawn_scoped(scope, &inspect);
-        let mut rows = inspect()?;
-        if let Ok(worker) = worker {
-            rows.extend(worker.join().map_err(|_| io::ErrorKind::Other)??);
-            rows.sort_unstable_by_key(|row| row.0);
-        }
-        Ok(rows)
+        proc_scan::stable(owner, ids)?;
+        let identity = read_proc_start_time(pid).and_then(|birth| {
+            snapshot_package_target(pid, pkg, user)
+                .filter(|t| t.uid == uid && t.process == cmd && t.start_time == birth)
+        });
+        Ok(Some((pid, uid, cmd, identity)))
     })
 }
 
@@ -3379,7 +3410,7 @@ fn scan_package_rows(
     let mut out = ScanPackageResult::default();
     let mut sandbox_owners = Vec::new();
     let mut target_uids = Vec::new();
-    let entries = match fs::read_dir("/proc") {
+    let entries = match proc_scan::Scan::new() {
         Ok(e) => e,
         Err(_) => {
             out.rc = -1;
@@ -3387,11 +3418,11 @@ fn scan_package_rows(
         }
     };
     if capture_birth && guard_uid.is_none() && !exclusive && !print_lines {
-        let Ok(rows) = refresh_rows(entries, pkg, user_id) else {
+        let Ok(rows) = refresh_rows(&entries, pkg, user_id) else {
             out.rc = -1;
             return out;
         };
-        for (_, pid, uid, cmd, identity) in rows {
+        for (pid, uid, cmd, identity) in rows {
             if let Some(identity) = identity {
                 out.identities.insert(pid, identity);
             }
@@ -3401,19 +3432,32 @@ fn scan_package_rows(
         }
         return out;
     }
-    for entry in entries {
-        let ent = match entry {
-            Ok(ent) => ent,
+    for &task in &entries.tasks {
+        let pid = task.pid;
+        let (owner, ids) = match entries.identity(task) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => continue,
             Err(_) => {
                 out.rc = -1;
-                return out;
+                continue;
             }
         };
-        let Some(pid) = proc_entry_pid(ent) else {
+        let Ok(uid) = i32::try_from(ids[0]) else {
+            out.rc = -1;
             continue;
         };
-        let uid = parse_status_uid_c(pid);
-        if uid >= 0 && user_id_from_uid_rs(uid as u32) != user_id {
+        if let Some(target) = guard_uid.filter(|v| *v >= 0).map(|v| v as u32) {
+            if (ids.contains(&target)
+                || owner == target
+                || ids.contains(&(target + 10000))
+                || owner == target + 10000)
+                && proc_scan::stable(owner, ids).is_err()
+            {
+                out.rc = -1;
+                continue;
+            }
+        }
+        if user_id_from_uid_rs(uid as u32) != user_id {
             continue;
         }
         if guard_uid.is_some() && (20000..=29999).contains(&(uid % 100000)) {
@@ -3424,7 +3468,13 @@ fn scan_package_rows(
             }
             sandbox_owners.push(owner);
         }
-        let cmd = read_cmdline_c(pid, 512).unwrap_or_default();
+        let cmd = match entries.name(task, pkg) {
+            Ok(cmd) => cmd.unwrap_or_default(),
+            Err(_) => {
+                out.rc = -1;
+                continue;
+            }
+        };
         if !package_process_identity(pid, uid, &cmd, pkg) {
             // A custom process name on an exclusive app UID still has access
             // to this app's data. The package-name leaf scan cannot cover it.
@@ -3435,6 +3485,10 @@ fn scan_package_rows(
                 out.rc = -4;
                 return out;
             }
+            continue;
+        }
+        if proc_scan::stable(owner, ids).is_err() {
+            out.rc = -1;
             continue;
         }
         if capture_birth {
@@ -3455,6 +3509,9 @@ fn scan_package_rows(
         if !append_scan_row(&mut out, pid, uid, &cmd, print_lines) {
             return out;
         }
+    }
+    if out.rc == -1 {
+        return out;
     }
     out.rc = if target_uids.iter().any(|u| sandbox_owners.contains(u)) {
         -3
@@ -3579,41 +3636,30 @@ fn cmd_proc_snapshot(pkg: &str, user: i32) -> i32 {
     );
     let mut rows = 0u64;
     let mut errors = 0u64;
-    let entries = match fs::read_dir("/proc") {
+    let entries = match proc_scan::Scan::new() {
         Ok(r) => r,
         Err(e) => {
             println!("CGFREEZER_PROC_SNAPSHOT_DONE ok=false package={} user={} rows=0 reason=proc_open_errno_{} elapsedMs={}", shell_sanitize(pkg), user, e.raw_os_error().unwrap_or(-1), monotonic_ms(&st));
             return 3;
         }
     };
-    for entry in entries {
-        let ent = match entry {
-            Ok(ent) => ent,
+    for &task in &entries.tasks {
+        let pid = task.pid;
+        let process = match entries.name(task, pkg) {
+            Ok(Some(cmd)) => cmd,
+            Ok(None) => continue,
             Err(_) => {
                 errors += 1;
                 continue;
             }
         };
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if !name
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_digit())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let pid: i32 = match name.parse() {
-            Ok(v) if v > 0 => v,
-            _ => continue,
-        };
-        let uid = parse_status_uid_c(pid);
-        if uid < 0 || user_id_from_uid_rs(uid as u32) != user {
-            continue;
-        }
-        let process = match read_cmdline_c(pid, 512) {
-            Some(v) => v,
-            None => continue,
+        let uid = match entries.real(task) {
+            Ok(Some(uid)) if user_id_from_uid_rs(uid as u32) == user => uid,
+            Ok(_) => continue,
+            Err(_) => {
+                errors += 1;
+                continue;
+            }
         };
         if !package_process_identity(pid, uid, &process, pkg) {
             continue;
@@ -4045,7 +4091,7 @@ fn freeze_package_pass(
             identities: std::collections::HashMap::from([(pid, identity)]),
         }
     } else {
-        let mut scan = scan_package_rows(pkg, user_id, false, None, false, refresh);
+        let mut scan = scan_package_rows(pkg, user_id, false, None, false, true);
         if !refresh && scan.count > 1 && cgfb_ensure_global(false) == CgFreezeBackend::V2 {
             initial_v2_order(pkg, &mut scan);
         }
@@ -4540,34 +4586,31 @@ fn collect_package_targets(pkg: &str, user_id: i32) -> TargetScan {
         out.rc = -1;
         return out;
     }
-    let entries = match fs::read_dir("/proc") {
+    let entries = match proc_scan::Scan::new() {
         Ok(e) => e,
         Err(_) => {
             out.rc = -1;
             return out;
         }
     };
-    for entry in entries {
-        let ent = match entry {
-            Ok(ent) => ent,
+    for &task in &entries.tasks {
+        let pid = task.pid;
+        match entries.name(task, pkg) {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
             Err(_) => {
                 out.rc = -1;
-                return out;
+                continue;
             }
-        };
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if !name
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_digit())
-            .unwrap_or(false)
-        {
-            continue;
         }
-        let pid: i32 = match name.parse() {
-            Ok(v) if v > 0 => v,
-            _ => continue,
-        };
+        match entries.real(task) {
+            Ok(Some(uid)) if user_id_from_uid_rs(uid as u32) == user_id => {}
+            Ok(_) => continue,
+            Err(_) => {
+                out.rc = -1;
+                continue;
+            }
+        }
         if let Some(t) = snapshot_package_target(pid, pkg, user_id) {
             if out.targets.len() < MAX_KILL_TARGETS {
                 out.targets.push(t);
@@ -4576,7 +4619,6 @@ fn collect_package_targets(pkg: &str, user_id: i32) -> TargetScan {
             }
         }
     }
-    out.rc = 0;
     out
 }
 
@@ -5325,10 +5367,23 @@ pub(crate) fn cmd_kill_pid_list(user: i32, target: &str, sig: i32) -> i32 {
 }
 
 fn uid_pids(uid: u32) -> io::Result<Vec<i32>> {
-    Ok(list_pids()?
-        .into_iter()
-        .filter(|p| parse_status_uid_c(*p) == uid as i32)
-        .collect())
+    let entries = proc_scan::Scan::new()?;
+    let mut pids = Vec::new();
+    for &task in &entries.tasks {
+        let Some(owner) = entries.owner(task)? else {
+            continue;
+        };
+        let Some(ids) = entries.creds(task)? else {
+            continue;
+        };
+        if proc_scan::candidate(owner, uid, false) || ids.contains(&uid) {
+            proc_scan::stable(owner, ids)?;
+            if ids[0] == uid {
+                pids.push(task.pid)
+            }
+        }
+    }
+    Ok(pids)
 }
 
 fn cmd_thaw_path(path: &str, target: &str, timeout: i64) -> i32 {
@@ -6339,7 +6394,7 @@ struct StatClass {
 
 struct DaemonChild {
     pid: i32,
-    exit_watch: Option<OwnedFd>,
+    exit_watch: Option<speedbackup_native_rs::ExitEvent>,
     identity_start: u64,
     class: usize,
     start: Instant,
@@ -6428,7 +6483,7 @@ impl Default for DaemonStats {
 // name for error diagnostics while sharing dispatch and stats classification.
 fn canonical_daemon_command(cmd: &str) -> &str {
     match cmd {
-        "FREEZE_PKG_REFRESH" => "FREEZE_PKG",
+        "FREEZE_PKG_REFRESH" | "FREEZE_SESSION" => "FREEZE_PKG",
         _ => cmd,
     }
 }
@@ -6501,8 +6556,7 @@ fn daemon_child_add(
     // The daemon cannot reap this child until it returns to the event loop.
     // Older kernels can leave the watch absent and still use waitpid.
     let exit_watch = if command != "SUBSCRIBE" {
-        let fd = unsafe { syscall(SYS_PIDFD_OPEN, pid as c_ulong, 0u64) };
-        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as c_int) })
+        speedbackup_native_rs::ExitEvent::open(pid)
     } else {
         None
     };
@@ -6596,6 +6650,15 @@ fn daemon_child_remove(stats: &mut DaemonStats, pid: i32, status: c_int) {
 }
 
 fn reap_children_nonblock(stats: &mut DaemonStats) {
+    if local_core::installed(){
+        // Other threads own their own child handles (including the reaper).
+        for index in (0..stats.children.len()).rev(){
+            let pid=stats.children[index].pid;
+            let mut status=0;
+            if unsafe{waitpid(pid,&mut status,WNOHANG)}==pid{daemon_child_remove(stats,pid,status)}
+        }
+        return;
+    }
     loop {
         let mut status: c_int = 0;
         let pid = unsafe { waitpid(-1, &mut status as *mut c_int, WNOHANG) };
@@ -6810,6 +6873,7 @@ fn handle_worker_to<W: Write>(args: &[String], out: &mut W, admitted: Option<Kil
                     }
                 }
             }
+            Some("THAW_SESSION") if args.len() == 2 => freezer_sessions::thaw(&args[1]),
             Some("THAW_BATCH") => {
                 if args.len() != 5 {
                     64
@@ -6965,6 +7029,7 @@ fn handle_parent(line: &str, stats: &DaemonStats, socket: &str) -> Option<(bool,
     // argv[0]; trailing tokens do not force the command into worker dispatch.
     let cmd = daemon_ascii_fields(line, 1).into_iter().next()?;
     match cmd {
+        "SESSION_V1"=>Some((false,freezer_sessions::reply(socket,line))),
         "SCOPE_OBSERVER_EVENT"|"SCOPE_PID_COVERED"|"SCOPE_PROCESS_DIED"|"SCOPE_BEGIN"|"SCOPE_END"|"ATTEMPT_STATUS"|"ATTEMPT_WRITER"|"ATTEMPT_BEGIN"|"ATTEMPT_FINISH"|"ATTEMPT_ABORT"=>{
             // Only exact observer events may run alongside a checked worker
             // for a different exclusive scope. Reader and cleanup barriers
@@ -6980,6 +7045,12 @@ fn handle_parent(line: &str, stats: &DaemonStats, socket: &str) -> Option<(bool,
         }
         "THAW_UID"|"THAW_PKG" if backup_scope::conflicts(line)=>{
             Some((false,"CGFREEZER_COMMAND_UNCERTAIN noRetry=true reason=backup_scope_active\n".to_owned()))
+        }
+        "REUSE_CHECK" => {
+            let idle = !backup_scope::active() && stats.active_mutators() == 0
+                && stats.active_children() == 0 && !cgroup_lease::recovery_pending()
+                && !cgroup_lease::blocked() && !cgroup_lease::owner_gone();
+            Some((false, format!("CGFREEZER_IDLE ok={idle}\n")))
         }
         "RECOVER_LEASES" => {
             if backup_scope::active(){return Some((false,"CGFREEZER_LEASE_RECOVERY_DONE ok=false reason=backup_scope_active\n".to_owned()))}
@@ -7124,7 +7195,7 @@ fn daemon_socket_available(socket_path: &str) -> io::Result<bool> {
     }
 }
 
-fn cmd_daemon(socket_path: &str) -> i32 {
+fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i32 {
     if socket_path.is_empty() || socket_path.len() >= UNIX_SUN_PATH_MAX {
         println!("CGFREEZER_DAEMON_START ok=false reason=bad_socket_path");
         return 2;
@@ -7153,7 +7224,8 @@ fn cmd_daemon(socket_path: &str) -> i32 {
             return 6;
         }
     }
-    if let Err(e) = cgroup_lease::configure(socket_path) {
+    let setup=if inbox.is_some(){cgroup_lease::configure_owned(socket_path,std::process::id() as i32)}else{cgroup_lease::configure(socket_path)};
+    if let Err(e) = setup {
         cgroup_lease::block("configure_failed");
         cgfreezer_stderr(format_args!(
             "CGFREEZER_DAEMON_START ok=false reason=lease_recovery error={e}"
@@ -7241,19 +7313,21 @@ fn cmd_daemon(socket_path: &str) -> i32 {
     }
 
     let mut stats = DaemonStats::default();
-    cgfb_ensure_global(true);
+    cgfb_ensure_global(inbox.is_none());
     let backend_probe_ms = G_FREEZE_BACKEND_PROBE_MS.with(|c| *c.borrow());
     let (backend_preferred, backend_reason) = preferred_backend();
-    println!("CGFREEZER_DAEMON_START ok=true pid={} socket={} protocol={} parentControl=true backendPreferred={} backendReason={} backendProbeMs={}",
-        std::process::id(), shell_sanitize(socket_path), PROTOCOL, backend_preferred, shell_sanitize(&backend_reason), backend_probe_ms);
+    if inbox.is_none(){println!("CGFREEZER_DAEMON_START ok=true pid={} socket={} protocol={} parentControl=true backendPreferred={} backendReason={} backendProbeMs={}",
+        std::process::id(), shell_sanitize(socket_path), PROTOCOL, backend_preferred, shell_sanitize(&backend_reason), backend_probe_ms);}
 
     // Publish readiness through IN_ATTRIB after listen and backend initialization.
     let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
     // The prior worker can close its reply socket just before it becomes
     // waitable. Retain one exact event across that gap. The existing pidfd
     // wakes the loop, leaving the listener available for stop and recovery.
-    let mut deferred: Option<(i32, UnixStream, String, Instant)> = None;
+    if let Some(bus)=inbox.as_mut(){bus.ready();}
+    let mut deferred: Option<(i32, local_core::Reply, String, Instant)> = None;
     let mut lease_owner_check = Instant::now();
+    let mut prefer_local=true;
     while G_RUNNING.load(Ordering::Relaxed) {
         reap_children_nonblock(&mut stats);
         if !cgroup_lease::blocked() {
@@ -7338,6 +7412,10 @@ fn cmd_daemon(socket_path: &str) -> i32 {
             if !cgroup_lease::blocked() {
                 ready.extend(backup_scope::poll_fds());
             }
+            let local_index=ready.len();
+            if let Some(bus)=inbox.as_ref(){
+                ready.push(DaemonPollFd{fd:bus.fd(),events:1,revents:0});
+            }
             let child_events = ready.len();
             ready.extend(
                 stats
@@ -7356,7 +7434,17 @@ fn cmd_daemon(socket_path: &str) -> i32 {
             }
             // Reap the finished workers and service pending UID scopes before
             // accepting another command that would otherwise see them as busy.
-            if ready[child_events..].iter().any(|fd| fd.revents != 0) || ready[0].revents & 1 == 0 {
+            if ready[child_events..].iter().any(|fd| fd.revents != 0) {continue}
+            let local_ready=inbox.is_some() && ready[local_index].revents & 1 !=0;
+            if local_ready && (prefer_local || ready[0].revents & 1 == 0){
+                prefer_local=false;
+                let Ok((peer,request))=inbox.as_mut().unwrap().next() else{break};
+                let mut p=DaemonPollFd{fd:peer.as_raw_fd(),events:0,revents:0};
+                if unsafe{poll(&mut p,1,0)}!=0{continue}
+                (peer,request,false)
+            }else{
+            prefer_local=true;
+            if ready[0].revents & 1 == 0 {
                 continue;
             }
             let cfd = unsafe {
@@ -7391,8 +7479,23 @@ fn cmd_daemon(socket_path: &str) -> i32 {
                 continue;
             }
             let used = raw[..n].iter().position(|&b| b == 0).unwrap_or(n);
-            let line = String::from_utf8_lossy(&raw[..used]).into_owned();
-            (stream, line, false)
+            let line = if [
+                b"SESSION_V1 ".as_slice(),
+                b"THAW_SESSION ",
+                b"FREEZE_SESSION ",
+            ]
+            .iter()
+            .any(|p| raw[..n].starts_with(p) || p.starts_with(&raw[..n]))
+            {
+                match freezer_sessions::read_frame(&mut stream, &raw[..n]) {
+                    Ok(line) => line,
+                    Err(_) => continue,
+                }
+            } else {
+                String::from_utf8_lossy(&raw[..used]).into_owned()
+            };
+            (local_core::Reply::Wire(stream), line, false)
+            }
         };
         // Children may have exited while accept/read was blocked.
         reap_children_nonblock(&mut stats);
@@ -7456,6 +7559,15 @@ fn cmd_daemon(socket_path: &str) -> i32 {
         if !cmd_name.is_empty() {
             daemon_note_command(&mut stats, &cmd_name);
         }
+        // A worker can send its reply before it exits. Reap that window before
+        // scope admission. Only this pre-mutation refusal may be retried.
+        if cmd_name == "SCOPE_BEGIN" && stats.scope_mutating(None) {
+            reap_children_nonblock(&mut stats);
+            if stats.scope_mutating(None) {
+                let _ = stream.write_all(b"CGFREEZER_SCOPE result=BUSY\n");
+                continue;
+            }
+        }
         if let Some((stop, mut resp)) = handle_parent(&line, &stats, socket_path) {
             stats.direct += 1;
             if stop {
@@ -7473,16 +7585,27 @@ fn cmd_daemon(socket_path: &str) -> i32 {
             );
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
-            let _ = stream.shutdown(Shutdown::Write);
+            let _ = stream.finish();
             if stop {
                 G_RUNNING.store(false, Ordering::Relaxed);
             }
             continue;
         }
-        let args: Vec<String> = daemon_ascii_fields(&line, 8)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        if cmd_name == "FREEZE_SESSION"
+            && line
+                .strip_suffix("\n.\n")
+                .is_none_or(|s| s.contains('\n') || s.split_ascii_whitespace().count() != 8)
+        {
+            continue;
+        }
+        let args: Vec<String> = if cmd_name == "THAW_SESSION" {
+            vec![cmd_name.clone(), line.clone()]
+        } else {
+            daemon_ascii_fields(&line, 8)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
         // Keep the resource bound without ever forking an untracked worker.
         let subscribers = stats
             .children
@@ -7646,6 +7769,25 @@ fn cmd_daemon(socket_path: &str) -> i32 {
                 continue;
             }
         }
+        // Never fork a multithreaded guard host. Only the isolated,
+        // single-thread legacy CLI daemon uses the original fork path.
+        if inbox.is_some(){
+            if args.is_empty(){continue}
+            if cmd_name=="SUBSCRIBE"{
+                if let local_core::Reply::Wire(ref peer)=stream{
+                    if let Ok(child)=local_core::subscriber(peer,&args){
+                        stats.worker+=1;
+                        daemon_child_add(&mut stats,child.id() as i32,class,cmd_start,&cmd_name);
+                    }
+                }
+            }else{
+                local_core::operation(&mut stream,socket_path,&line,&args,admitted,&mut stats,class,cmd_start);
+            }
+            continue;
+        }
+        let mut external=stream;
+        let local_core::Reply::Wire(ref mut stream)=external else{unreachable!()};
+        let mut stream=stream;
         let child = unsafe { fork() };
         if child == 0 {
             drop(deferred.take());
@@ -7676,7 +7818,17 @@ fn cmd_daemon(socket_path: &str) -> i32 {
             // BEGIN and each formatting fragment wakes the Java reader
             // before the barrier and can preempt this worker mid-check.
             // Keep the actual peer fd live for all cancellation checks.
-            let rc = if cmd_name == "FREEZE_PKG_REFRESH" && admitted.is_some() {
+            let rc = if cmd_name == "THAW_SESSION"
+                && line.lines().next().is_some_and(|l| l.ends_with(" FINAL"))
+            {
+                with_cgfreezer_output(&mut stream, || freezer_sessions::finish(socket_path, &line))
+            } else if cmd_name == "FREEZE_SESSION" {
+                let mut receipt = Vec::with_capacity(4096);
+                let result = with_cgfreezer_output(&mut receipt, || {
+                    freezer_sessions::start::run(socket_path, &args)
+                });
+                deliver_leaf_receipt(&mut stream, &receipt, result)
+            } else if cmd_name == "FREEZE_PKG_REFRESH" && admitted.is_some() {
                 let mut receipt = Vec::with_capacity(2048);
                 let result = handle_worker_to(&args, &mut receipt, admitted);
                 deliver_leaf_receipt(&mut stream, &receipt, result)
@@ -7707,6 +7859,14 @@ fn cmd_daemon(socket_path: &str) -> i32 {
                     record.event_scope = Some((parse_i(args.get(2), -1), args[1].clone()));
                 }
             }
+            // A shared release may retain leaves. Reconcile actual lease watches.
+            if cmd_name == "THAW_SESSION"
+                && !line.lines().next().is_some_and(|l| l.ends_with(" FINAL"))
+            {
+                if let Some(record) = stats.children.last_mut().filter(|r| r.pid == child) {
+                    record.release_paths = freezer_sessions::release_paths(&line);
+                }
+            }
             if cmd_name == "THAW_BATCH" {
                 if let Some(record) = stats.children.last_mut().filter(|r| r.pid == child) {
                     record.release_paths = args
@@ -7729,7 +7889,7 @@ fn cmd_daemon(socket_path: &str) -> i32 {
             // followed by a clean EOF - this was reproduced with a real
             // FREEZE call over the daemon socket (client received only
             // "CGFREEZER_FREEZE_DONE ok=" with everything after it missing).
-            drop(stream);
+            drop(external);
         } else {
             let e = errno_now();
             stats.last_error = format!("fork_errno_{} cmd={}", e, stats.last_command);
@@ -7740,7 +7900,7 @@ fn cmd_daemon(socket_path: &str) -> i32 {
                 e
             );
             let _ = stream.flush();
-            drop(stream);
+            drop(external);
         }
     }
     unsafe {
@@ -7751,7 +7911,7 @@ fn cmd_daemon(socket_path: &str) -> i32 {
     let parent_clean = backup_scope::abort_writers().is_ok() && backup_scope::release_all().is_ok();
     let clean =
         stats.active_children() == 0 && cgroup_lease::recover(None, false).is_ok() && parent_clean;
-    let _ = writeln!(std::io::stdout().lock(), "CGFREEZER_DAEMON_DONE ok={} socket={} requests={} directRequests={} workerRequests={} activeChildren={} cleanupVerified={}", clean, shell_sanitize(socket_path), stats.requests, stats.direct, stats.worker, stats.active_children(), clean);
+    if inbox.is_none(){let _ = writeln!(std::io::stdout().lock(), "CGFREEZER_DAEMON_DONE ok={} socket={} requests={} directRequests={} workerRequests={} activeChildren={} cleanupVerified={}", clean, shell_sanitize(socket_path), stats.requests, stats.direct, stats.worker, stats.active_children(), clean);}
     if clean {
         0
     } else {
@@ -7768,6 +7928,7 @@ fn main_rc(args: &[String]) -> i32 {
         return 0;
     }
     match args[1].as_str() {
+        "session-stdio" if args.len() == 3 => freezer_sessions::standalone(&args[2]),
         "attempt-wait-quiet" => attempt_stage::wait_quiet(&args[2..]),
         "attempt-stage" => attempt_stage::run(&args[2..]),
         "backup-uid-watch" => {
@@ -7955,6 +8116,8 @@ fn main_rc(args: &[String]) -> i32 {
                 }
             }
         }
+        "watch-peer" if args.len()==6 => local_core::watch_peer(&args[2..]),
+        "guard-reaper" if args.len()==5 => local_core::reap_host(&args[2..]).map_or(74,|_|0),
         "watch-logd" => {
             if args.len() < 5 {
                 return 64;
@@ -7966,7 +8129,8 @@ fn main_rc(args: &[String]) -> i32 {
             if args.len() < 3 {
                 return 64;
             }
-            cmd_daemon(args[2].as_str())
+            crate::cpu_affinity::worker(crate::cpu_affinity::Job::Guard);
+            cmd_daemon(args[2].as_str(),None)
         }
         other => unknown_usage(other),
     }

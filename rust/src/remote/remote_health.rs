@@ -330,7 +330,7 @@ fn ino(paths: &[&Path]) -> io::Result<OwnedFd> {
     let f = fd(unsafe { inotify_init1(O_CLOEXEC | O_NONBLOCK) })?;
     for p in paths {
         let c = CString::new(p.as_os_str().as_encoded_bytes())?;
-        if unsafe { inotify_add_watch(f.as_raw_fd(), c.as_ptr(), 0x00000fc8) } < 0 {
+        if unsafe { inotify_add_watch(f.as_raw_fd(), c.as_ptr(), 0x00000fc8 | libc::IN_ATTRIB) } < 0 {
             return Err(io::Error::last_os_error());
         }
     }
@@ -403,8 +403,22 @@ pub(crate) fn target_key_from_text(raw: &str) -> String {
         .unwrap_or_default()
 }
 
+// A -> B -> A writes may coalesce while the editor has paused monitoring.
+// Bind a remote proof to the file actually read, including external replacements.
+// Reuse the existing fstat. No extra publication, credential hash in UI or timer.
 fn connection(conf: &Path) -> io::Result<(String, String, (bool, bool))> {
-    connection_from_text(&super::runtime_conf::read(conf)?)
+    let (raw, meta) = super::runtime_conf::read_snapshot(conf)?;
+    let (mut key, protocol, flags) = connection_from_text(&raw)?;
+    if matches!(protocol.as_str(), "smb" | "webdav") {
+        let revision = format!("{}:{}:{}:{}", meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+        key.push(':');
+        key.push_str(&super::sha256_reader_hex(revision.as_bytes())?);
+    }
+    Ok((key, protocol, flags))
+}
+pub(crate) fn same_remote_connection(before: &str, after: &str) -> io::Result<bool> {
+    let old = connection_from_text(before)?;
+    Ok(matches!(old.1.as_str(), "smb" | "webdav") && old == connection_from_text(after)?)
 }
 fn connection_from_text(text: &str) -> io::Result<(String, String, (bool, bool))> {
     let fields = super::web_settings::parse_runtime(text)?;
@@ -653,6 +667,7 @@ fn safe_reason(reason: &str) -> &str {
         | "no_lan"
         | "wrong_lan"
         | "auth_failed"
+        | "guest_rejected"
         | "account_unavailable"
         | "access_denied"
         | "share_missing"
@@ -664,6 +679,8 @@ fn safe_reason(reason: &str) -> &str {
         | "rate_limited"
         | "discovery_failed"
         | "address_changed"
+        | "trust_required"
+        | "account_unverified"
         | "invalid_address"
         | "invalid_config"
         | "local_error"
@@ -902,6 +919,40 @@ enum HealthView {
 pub(super) fn ready(conf: &Path, dir: &Path) -> bool {
     read_health(conf, dir, HealthView::Status)["status"] == "ready"
 }
+// A scheduled job can reach the transfer gate before its new monitor has
+// published the first probe. Only the normal live gate may grant access.
+pub(crate) fn scheduled_ready(conf: &Path, dir: &Path) -> io::Result<bool> {
+    private(dir)?;
+    let key = target_key(conf);
+    if key.is_empty() {
+        return Ok(false);
+    }
+    let socket = UnixStream::connect(dir.join("events"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut input = BufReader::new(socket);
+    let mut line = String::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        input.get_ref().set_read_timeout(Some(left))?;
+        line.clear();
+        if input.read_line(&mut line)? == 0 || target_key(conf) != key {
+            return Ok(false);
+        }
+        let state: Value = serde_json::from_str(&line)?;
+        if state["status"] == "ready" {
+            return Ok(ready(conf, dir) && target_key(conf) == key);
+        }
+        if state["status"] != "checking"
+            && !matches!(state["reason"].as_str(), Some("no_lan" | "monitor_stopped"))
+        {
+            return Ok(false);
+        }
+    }
+}
+
 pub fn snapshot(conf: &Path, dir: &Path) -> Value {
     read_health(conf, dir, HealthView::Display)
 }
@@ -924,7 +975,7 @@ fn read_health(conf: &Path, dir: &Path, view: HealthView) -> Value {
         "offline"
     } else if protocol == "local" {
         "local"
-    } else if alive && state["key"] == key {
+    } else if alive && !key.is_empty() && state["key"] == key {
         state["status"]
             .as_str()
             .filter(|s| matches!(*s, "ready" | "checking" | "offline"))
@@ -972,7 +1023,9 @@ fn read_health(conf: &Path, dir: &Path, view: HealthView) -> Value {
     let reason = display_reason(reason, &wifi);
     let network = network_display(&wifi, state["route"].as_str(), status == "ready");
     let tkey = target_key(conf);
-    json!({"addressChange":if status=="ready" {&state["addressChange"]} else {&Value::Null},"smbDialect":if status=="ready"&&protocol=="smb"{state["smbDialect"].as_str().unwrap_or("")}else{""},"autoDiscovery":auto_discovery,"trackingActive":tracking,"lanAvailable":alive&&lan,"protocol":protocol,"status":status,"reason":reason,"targetKey":tkey,"network":network,"wifi":wifi,"daemons":super::daemon_health::snapshot(dir,alive),"generation":state["generation"].as_u64().unwrap_or(0)})
+    // The local cache discriminator is derived only from file metadata.
+    let verification_id = key.split_once(':').map_or("", |(_, nonce)| nonce);
+    json!({"verificationId":verification_id,"addressChange":if status=="ready" {&state["addressChange"]} else {&Value::Null},"smbDialect":if status=="ready"&&protocol=="smb"{state["smbDialect"].as_str().unwrap_or("")}else{""},"autoDiscovery":auto_discovery,"trackingActive":tracking,"lanAvailable":alive&&lan,"protocol":protocol,"status":status,"reason":reason,"targetKey":tkey,"network":network,"wifi":wifi,"eventDrivers":super::daemon_health::event_drivers::snapshot(),"daemons":super::daemon_health::snapshot(dir,alive),"generation":state["generation"].as_u64().unwrap_or(0)})
 }
 pub fn event(dir: &Path, message: &str) -> io::Result<()> {
     private(dir)?;
@@ -1061,13 +1114,20 @@ impl AddressChange {
         (status == "ready" && self.key == key).then_some(&self.event)
     }
 }
-struct ProbeWorker(std::sync::Arc<super::command_lifecycle::CancelEvent>);
+// The worker owns the only writer. Its close wakes poll even on panic,
+// without competing for space with external commands on the control socket.
+struct ProbeWorker(
+    std::sync::Arc<super::command_lifecycle::CancelEvent>,
+    io::PipeReader,
+    Option<std::thread::JoinHandle<(u64, &'static str, String)>>,
+);
 impl Drop for ProbeWorker {
     fn drop(&mut self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 fn begin_probe(
+    expected: &str,
     conf: &Path,
     dir: &Path,
     generation: u64,
@@ -1077,22 +1137,35 @@ fn begin_probe(
 ) -> io::Result<ProbeWorker> {
     let cancel = std::sync::Arc::new(super::command_lifecycle::CancelEvent::new()?);
     let flag = cancel.clone();
+    let proof = expected.to_owned();
     let conf = conf.to_owned();
     let dir = dir.to_owned();
     let event_id = format!("{}-{start}-{generation}", std::process::id());
-    std::thread::Builder::new()
+    let (done, notify) = io::pipe()?;
+    let task = std::thread::Builder::new()
         .name("remote-probe".into())
         .spawn(move || {
+            let _notify = notify;
             let started=std::time::Instant::now();
-            let result = if original_peer_matches(&conf, &dir) {
+            let result = if !connection(&conf).is_ok_and(|(k, _, _)| k == proof) {
+                Err("cancelled".into())
+            } else if original_peer_matches(&conf, &dir) {
                 super::remote_probe::probe_for_health(
                     &conf,
                     Some(&flag),
                     recovering,
                     &mut |text, protocol, old, new| {
-                        if let Some(change) =
+                        if let Some(mut change) =
                             AddressChange::committed(text, protocol, old, new, &event_id)
                         {
+                            // A tracked move publishes a new file. Only attach the new
+                            // revision if it still describes that committed endpoint.
+                            let Ok((current, _, _)) = connection(&conf) else { return };
+                            if let Some((base, revision)) = current.split_once(':') {
+                                if base != change.key { return; }
+                                change.key.push(':');
+                                change.key.push_str(revision);
+                            }
                             let _ = changes.send(change);
                         }
                     },
@@ -1115,18 +1188,24 @@ fn begin_probe(
                 let epoch=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
                 let _=writeln!(io::stdout().lock(),"[DEBUG] REMOTE_PROBE epochMs={epoch} generation={generation} recovering={recovering} status={status} reason={category} elapsedMs={}",started.elapsed().as_millis());
             }
-            // Completion cannot be dropped on a full control queue. A bounded blocking
-            // send is event driven and the owner continues draining while probes run.
-            if let Ok(socket) = UnixDatagram::unbound() {
-                let _ = socket.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-                let _ = socket.send_to(
-                    format!("result {generation} {status} {reason}").as_bytes(),
-                    dir.join("control"),
-                );
-            }
+            (generation, status, reason)
         })?;
-    Ok(ProbeWorker(cancel))
+    Ok(ProbeWorker(cancel, done, Some(task)))
 }
+#[test]
+fn completion_wakes_poll_with_no_control_socket() -> io::Result<()> {
+    let (done, notify) = io::pipe()?;
+    let task = std::thread::spawn(move || {
+        let _notify = notify;
+        (42u64, "ready", String::new())
+    });
+    let mut fd = PollFd { fd: done.as_raw_fd(), events: POLLIN, revents: 0 };
+    assert_eq!(unsafe { poll(&mut fd, 1, 2000) }, 1);
+    assert_ne!(fd.revents, 0);
+    assert_eq!(task.join().unwrap().0, 42);
+    Ok(())
+}
+
 struct BoundEndpoint(PathBuf, u64, u64);
 impl BoundEndpoint {
     fn record(path: PathBuf) -> io::Result<Self> {
@@ -1309,6 +1388,7 @@ fn watch(conf: &Path, dir: &Path, owner: u32) -> io::Result<()> {
     )?;
     if initial_probe {
         worker = Some(begin_probe(
+            &key,
             conf,
             dir,
             generation,
@@ -1366,6 +1446,11 @@ fn watch(conf: &Path, dir: &Path, owner: u32) -> io::Result<()> {
             });
         }
         let owner_index = if ownerfd.is_some() { Some(4) } else { None };
+        let done_index = worker.as_ref().map(|task| {
+            let i = fds.len();
+            fds.push(PollFd { fd: task.1.as_raw_fd(), events: POLLIN, revents: 0 });
+            i
+        });
         let wifi_index = wifi.as_ref().and_then(|w| w.0.stdout.as_ref()).map(|out| {
             let index = fds.len();
             fds.push(PollFd {
@@ -1610,61 +1695,42 @@ fn watch(conf: &Path, dir: &Path, owner: u32) -> io::Result<()> {
                         pending = false;
                         failure = true;
                     }
-                    ["result", g, s, details @ ..] if details.len() <= 1 => {
-                        if g.parse::<u64>().ok() != active_generation {
-                            continue;
-                        }
-                        // A saved move invalidates its own probe generation. Carry the
-                        // receipt to the next probe, which verifies the new endpoint.
-                        if let Ok(change) = change_receiver.try_recv() {
-                            address_change = Some(change);
-                        }
-                        busy = false;
-                        active_generation = None;
-                        worker = None;
-                        probe_deadline = None;
-                        if !paused
-                            && g.parse::<u64>().ok() == Some(generation)
-                            && matches!(*s, "ready" | "offline")
-                        {
-                            lan = available_network(dir);
-                            reason = if *s == "ready" {
-                                details
-                                    .first()
-                                    .copied()
-                                    .filter(|v| !super::remote_probe::dialect_name(v).is_empty())
-                                    .unwrap_or("")
-                                    .to_owned()
-                            } else {
-                                probe_reason(
-                                    details.first().copied().unwrap_or("connection_failed"),
-                                    lan || !target_requires_lan(conf),
-                                )
-                                .to_owned()
-                            };
-                            status = if protocol == "local" {
-                                "local"
-                            } else if *s == "ready" {
-                                "ready"
-                            } else {
-                                "offline"
-                            };
-                            if status == "ready" {
-                                recovering = false;
-                            }
-                            publish(
-                                &key,
-                                &protocol,
-                                status,
-                                generation,
-                                &reason,
-                                route.as_deref(),
-                                address_change.as_ref(),
-                            )?;
-                        }
-                    }
                     _ => {}
                 }
+            }
+        }
+        if done_index.is_some_and(|i| fds[i].revents != 0) {
+            let mut task = worker.take().ok_or_else(|| error("missing probe worker"))?;
+            let (completed, state, detail) = task.2.take()
+                .ok_or_else(|| error("missing probe handle"))?
+                .join().map_err(|_| error("probe worker panicked"))?;
+            if active_generation.take() != Some(completed) {
+                return Err(error("unexpected probe generation"));
+            }
+            // A saved move invalidates its own generation. Carry it forward.
+            if let Ok(change) = change_receiver.try_recv() {
+                address_change = Some(change);
+            }
+            busy = false;
+            probe_deadline = None;
+            if !paused && completed == generation
+                && connection(conf).is_ok_and(|(k, p, _)| k == key && p == protocol)
+            {
+                lan = available_network(dir);
+                reason = if state == "ready" {
+                    if super::remote_probe::dialect_name(&detail).is_empty() {
+                        String::new()
+                    } else {
+                        detail
+                    }
+                } else {
+                    probe_reason(&detail, lan || !target_requires_lan(conf)).to_owned()
+                };
+                status = if protocol == "local" { "local" } else { state };
+                if status == "ready" {
+                    recovering = false;
+                }
+                publish(&key, &protocol, status, generation, &reason, route.as_deref(), address_change.as_ref())?;
             }
         }
         if pending && !busy && !failure && !paused {
@@ -1672,6 +1738,7 @@ fn watch(conf: &Path, dir: &Path, owner: u32) -> io::Result<()> {
             busy = true;
             probe_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
             worker = Some(begin_probe(
+                &key,
                 conf,
                 dir,
                 generation,
@@ -2141,12 +2208,14 @@ pub(crate) fn await_transfer(conf: &Path, dir: &Path, pinned: &str) -> io::Resul
                 "account_missing"
                 | "password_missing"
                 | "auth_failed"
+                | "guest_rejected"
                 | "access_denied"
                 | "invalid_config"
                 | "path_missing"
                 | "protocol_error"
                 | "share_required"
                 | "share_missing"
+                | "account_unverified"
                 | "account_unavailable"
                 | "invalid_address"
                 | "discovery_unconfigured" => return Err(error("server verification rejected")),
@@ -2227,7 +2296,7 @@ pub fn command(args: &[String]) -> i32 {
                 eprintln!("LAN health subscription ended: {closed:?}; using netlink");
                 println!("LAN_UPDATE unknown");
                 io::stdout().flush()?;
-                Err(std::process::Command::new(std::env::current_exe()?)
+                Err(crate::multicall::native_command(std::env::current_exe()?)
                     .arg("netwatch")
                     .exec())
             }
@@ -2256,6 +2325,21 @@ pub fn command(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod reason_tests {
+    #[test]
+    fn attribute_only_change_wakes_health() {
+        use std::{fs, os::{fd::AsRawFd, unix::fs::PermissionsExt}};
+        let dir = std::env::temp_dir().join(format!("sb-attr-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("backup_settings.conf");
+        fs::write(&path, "remote_type=smb\n").unwrap();
+        let watch = super::ino(&[&dir]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut buf = [0u8; 512];
+        let n = unsafe { libc::read(watch.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        fs::remove_dir_all(dir).unwrap();
+        assert!(n >= 16);
+        assert_ne!(u32::from_ne_bytes(buf[4..8].try_into().unwrap()) & libc::IN_ATTRIB, 0);
+    }
     #[test]
     fn discovery_cannot_commit_an_unconfirmed_new_ip() {
         let dir = std::env::temp_dir().join(format!("health-move-{}", std::process::id()));
@@ -2289,7 +2373,7 @@ mod reason_tests {
             }
             let changed = config.replace(&old, &new);
             std::fs::write(&conf, &changed).unwrap();
-            let (key, _, _) = super::connection(&conf).unwrap();
+            let (key, _, _) = super::connection_from_text(&changed).unwrap();
             let event =
                 super::AddressChange::committed(&changed, protocol, &old, &new, "test-event")
                     .unwrap();
@@ -2544,6 +2628,7 @@ mod reason_tests {
         }
         let unknown = super::network_display(&serde_json::json!({}), Some("dev=custom0"), true);
         assert_eq!(unknown["detail"], "");
+        assert_eq!(super::probe_reason("account_unverified", true), "account_unverified");
         assert_eq!(super::probe_reason("auth_failed", false), "auth_failed");
         assert_eq!(super::probe_reason("connection_failed", false), "no_lan");
     }
@@ -2592,6 +2677,7 @@ mod reason_tests {
     }
     #[test]
     fn reasons_are_fixed_codes_not_server_text() {
+        assert_eq!(super::safe_reason("guest_rejected"), "guest_rejected");
         assert_eq!(super::safe_reason("auth_failed"), "auth_failed");
         assert_eq!(
             super::safe_reason("password=private\nserver reply"),
@@ -2606,6 +2692,57 @@ mod reason_tests {
         }
         assert!(!super::keep_ready_on_resume("ready", "checking", false));
         assert!(!super::keep_ready_on_resume("ready", "offline", true));
+    }
+    #[test]
+    fn saved_remote_edits_revoke_even_coalesced_and_late_success() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("sb-revoke-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let conf = dir.join("backup_settings.json");
+        let pid = std::process::id();
+        let start = super::identity(pid);
+        for (protocol, scheme) in [("webdav", "https"), ("smb", "smb")] {
+            let original = format!("remote_type={protocol}\n{protocol}_url={scheme}://example.org/share\n{protocol}_remote_user=alice\n{protocol}_remote_pass=fixture\n");
+            fs::write(&conf, &original).unwrap();
+            for changed in [
+                original.replace("fixture", "modified"),
+                original.replace("alice", "bob"),
+                original.replace("example.org", "example.net"),
+            ] {
+                let success = || {
+                    let key = super::connection(&conf).unwrap().0;
+                    serde_json::json!({"pid":pid,"start":start,"key":key,"status":"ready"})
+                };
+                let old = success();
+                super::atomic(&dir, &old).unwrap();
+                assert!(super::ready(&conf, &dir));
+                // Keep the original inode alive so even a same-tick rewrite
+                // of the original bytes is a distinct published snapshot.
+                let _old_file = fs::File::open(&conf).unwrap();
+                let publish = |text: &str| {
+                    let tmp = dir.join("replacement");
+                    fs::write(&tmp, text).unwrap();
+                    fs::rename(tmp, &conf).unwrap();
+                };
+                publish(&changed);
+                assert!(!super::ready(&conf, &dir));
+                let late = success();
+                publish(&original);
+                assert!(!super::ready(&conf, &dir));
+                super::atomic(&dir, &late).unwrap();
+                assert!(!super::ready(&conf, &dir));
+                super::atomic(&dir, &success()).unwrap();
+                assert!(super::ready(&conf, &dir));
+            }
+        }
+        fs::write(&conf, b"{invalid").unwrap();
+        assert!(!super::ready(&conf, &dir));
+        let local = "backup_location=local\nremote_type=smb\n";
+        fs::write(&conf, local).unwrap();
+        assert_eq!(super::connection(&conf).unwrap().1, "local");
+        assert!(!super::connection(&conf).unwrap().0.contains(':'));
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn target_key_changes_on_server_account_or_dir() {

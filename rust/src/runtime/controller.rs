@@ -217,6 +217,8 @@ fn completed_session_wins_late_signal_but_cancelled_picker_stays_cancelled() {
 }
 // A committed receipt remains successful on late cancellation, but never
 // initiate a new power action after the user has requested cancellation.
+#[path = "power_completion.rs"]
+mod power_completion;
 fn power_eligible(rc: i32, power: &str, cancelled: bool) -> bool {
     rc == 0 && !power.is_empty() && !cancelled
 }
@@ -299,11 +301,7 @@ impl Context {
         Ok(fields.join("\x1d") + "\n")
     }
     fn print(&self, s: &str) {
-        let msg = if matches!(self.get("SCRIPT_LANG"), "CN" | "zh-CN" | "zh-Hans") {
-            super::opencc::t2s(s)
-        } else {
-            s.into()
-        };
+        let msg = localized(self, s);
         let _ = writeln!(
             io::stdout().lock(),
             "{}",
@@ -378,7 +376,7 @@ impl Context {
                         .trace("controller.write", "child-input")
                 }));
             }
-            let exit = ExitWait::new(child.id());
+            let exit = ExitWait::owned(child.id());
             let mut cancel = None;
             let waited = (|| -> Result<std::process::ExitStatus> {
                 let status = loop {
@@ -768,18 +766,24 @@ impl Context {
         }
         let pending = Path::new(tmp).join(".display_power_restore_pending");
         if pending.try_exists()? {
-            let (status, _) = super::applist_web::bounded_output(
-                Command::new(self.get("DEX_APP_PROCESS_BIN"))
-                    .envs(&self.vars)
-                    .args([
-                        "/system/bin",
-                        "com.xayah.dex.HiddenApiUtil",
-                        "setDisplayPowerMode",
-                        "2",
-                    ]),
-                8,
-            )?;
-            ensure(status.success())?;
+            let restored = matches!(
+                crate::unixsock::root_daemon_client::display_power_at(self.get("SB_ROOT_SOCKET"), "2"),
+                Ok(0)
+            );
+            if !restored {
+                let (status, _) = super::applist_web::bounded_output(
+                    Command::new(self.get("DEX_APP_PROCESS_BIN"))
+                        .envs(&self.vars)
+                        .args([
+                            "/system/bin",
+                            "com.xayah.dex.HiddenApiUtil",
+                            "setDisplayPowerMode",
+                            "2",
+                        ]),
+                    8,
+                )?;
+                ensure(status.success())?;
+            }
             fs::remove_file(pending)?;
         }
         for (marker, op) in [
@@ -877,6 +881,27 @@ impl Context {
         watchdog?;
         ensure(rc == 0)
     }
+    // One speculative start per interactive run. No task pin, scope or
+    // recovery marker is created here. Batch admission still does all checks.
+    fn prewarm_guard(&self) {
+        if !warm_allowed(self.get("SPEEDBACKUP_SCHEDULE_ID"), self.get("low_battery_mode"),
+                         self.get("SPEEDBACKUP_CGROUP_FREEZER")) { return; }
+        let context = self.clone();
+        let queued = Instant::now();
+        let _ = std::thread::Builder::new().name("guard-warm".into()).spawn(move || {
+            // Yield the initial render window. A real batch never waits on
+            // this delay and can claim the host first through normal admission.
+            std::thread::sleep(Duration::from_millis(500));
+            let mut cmd = context.command("speedscan", &["guard-prewarm"]);
+            cmd.stdout(Stdio::null());
+            let ready = OwnedChild::spawn(&mut cmd).and_then(|mut child| {
+                super::command_lifecycle::wait_checked(&mut child, Duration::from_secs(12), || Ok(()))
+            }).is_ok_and(|status| status.success());
+            if let Ok(mut log) = speedbackup_native_rs::open_diagnostic_log(context.get("SPEED_DEBUG_ERR_LOG")) {
+                let _ = writeln!(log, "GUARD_PREWARM ready={ready} elapsedUs={}", queued.elapsed().as_micros());
+            }
+        });
+    }
     fn stale(&self) -> Result {
         let lines = self.scan(&["run-scope", "list", self.get("TMPDIR")])?;
         if lines.is_empty() {
@@ -931,6 +956,21 @@ impl Context {
     }
 }
 
+fn warm_allowed(schedule: &str, low: &str, freezer: &str) -> bool {
+    schedule.is_empty()
+        && matches!(low.trim().to_ascii_lowercase().as_str(), "" | "0" | "no" | "false" | "off")
+        && !matches!(freezer.trim().to_ascii_lowercase().as_str(),
+                     "0" | "no" | "false" | "disable" | "off" | "none")
+}
+#[test]
+fn guard_warm_interactive_only() {
+    assert!(warm_allowed("", "", ""));
+    assert!(warm_allowed("", "false", "auto"));
+    assert!(!warm_allowed("scheduled", "", ""));
+    assert!(!warm_allowed("", "1", ""));
+    assert!(!warm_allowed("", "unknown", ""));
+    assert!(!warm_allowed("", "", "OFF"));
+}
 fn unique() -> Result<String> {
     let id = fs::read_to_string("/proc/sys/kernel/random/uuid")?
         .trim()
@@ -1178,16 +1218,47 @@ impl Context {
             next.get("SPEEDBACKUP_NAME_TIMESTAMP"),
         ])?;
         next.set("_BACKUP_DIRNAME_CACHED", leaf);
-        if !initial
-            && (self.get("USER_ID") != user
-                || self.get("APP_LABEL_LOCALE") != next.get("APP_LABEL_LOCALE"))
-        {
+        if !initial && self.get("USER_ID") != user {
+            // Retirement removes the PID file and disarms the watchdog. Idle
+            // repair deliberately cannot bootstrap a new owner without them.
+            // Start under the new user and label locale before returning to UI.
             self.retire()?;
+            if let Err(error) = next.root() {
+                // The controller still owns the previous settings on failure.
+                // Re-arm its daemon without masking the original start error.
+                if self.root().is_err() {
+                    let _ = self.archive("log", &["CONTROLLER_ROOT_ROLLBACK_FAILED"]);
+                }
+                return Err(error);
+            }
+        }
+        // Initial root bootstrap precedes settings discovery. Reconcile that
+        // daemon and config-only changes, never retire services for language.
+        if initial || self.get("_DEX_LOCALE_PENDING") == "1"
+            || self.get("APP_LABEL_LOCALE") != next.get("APP_LABEL_LOCALE")
+            || self.get("USER_ID") != user
+        {
+            if super::applist_web::set_dex_locale(
+                next.get("SB_ROOT_SOCKET"), next.get("APP_LABEL_LOCALE"), next.get("SCRIPT_LANG"),
+            ).is_err() {
+                // A display preference must not prevent bootstrap or break
+                // ownership on an older daemon. Retry on the next settings load.
+                let _ = next.archive("log", &["DEX_LOCALE_SYNC_PENDING"]);
+                next.set("_DEX_LOCALE_PENDING", "1");
+            } else {
+                next.set("_DEX_LOCALE_PENDING", "");
+            }
         }
         *self = next;
         Ok(())
     }
-    fn pick(&mut self, action: &str) -> Result<i32> {
+    fn picker_released(&self) -> Result {
+        let tmp = self.get("TMPDIR");
+        super::run_scope::owner(Path::new(tmp), self.get("SPEEDBACKUP_MAIN_PID"))?;
+        picker_workspace_clean(Path::new(tmp))
+    }
+
+    fn pick(&mut self, action: &str, handoff: Option<&mut bool>) -> Result<i32> {
         let mut picker = self.clone();
         let suffix = unique()?;
         let report = format!("{}/selection-flow.{suffix}", self.get("TMPDIR"));
@@ -1233,6 +1304,13 @@ impl Context {
             ],
         )?;
         if reply.rc != 0 {
+            // Only the private prescan child can acknowledge a UI handoff.
+            // Never infer a return from a generic interrupt or a task exit code.
+            if let Some(confirmed) = handoff {
+                *confirmed = reply.rc == 21
+                    && self.operation_action.is_empty()
+                    && self.picker_released().is_ok();
+            }
             return Ok(if reply.rc == 21 { 130 } else { reply.rc });
         }
         if reply.out == "none" {
@@ -1276,7 +1354,7 @@ impl Context {
                     self.set(key, v);
                 }
                 self.set("_schedule_list", text(&dir.join("appList.json"))?);
-                let rc = self.pick("backup")?;
+                let rc = self.pick("backup", None)?;
                 if rc != 0 {
                     return Ok(rc);
                 }
@@ -1335,7 +1413,6 @@ impl Context {
                 ("_SELECTION_CONFIRMED", "1"),
                 ("_SELECTION_CONFIRMED_KIND", "backup"),
                 ("_PICKER_CONFIRMED_EXTRAS", &answer.out),
-                ("setDisplayPowerMode", "1"),
             ]);
             Ok(0)
         }
@@ -1443,10 +1520,12 @@ fn action_help(action: &str, rc: i32) -> &'static str {
     }
 }
 fn localized(c: &Context, s: &str) -> String {
-    if matches!(c.get("SCRIPT_LANG"), "CN" | "cn" | "zh-CN" | "zh-Hans") {
-        super::opencc::t2s(s)
-    } else {
-        s.into()
+    match c.get("SCRIPT_LANG") {
+        "CN" | "cn" | "zh-CN" | "zh-Hans" => super::i18n_table::lookup_zh_cn_override(s)
+            .map(str::to_owned)
+            .unwrap_or_else(|| super::opencc::t2s(s)),
+        "EN" | "en" => super::i18n_table::translate_en(s),
+        _ => s.into(),
     }
 }
 fn ui_failure_detail(c: &Context) -> Option<String> {
@@ -1595,7 +1674,7 @@ impl Context {
             "ssaid_mode_1" => {
                 self.job("restore-task", &["states", work, user, kind, "0", selected])
             }
-            "Restore3" => self.job("restore-task", &["custom", work, "0", "", ""]),
+            "Restore3" => self.job("restore-task", &["custom", work, "0", selected, ""]),
             "remote_download_restore" | "remote_stream_restore" => {
                 ensure(
                     !g("remote_type").is_empty()
@@ -1712,7 +1791,13 @@ impl Context {
                 && local.symlink_metadata()?.is_dir(),
         )
     }
-    fn operation(&mut self, action: &str, option: &str, scheduled: bool) -> Result<i32> {
+    fn operation(
+        &mut self,
+        action: &str,
+        option: &str,
+        scheduled: bool,
+        handoff: Option<&mut bool>,
+    ) -> Result<i32> {
         let work = self.get("MODDIR").to_owned();
         let local = self.menu.local_source.clone();
         if !local.is_empty() {
@@ -1763,7 +1848,7 @@ impl Context {
         let code = if scheduled {
             self.schedule(false)?
         } else {
-            self.pick(action)?
+            self.pick(action, handoff)?
         };
         if code != 0 {
             return Ok(code);
@@ -2090,6 +2175,7 @@ struct Run {
     c: Context,
     health: Option<OwnedChild>,
     operation: Option<File>,
+    reported: bool,
     closed: bool,
     update: bool,
     idle: bool,
@@ -2142,6 +2228,7 @@ impl Run {
             c,
             health: None,
             operation: None,
+            reported: false,
             closed: false,
             update: false,
             idle: true,
@@ -2177,7 +2264,7 @@ impl Run {
                 "stop",
             ]);
             let start = Instant::now();
-            let exit = ExitWait::new(proc.id());
+            let exit = ExitWait::owned(proc.id());
             while proc.try_wait()?.is_none() {
                 if start.elapsed() > Duration::from_secs(4) {
                     proc.kill()?;
@@ -2194,14 +2281,14 @@ impl Run {
         }
         Ok(())
     }
-    fn report(&self, rc: i32, clean: bool, screen_failed: bool) -> Result {
+    fn report(&self, rc: i32, clean: bool, screen_failed: bool) -> Result<bool> {
         let mut c = self.c.clone();
         if screen_failed && rc == 0 && c.result_detail.is_empty() {
             c.result_detail = localized(&c, "螢幕設定未能還原。請到系統設定確認自動鎖定時間。");
         }
         let kind = c.get("_SPEEDBACKUP_OPERATION_KIND").to_string();
         if kind.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let power = c.get("_POWER_JOB");
         let dir = if power.is_empty() {
@@ -2241,22 +2328,7 @@ impl Run {
                 }
             }
             if power_eligible(rc, power, SignalWake::received() != 0) {
-                let files = format!(
-                    "{},{}",
-                    c.get("_ROOT_DAEMON_PID_FILE"),
-                    c.get("_WEBDAV_DAEMON_PID_FILE")
-                );
-                if c.power(&[
-                    "prepare-workers",
-                    power,
-                    c.get("SPEEDBACKUP_MAIN_PID"),
-                    "-",
-                    c.get("TMPDIR"),
-                    &files,
-                    c.secret("webdav_url"),
-                ])
-                .is_ok()
-                {
+                if power_completion::prepare(&c, power, c.secret("webdav_url")).is_ok() {
                     let _ = c.scan(&["operation-result", "publish", &dir, &status]);
                 }
             }
@@ -2297,14 +2369,7 @@ impl Run {
             } else {
                 ("OPERATION_RESTORE_FINISH", "恢復結束")
             };
-            c.set(
-                "SPEEDBACKUP_BATCH_TEXT",
-                if c.get("SCRIPT_LANG") == "CN" {
-                    super::opencc::t2s(message)
-                } else {
-                    message.into()
-                },
-            );
+            c.set("SPEEDBACKUP_BATCH_TEXT", localized(&c, message));
             let _ = c.scan(&[
                 "ui-notify",
                 c.get("SB_ROOT_SOCKET"),
@@ -2323,7 +2388,7 @@ impl Run {
                 "500",
             ]);
         }
-        Ok(())
+        Ok(outcome == "success")
     }
     fn pack(&self, mode: &str, rc: i32, clean: bool) -> Result<String> {
         let c = &self.c;
@@ -2342,6 +2407,78 @@ impl Run {
                 "0",
             ],
         )
+    }
+    fn recycle(&mut self, menu: &mut Context) -> Result {
+        let c = &self.c;
+        let tmp = c.get("TMPDIR");
+        let root = Path::new(tmp);
+        let debug = c.get("SPEED_DEBUG_RUN_DIR");
+        let live = || ensure(SignalWake::received() == 0);
+        live()?;
+        super::run_scope::owner(root, c.get("SPEEDBACKUP_MAIN_PID"))?;
+        ensure(self.health.as_mut().ok_or_else(bad)?.try_wait()?.is_none())?;
+        c.barrier()?;
+        ensure(!root.join(".pause.lock").try_exists()?)?;
+        c.verify_restore()?;
+        c.release("normal", "normal_finish")?;
+        c.screen()?;
+        c.scan(&["run-scope", "apk", tmp, "cleanup", ""])?;
+        crate::unixsock::guard_pin::confirm_existing(root).inspect_err(|_| {
+            let _ = c.archive("log", &["DAEMON_REUSE_STAGE failed=guard_idle_or_pin"]);
+        })?;
+        live()?;
+        let success = self.report(0, true, false)?;
+        self.reported = true;
+        ensure(success)?;
+        c.scan(&["merge-debug-logs", debug, "0"])?;
+        c.scan(&["debug-consolidate-v1", debug])?;
+        self.pack("snapshot", 0, true)?;
+        super::run_scope::owner(root, c.get("SPEEDBACKUP_MAIN_PID"))?;
+        let failure = |stage: &str| {
+            let _ = c.archive("log", &[&format!("DAEMON_REUSE_STAGE failed={stage}")]);
+        };
+        reset_task_files(root).inspect_err(|e| {
+            failure("task_inventory");
+            let _ = c.archive("log", &[&format!("DAEMON_INVENTORY_ERROR kind={:?} detail={:?}", e.kind(), e.to_string())]);
+        })?;
+        // Normal shutdown publishes this receipt after cleanup. Reuse must
+        // deliver the same notification before retiring its empty marker.
+        let changed = root.join(".ssaid_changed_for_reboot");
+        if changed.try_exists()? {
+            ensure(c.get("_SPEEDBACKUP_OPERATION_KIND") == "restore")?;
+            c.scan(&["console-result", "ssaid-changed"])?;
+            fs::remove_file(changed)?;
+        }
+        let clear_debug = || -> Result {
+            // Keep descriptors used by live daemon writers. The snapshot above
+            // contains the completed task, including its operation-result journal.
+            for entry in fs::read_dir(debug)? {
+                let path = entry?.path();
+                let meta = path.symlink_metadata()?;
+                ensure(!meta.is_symlink())?;
+                if meta.is_dir() {
+                    fs::remove_dir_all(path)?;
+                } else {
+                    ensure(meta.is_file() && meta.nlink() == 1)?;
+                    if path.extension().is_some_and(|v| v == "log") {
+                        OpenOptions::new().write(true)
+                            .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
+                            .open(path)?.set_len(0)?;
+                    } else {
+                        fs::remove_file(path)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        clear_debug().inspect_err(|_| failure("debug_reset"))?;
+        menu.archive("init", &[])?;
+        let stamp = debug_archive::local_stamp()?;
+        menu.set("SPEEDBACKUP_NAME_TIMESTAMP", stamp.replace(['-', ':', ' '], ""));
+        menu.settings(false)?;
+        live()?;
+        self.reported = false;
+        Ok(())
     }
     fn cleanup(&mut self, rc: i32) -> Result {
         let stopped = self.unwatch();
@@ -2404,7 +2541,16 @@ impl Run {
                 );
             }
             let restored = screen.is_ok() && clean;
-            self.report(rc, restored, screen.is_err()).is_ok() && restored
+            if self.reported {
+                // The operation was already published. A failed fallback must
+                // still downgrade it, without sending a second finish event.
+                if !restored {
+                    let _ = c.scan(&["console-result", "partial", "1", &localized(c, "背景服務未完全結束。請重新開啟 SpeedBackup 確認工作狀態。")]);
+                }
+                restored
+            } else {
+                self.report(rc, restored, screen.is_err()).is_ok() && restored
+            }
         };
         clean = if clean {
             let (_, completed) = speedbackup_native_rs::read_pair(
@@ -2452,7 +2598,7 @@ impl Run {
         if power_eligible(rc, power, SignalWake::received() != 0)
             && Path::new(&format!("/data/adb/speedbackup-power/{power}/ready")).is_file()
         {
-            let _ = c.power(&["coordinate", power, c.get("SPEEDBACKUP_NATIVE_EXE")]);
+            let _ = power_completion::coordinate(&c, power);
         }
         Ok(())
     }
@@ -2669,7 +2815,9 @@ impl Run {
             || self.c.settings(true),
         )?;
         settings?;
-        let _ = self.c.stale();
+        if self.c.stale().is_ok() {
+            self.c.prewarm_guard();
+        }
         self.c.refresh_labels(startup.0);
         self.c.set("rom", "Android");
         if let Some(hw) = startup.1 {
@@ -2871,7 +3019,7 @@ impl Run {
                 super::applist_web::tool_event(action, "begin");
                 self.c.set("SB_NATIVE_TOOL", action);
             }
-            self.c.print(&format!("執行：{title}"));
+            self.c.print(&format!("執行：{}", localized(&self.c, title)));
             let cancel = if action == "Edit_remote_backups"
                 && option == "1"
                 && !local
@@ -2881,10 +3029,13 @@ impl Run {
             } else {
                 None
             };
+            let mut confirmed = false;
+            let saved = (!scheduled && !card && diagnostic.is_none() && reusable_picker(action))
+                .then(|| self.c.clone());
             let rc = if let Some(inputs) = diagnostic {
                 self.diagnostics(&inputs)
             } else {
-                self.c.operation(action, &option, scheduled)
+                self.c.operation(action, &option, scheduled, saved.as_ref().map(|_| &mut confirmed))
             }
             .unwrap_or_else(|e| {
                 if self.c.result_detail.is_empty() {
@@ -2896,6 +3047,28 @@ impl Run {
                 );
                 1
             });
+            if let Some(mut menu) = saved {
+                let completed = rc == 0 && self.c.operation_action == action
+                    && self.c.get("_POWER_JOB").is_empty() && !self.update
+                    && self.c.result_reason.is_empty() && self.c.result_detail.is_empty()
+                    && self.recycle(&mut menu).inspect_err(|e| {
+                        let _ = self.c.archive("log", &[&format!(
+                            "DAEMON_REUSE_FALLBACK reported={} kind={:?} errno={:?}",
+                            self.reported, e.kind(), e.raw_os_error()
+                        )]);
+                    }).is_ok();
+                if completed || (confirmed && rc == 130 && self.c.operation_action.is_empty()
+                    && SignalWake::received() == 0)
+                {
+                    // Discard selection-only paths and settings before releasing the
+                    // operation lease. Run ownership and all supervisors stay live.
+                    menu.menu.local_source.clear();
+                    self.c = menu;
+                    self.operation.take();
+                    self.idle = true;
+                    continue;
+                }
+            }
             if !matches!(rc, 0 | 130 | 137 | 143) {
                 let capacity = if rc == 1
                     && self.c.result_detail.is_empty()
@@ -2957,6 +3130,404 @@ impl Run {
         }
     }
 }
+
+// Keep only the live owner, sockets and supervisors. New journal types must
+// fall back to full recovery until their lifetime is explicitly understood.
+fn reset_task_files(root: &Path) -> Result {
+    reset_inventory(root, |path| path.symlink_metadata())
+}
+
+fn reset_inventory(root: &Path, mut stat: impl FnMut(&Path) -> Result<fs::Metadata>) -> Result {
+    // Registration retirement can race read_dir. Restart only before deletion,
+    // dropping the first pass's locks and rechecking every safety gate.
+    for retry in [false, true] {
+        if inspect_and_reset(root, &mut stat, retry)? {
+            return Ok(());
+        }
+    }
+    Err(bad())
+}
+
+// A generation is an append-only event counter, never a lease. Keep its
+// inode and contents across tasks: new attempts snapshot the current length.
+fn idle_epoch(path: &Path, name: &str) -> Result {
+    let (user, pkg) = name.strip_prefix("epoch-").and_then(|v| v.split_once('-')).ok_or_else(bad)?;
+    ensure(user.parse::<i32>().is_ok_and(|n| n >= 0 && n.to_string() == user)
+        && speedbackup_native_rs::is_valid_pkg_name(pkg) && pkg.split('.').all(|s| !s.is_empty()))?;
+    let file = OpenOptions::new().read(true)
+        .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
+        .open(path)?;
+    let m = file.metadata()?;
+    ensure(m.is_file() && m.uid() == 0 && m.nlink() == 1 && m.mode() & 0o077 == 0
+        && (1..=65536).contains(&m.len()))?;
+    let mut bytes = Vec::new();
+    file.take(m.len() + 1).read_to_end(&mut bytes)?;
+    ensure(bytes.len() as u64 == m.len() && bytes.iter().all(|b| *b == b'!'))
+}
+
+fn inspect_and_reset(
+    root: &Path,
+    stat: &mut impl FnMut(&Path) -> Result<fs::Metadata>,
+    retry: bool,
+) -> Result<bool> {
+    const CACHE: &[&str] = &[
+        ".appstate_label_map",
+        ".appstate_snapshot_errors",
+        ".appstate_ssaid_checked",
+        ".appstate_ssaid_failed",
+        ".appstate_ssaid_report",
+        ".appstate_ssaid_restored",
+        ".appstate_ssaid_same",
+        ".backup_run.events",
+        ".backup_run.plan",
+        ".changed_apps",
+        ".dir_fingerprints",
+        ".dir_size_tar_input_map.tsv",
+        ".dir_sizes",
+        ".installed_pkgs",
+        ".listver_changed",
+        ".local_appdetails_summary.tsv",
+        ".local_appstate_match.tsv",
+        ".local_archive_set.tsv",
+        ".local_backup_appList.txt",
+        ".local_blacklist_set.tsv",
+        ".local_dir_exists.tsv",
+        ".local_dir_exists_presize.tsv",
+        ".local_dirsize_presize_diag.tsv",
+        ".local_dirsize_presize_manifest.tsv",
+        ".local_dirsize_presize_stats.tsv",
+        ".local_dirsize_presize_tiny.tsv",
+        ".local_fast_skip_batch_diag.tsv",
+        ".local_fast_skip_batch_stats.tsv",
+        ".local_fast_skip_ok",
+        ".local_fastskip_presize_facts_ok",
+        ".local_fastskip_presize_stdout.log",
+        ".local_selected_apps.tsv",
+        ".pkg_apk_paths",
+        ".pkg_appstate",
+        ".pkg_uid",
+        ".pkg_ver",
+        ".remote_fast_skip_ok",
+        ".remote_payload_missing_map",
+        ".remote_stream_local_read_plan.tsv",
+        ".restore_appcount_notify_idx",
+        ".restore_appdetails_summary.context",
+        ".restore_appdetails_summary.tsv",
+        ".restore_package_facts.tsv",
+        ".screen_timeout_user",
+        // Completed remote task inventories, receipts and pre-scan caches.
+        ".appdetails_bundle_dirty",
+        ".appdetails_bundle_preupload_json_ok",
+        ".appdetails_bundle_remote_missing",
+        ".appdetails_bundle_seed_apps.lst",
+        ".appdetails_bundle_seed_count",
+        ".appdetails_bundle_seed_state",
+        ".appdetails_expected",
+        ".appdetails_seed_baseline.tsv",
+        ".backup_payload_smb_post_size_map.tsv",
+        ".local_dir_sizes.tsv",
+        ".manifest_diff_cache_index.diag.tsv",
+        ".manifest_diff_cache_index.diff.tsv",
+        ".manifest_diff_cache_index.fast_skip_ok",
+        ".manifest_diff_cache_index.payload_missing_map",
+        ".manifest_diff_cache_index.stats",
+        ".owned-part-lan",
+        ".remote_appdetails_summary.tsv",
+        ".remote_appstate_match.tsv",
+        ".remote_archive_set.tsv",
+        ".remote_blacklist_set.tsv",
+        ".remote_dir_exists_presize.tsv",
+        ".remote_dirsize_presize_diag.tsv",
+        ".remote_dirsize_presize_manifest.tsv",
+        ".remote_dirsize_presize_stats.tsv",
+        ".remote_dirsize_presize_tiny.tsv",
+        ".remote_fast_skip_batch_diag.tsv",
+        ".remote_fast_skip_batch_stats.tsv",
+        ".remote_fastskip_presize_facts_ok",
+        ".remote_fastskip_presize_stdout.log",
+        ".remote_filelist.context",
+        ".remote_filelist_ok",
+        ".remote_files",
+        ".remote_firstfull_presize_active",
+        ".remote_manifest_plan.bundle_apps.lst",
+        ".remote_manifest_plan.folder_without_appdetails.lst",
+        ".remote_manifest_plan.orphan_candidates.tsv",
+        ".remote_manifest_plan.remote_apps.lst",
+        ".remote_manifest_plan.remote_payload_rels.lst",
+        ".remote_manifest_plan.stats",
+        ".remote_payload_set.tsv",
+        ".remote_payload_set_presize.tsv",
+        ".remote_selected_apps.tsv",
+        ".remote_size_map_before",
+        ".remote_smb_last_list_ok",
+        ".remote_smb_prescan.context",
+        ".remote_smb_prescan.tsv",
+        ".remote_stream_local_read_final_plan.stats",
+        ".remote_stream_local_read_plan.log",
+        ".remote_webdav_classified.context",
+        ".remote_webdav_classified.ok",
+        ".remote_webdav_classified.tsv",
+        ".remote_webdav_last_list_ok",
+        ".restore_package_compare_map.tsv",
+        ".restore_package_compare_summary.txt",
+        ".selected_apps.tsv",
+        ".smb-publisher-unavailable",
+        ".smb_mkdir_cache",
+        ".webdav_committed.tsv",
+        ".webdav_mkcol_cache",
+    ];
+    // The controller owns the operation lease. No concurrent publisher or
+    // transfer may still be using the run while its snapshots are discarded.
+    let mut locks = Vec::new();
+    let mut publisher = None;
+    let mut clients = None;
+    let mut remove = Vec::new();
+    for item in fs::read_dir(root)? {
+        let path = item?.path();
+        let name = path.file_name().and_then(|v| v.to_str()).ok_or_else(bad)?;
+        let meta = match stat(&path) {
+            Err(e) if !retry && e.kind() == io::ErrorKind::NotFound
+                && (name.starts_with(".health-service-") || CACHE.contains(&name)) =>
+            {
+                return Ok(false);
+            }
+            other => other?,
+        };
+        ensure(!meta.is_symlink())?;
+        let suffix = |prefix: &str, size| name.strip_prefix(prefix)
+            .is_some_and(|v| v.len() == size && v.bytes().all(|b| b.is_ascii_hexdigit()));
+        if matches!(name, "owner.pid" | "owner.identity" | ".rd.sock" | ".wd.sock"
+            | "g" | ".guard.lock" | "cg.sock" | "cg.sock.lock" | ".cgroup_integrity_pin" | ".health-registration.lock"
+            | ".speedbackup_dex_watchdog" | ".speedbackup_root_daemon_out"
+            | ".speedbackup_notify_state" | ".webdav_daemon.lock" | ".webdav_daemon_out")
+            || name.starts_with(".health-service-") || suffix("h.", 8)
+            || name.starts_with(".speedbackup_root_daemon.") || name.starts_with(".webdav_daemon.pid")
+        {
+            continue;
+        }
+        if matches!(name, ".webdav_daemon.state" | ".webdav_daemon.ready_fast") {
+            ensure(meta.is_file() && meta.nlink() == 1)?;
+            continue;
+        }
+        if matches!(name, ".webdav_transfer.lock" | ".smb-publisher" | ".upload_mac_key") {
+            let smb = name == ".smb-publisher";
+            ensure(if smb { meta.is_dir() } else { meta.is_file() })?;
+            let lock = OpenOptions::new().read(true).write(true)
+                .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
+                .open(if smb { path.join("lock") } else { path.clone() })?;
+            ensure(lock.metadata()?.is_file() && lock.metadata()?.nlink() == 1)?;
+            lock.try_lock().map_err(|_| io::Error::other("active remote task"))?;
+            locks.push(lock);
+            if smb {
+                publisher = crate::smb_publisher::check_idle(&path)?;
+            }
+            continue;
+        }
+        if name == ".cgroup_leases" {
+            for entry in fs::read_dir(&path)? {
+                let e = entry?;
+                let file = e.file_name();
+                let file = file.to_str().ok_or_else(bad)?;
+                ensure(e.file_type()?.is_file())?;
+                if file.starts_with("epoch-") {
+                    idle_epoch(&e.path(), file)?;
+                } else {
+                    ensure(matches!(file, ".lock" | ".leaf-slot" | ".leaf-slot-1" | ".leaf-slot-2" | ".leaf-slot-3")
+                        && e.metadata()?.len() == 0)?;
+                }
+            }
+            continue;
+        }
+        if matches!(name, ".speedbackup_wakeblock_state" | ".speedbackup_uid_netblock_state"
+            | ".speedbackup_process_observer_batch_state") {
+            ensure(fs::read_dir(&path)?.next().is_none())?;
+            continue;
+        }
+        if name == format!(".smbclient_pids_{}", std::process::id()) {
+            ensure(meta.is_dir())?;
+            clients = Some(path);
+            continue;
+        }
+        if name == ".ssaid_changed_for_reboot" {
+            ensure(meta.is_file() && meta.uid() == 0 && meta.nlink() == 1 && meta.len() == 0
+                && meta.mode() & 0o077 == 0)?;
+            continue;
+        }
+        if matches!(name, ".cg-session.lock" | ".cgroup-journal.lock") {
+            ensure(meta.is_file() && meta.uid() == 0 && meta.nlink() == 1 && meta.len() == 0
+                && meta.mode() & 0o077 == 0)?;
+            let lock = OpenOptions::new().read(true).write(true)
+                .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
+                .open(&path)?;
+            lock.try_lock().map_err(|_| io::Error::other("active cgroup journal"))?;
+            let now = lock.metadata()?;
+            ensure(now.dev() == meta.dev() && now.ino() == meta.ino() && now.len() == 0 && now.nlink() == 1)?;
+            locks.push(lock);
+            continue;
+        }
+        if matches!(name, ".speedbackup_process_observer_tokens" | ".speedbackup_process_observer_batch_pkgs"
+            | ".speedbackup_process_observer_batch_tokens" | ".speedbackup_cgroup_freezer_tokens"
+            | ".speedbackup_uid_netblock_tokens" | ".speedbackup_cgroup_freezer_state") {
+            ensure(meta.is_file() && meta.len() == 0)?;
+            continue;
+        }
+        if meta.is_dir() && suffix("f", 12) {
+            crate::file_rpc::idle(text(&path.join("f.sock"))?)?;
+            continue;
+        }
+        if meta.is_dir() && (suffix("module-facts.", 32)
+            || name == format!("backup-icons.{}", std::process::id())) {
+            // Owned, disposable per-selection metadata only.
+        } else if meta.is_file() && meta.nlink() == 1 && (CACHE.contains(&name)
+            || suffix("selection-approved.", 32) || suffix("timeline-choice.", 32)
+            || name.strip_suffix(".media").and_then(|s| s.strip_prefix("selection-approved."))
+                .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            || name.strip_suffix(".tsv").and_then(|s| s.strip_prefix(".remote-icons-"))
+                .is_some_and(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            || name.strip_suffix(".result").and_then(|s| s.strip_prefix(".webdav_stream_"))
+                .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            || name.strip_prefix(".audio_playback_").is_some_and(|v| v.parse::<u32>().is_ok())) {
+            // Per-task facts, never used for recovery.
+        } else {
+            let key: String = name.chars().take(64).map(|c| {
+                if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }
+            }).collect();
+            return Err(io::Error::other(format!("unrecognized task state: {key}")));
+        }
+        remove.push((path, meta.is_dir()));
+    }
+    // A publisher is the sole long-lived SMB client. Match its exact registry
+    // entry only after acquiring its lock, regardless of directory traversal order.
+    if let Some(dir) = clients {
+        for item in fs::read_dir(dir)? {
+            let entry = item?;
+            ensure(entry.file_type()?.is_file() && publisher.take()
+                .is_some_and(|pid| entry.file_name() == std::ffi::OsStr::new(&pid.to_string())))?;
+        }
+    }
+    ensure(publisher.is_none())?;
+    for (file, directory) in remove {
+        if directory { fs::remove_dir_all(file)?; } else { fs::remove_file(file)?; }
+    }
+    Ok(true)
+}
+
+#[test]
+fn reset_rechecks_retired_registration_without_bypassing_safety() -> Result {
+    let root = std::env::temp_dir().join(unique()?);
+    fs::create_dir(&root)?;
+    let transient = root.join(".health-service-test");
+    let cache = root.join(".remote_files");
+    fs::write(&cache, "old")?;
+    for busy in [true, false] {
+        fs::write(&transient, "retiring")?;
+        let result = reset_inventory(&root, |p| {
+            if p == transient {
+                fs::remove_file(p)?;
+                if busy { fs::write(root.join(".pause.lock"), "")?; }
+            }
+            p.symlink_metadata()
+        });
+        if busy {
+            assert!(result.is_err());
+            assert!(cache.exists());
+            fs::remove_file(root.join(".pause.lock"))?;
+        } else {
+            result?;
+            assert!(!cache.exists());
+        }
+    }
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn reset_preserves_epoch_and_checks_journal_owner() -> Result {
+    let root = std::env::temp_dir().join(unique()?);
+    fs::create_dir(&root)?;
+    let dir = root.join(".cgroup_leases");
+    fs::create_dir(&dir)?;
+    let cache = root.join(".remote_files");
+    fs::write(&cache, "cache")?;
+    let epoch = dir.join("epoch-10-test.example");
+    let private = |p: &Path| OpenOptions::new().create_new(true).write(true).mode(0o600).open(p);
+    private(&epoch)?.write_all(b"x")?;
+    assert!(reset_task_files(&root).is_err());
+    fs::write(&epoch, "!!")?;
+    let lock = private(&root.join(".cgroup-journal.lock"))?;
+    lock.lock()?;
+    assert!(reset_task_files(&root).is_err() && cache.exists());
+    drop(lock);
+    for name in ["epoch-01-test.example", "epoch-0-..", "1.lease", "uid-12345.hold", ".leaf-slot-other"] {
+        let unknown = dir.join(name);
+        private(&unknown)?.write_all(b"!")?;
+        assert!(reset_task_files(&root).is_err() && cache.exists());
+        fs::remove_file(unknown)?;
+    }
+    let marker = root.join(".ssaid_changed_for_reboot");
+    private(&marker)?;
+    reset_task_files(&root)?;
+    assert!(!cache.exists() && marker.exists() && fs::read(&epoch)? == b"!!");
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn reset_preserves_live_services_and_rejects_dirty_state() -> Result {
+    let root = std::env::temp_dir().join(unique()?);
+    fs::create_dir(&root)?;
+    fs::write(root.join("owner.pid"), "1")?;
+    fs::write(root.join(".backup_run.plan"), "task")?;
+    fs::write(root.join(".remote_files"), "old")?;
+    let dav = fs::File::create(root.join(".webdav_transfer.lock"))?;
+    dav.lock_shared()?;
+    assert!(reset_task_files(&root).is_err());
+    assert_eq!(fs::read(root.join(".remote_files"))?, b"old");
+    drop(dav);
+    let smb = root.join(".smb-publisher");
+    fs::create_dir(&smb)?;
+    fs::write(smb.join("lock"), "")?;
+    fs::write(smb.join("busy"), "commit")?;
+    assert!(reset_task_files(&root).is_err());
+    assert!(root.join(".remote_files").exists());
+    fs::remove_file(smb.join("busy"))?;
+    let clients = root.join(format!(".smbclient_pids_{}", std::process::id()));
+    fs::create_dir(&clients)?;
+    fs::write(clients.join("123"), "unregistered")?;
+    assert!(reset_task_files(&root).is_err());
+    fs::remove_file(clients.join("123"))?;
+    fs::create_dir(root.join(".cgroup_leases"))?;
+    for name in [".cgroup_leases/1.lease", ".cgroup_leases/.leaf-slot", ".pause.lock",
+        ".speedbackup_process_observer_tokens", ".restore_frozen_uid_dirty", "unexpected"] {
+        let marker = root.join(name);
+        fs::write(&marker, "pending")?;
+        assert!(reset_task_files(&root).is_err());
+        assert!(marker.exists() && root.join(".backup_run.plan").exists());
+        fs::remove_file(marker)?;
+    }
+    reset_task_files(&root)?;
+    assert!(!root.join(".remote_files").exists() && smb.join("lock").exists());
+    assert!(!root.join(".backup_run.plan").exists() && root.join("owner.pid").exists());
+    fs::remove_dir_all(root)
+}
+
+fn reusable_picker(action: &str) -> bool {
+    matches!(action, "backup" | "backup_update_apk" | "backup_media" | "Restore"
+        | "Restore3" | "remote_stream_restore" | "remote_download_restore")
+}
+
+fn picker_workspace_clean(root: &Path) -> Result {
+    for file in ["local-backup/fence", "local-restore/fence", ".restore_frozen_uid_dirty",
+        ".cgfreezer_stop_pending", ".pause.lock", ".ssaid_changed_for_reboot"] {
+        ensure(matches!(root.join(file).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound))?;
+    }
+    for item in fs::read_dir(root)? {
+        let name = item?.file_name();
+        let name = name.to_string_lossy();
+        ensure(!["selection-flow.", "selection-approved.", ".remote-operation-",
+            "timeline-choice.", "module-facts."].iter().any(|tag| name.starts_with(tag)))?;
+    }
+    Ok(())
+}
+
 fn console() -> Result<i32> {
     let files = speedbackup_native_rs::host_path!("");
     let runtime = Path::new(files).join(".speedbackup");
@@ -2982,7 +3553,7 @@ pub(crate) fn entry() -> i32 {
         Err(e) => {
             let msg = super::applist_web::terminal_text(&format!(
                 "工作控制器無法繼續。{}",
-                explain_io(&e)
+                super::applist_web::terminal_text(explain_io(&e))
             ));
             println!("{msg}");
             eprintln!(
@@ -3053,6 +3624,25 @@ mod tests {
         assert!(c.endpoint().is_err());
         Ok(())
     }
+    #[test]
+    fn picker_return_requires_clean_workspace() -> Result {
+        assert!(reusable_picker("backup"));
+        assert!(reusable_picker("remote_stream_restore"));
+        assert!(!reusable_picker("ssaid_mode"));
+        let root = std::env::temp_dir().join(format!("picker-{}", unique()?));
+        assert!(picker_workspace_clean(&root).is_err());
+        fs::create_dir(&root)?;
+        for name in ["selection-flow.x", "selection-approved.x", ".remote-operation-1",
+            ".pause.lock", ".restore_frozen_uid_dirty"] {
+            let path = root.join(name);
+            fs::create_dir(&path)?;
+            assert!(picker_workspace_clean(&root).is_err());
+            fs::remove_dir(path)?;
+        }
+        picker_workspace_clean(&root)?;
+        fs::remove_dir(root)
+    }
+
     #[test]
     fn scoped_picker_and_extras() -> Result {
         let row = "restore\x1c10--\x1c/t/selection-approved.abc\x1c\x1c\x1cready";

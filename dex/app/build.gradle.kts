@@ -17,6 +17,7 @@ require(buildVersion.matches(Regex("v[1-9][0-9]{2,3}"))) { "Invalid build versio
 val buildVersionCode = releaseInfo.getProperty("versionCode").toInt()
 
 android {
+    sourceSets["main"].java.srcDir("../../shared/notifications")
     // AndroidHiddenApiBypass upstream recommends disabling dependency metadata reporting.
     dependenciesInfo {
         includeInApk = false
@@ -78,6 +79,7 @@ dependencies {
     testImplementation(libs.junit)
     implementation(libs.refine.runtime)
     implementation(libs.gson)
+    implementation("com.android.tools.build:apksig:9.5.3")
 
     compileOnly("com.google.errorprone:error_prone_annotations:2.54.0")
     compileOnly("androidx.annotation:annotation:1.11.0")

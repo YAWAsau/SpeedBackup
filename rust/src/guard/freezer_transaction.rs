@@ -96,38 +96,14 @@ pub(crate) fn release(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b)),
     )?;
-    let mut observe = Some(observe);
-    for retry in [false, true] {
-        // A backup restores pre-existing freezer state, including externally frozen
-        // tasks. A package-wide recovery or corrective thaw is unsafe in that case.
-        let wide = retry && !backup;
-        let result = if wide {
-            exchange("cgroupFreezeRestorePackage", &[user, pkg])
-        } else {
-            exchange("cgroupFreezeStop", &[token, user, pkg])
-        };
-        if let Some(f) = observe.take() {
-            f(if backup { "any" } else { "thawed" })
-        }
-        let Ok((0, body)) = result else { continue };
-        let op = if wide {
-            "cgroup-restore-package"
-        } else {
-            "cgroup-stop"
-        };
-        let Ok(row) = operation_result(&body, op, "ok") else {
-            continue;
-        };
-        let matches = if wide {
-            row[8] == user && row[9] == pkg
-        } else {
-            row[0] == token
-        };
-        if matches && row[6] == "true" && row[7] == "true" {
-            return Ok(());
-        }
-    }
-    Err(invalid())
+    // A failed frame may already have thawed the target. Leave the token
+    // for recovery, never issue a second mutation on an uncertain receipt.
+    let result = exchange("cgroupFreezeStop", &[token, user, pkg]);
+    observe(if backup { "any" } else { "thawed" });
+    let (code, body) = result?;
+    check(code == 0)?;
+    let row = operation_result(&body, "cgroup-stop", "ok")?;
+    check(row[0] == token && row[6] == "true" && row[7] == "true")
 }
 
 #[cfg(test)]
@@ -140,11 +116,10 @@ mod tests {
     fn backup_release() {
         for (policy, want, n) in [
             ("ok", true, 1),
-            ("retry", true, 2),
-            ("fail", false, 2),
-            ("wrong", false, 2),
-            ("partial", false, 2),
-            ("duplicate", false, 2),
+            ("fail", false, 1),
+            ("wrong", false, 1),
+            ("partial", false, 1),
+            ("duplicate", false, 1),
         ] {
             let mut count = 0;
             let mut seen = Vec::new();
@@ -157,7 +132,7 @@ mod tests {
                     count += 1;
                     assert_eq!(cmd, "cgroupFreezeStop");
                     assert_eq!(args, ["41", "0", "com.fixture"]);
-                    if policy == "fail" || (count == 1 && matches!(policy, "retry" | "wrong")) {
+                    if policy == "fail" {
                         return Err(invalid());
                     }
                     Ok((
@@ -178,28 +153,20 @@ mod tests {
         }
     }
     #[test]
-    fn restore_release() {
-        for (user, pkg, ok) in [
-            ("0", "com.fixture", true),
-            ("1", "com.fixture", false),
-            ("0", "other", false),
-        ] {
+    fn uncertain_stop_retains_token_without_broad_thaw() {
+        for backup in [true, false] {
+            let mut count = 0;
             let result = release(
-                "41",
-                "0",
-                "com.fixture",
-                false,
-                |cmd, args| {
-                    if cmd == "cgroupFreezeStop" {
-                        return Ok((1, String::new()));
-                    }
-                    assert_eq!(cmd, "cgroupFreezeRestorePackage");
-                    assert_eq!(args, ["0", "com.fixture"]);
-                    Ok((0,format!("SBRESULT\t1\tcgroup-restore-package\tok\t0\t-\t1\t1\t0\t0\t0\ttrue\ttrue\t{user}\t{pkg}\n")))
+                "41", "0", "com.fixture", backup,
+                |cmd, _| {
+                    count += 1;
+                    assert_eq!(cmd, "cgroupFreezeStop");
+                    Ok((1, String::new()))
                 },
-                |s| assert_eq!(s, "thawed"),
+                |s| assert_eq!(s, if backup { "any" } else { "thawed" }),
             );
-            assert_eq!(result.is_ok(), ok)
+            assert!(result.is_err());
+            assert_eq!(count, 1);
         }
     }
     #[test]

@@ -865,7 +865,29 @@ fn run(args: &[String]) -> io::Result<()> {
     println!("INTERNAL_TREE_CLEAR_OK checked={checked} removed={} checkMs={check_ms} clearMs={} elapsedMs={} workers={} rootPreserved=true",removed-1,start.elapsed().as_millis()-check_ms,start.elapsed().as_millis(),if empty{0}else if checked<=256{1}else{8});
     Ok(())
 }
+// The worker, not a diagnostic string or timeout, must attest that the
+// checked clear finished AND a later process scan saw a concrete target.
+fn post_clear_result(watch: bool, rc: i32) -> i32 {
+    if watch && rc == crate::procwait::LIVE_BEFORE_MUTATION {
+        eprintln!("INTERNAL_CLEAR_COMPLETE_THEN_LIVE");
+        return 76;
+    }
+    rc
+}
+
+#[test]
+fn post_clear_requires_positive_live_scan() {
+    assert_eq!(post_clear_result(true, crate::procwait::LIVE_BEFORE_MUTATION), 76);
+    for rc in [0, 1, 64, 124, 125] {
+        assert_eq!(post_clear_result(true, rc), rc);
+    }
+    assert_eq!(post_clear_result(false, 75), 75);
+}
+
 pub fn quiet_command(args: &[String], require_empty_first: bool) -> i32 {
+    let watch = require_empty_first && args.len() == 5 && args[2] == "user"
+        && args[4] == "watch-respawn";
+    let args = if watch { &args[..4] } else { args };
     if args.len() != 4 {
         return 64;
     }
@@ -906,7 +928,9 @@ pub fn quiet_command(args: &[String], require_empty_first: bool) -> i32 {
         return rc;
     }
     let clear_ms = begin.elapsed().as_millis() - pre_ms;
-    let after = crate::procwait::wait_scan_gone("pkg", pkg, 1000, 120, user);
+    let after = post_clear_result(watch, crate::procwait::wait_scan_gone_with_admission(
+        "pkg", pkg, 1000, 120, user, watch,
+    ));
     eprintln!("INTERNAL_QUIET_DONE rc={after} beforeMs={pre_ms} clearMs={clear_ms} afterMs={} stableMs=120",begin.elapsed().as_millis()-pre_ms-clear_ms);
     after
 }

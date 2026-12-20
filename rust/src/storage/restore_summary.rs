@@ -378,7 +378,12 @@ fn capacity(args: &[String]) -> io::Result<i32> {
     use std::io::Write;
     let mut stdout = io::stdout().lock();
     let selected = read(Path::new(&args[1]))?;
-    match capacity_rows(&args[..13], &selected, args.get(13).map(|_| &measured))? {
+    match capacity_rows(
+        &args[..13],
+        &selected,
+        args.get(13).map(|_| &measured),
+        None,
+    )? {
         Space::Missing(keys) => {
             for key in keys {
                 writeln!(stdout, "{key}")?
@@ -426,6 +431,7 @@ pub(super) fn capacity_rows(
     args: &[String],
     selection: &str,
     measured: Option<&BTreeMap<String, u128>>,
+    manual: Option<&serde_json::Value>,
 ) -> io::Result<Space> {
     use std::os::unix::fs::MetadataExt;
     if args.len() != 13 {
@@ -443,8 +449,14 @@ pub(super) fn capacity_rows(
         if args[11].is_empty() || !args[11].bytes().all(|b| b.is_ascii_digit()) {
             return Err(err());
         }
-        let doc: serde_json::Value =
-            serde_json::from_str(&read(&Path::new(&args[0]).join("Media/app_details.json"))?)?;
+        let disk;
+        let doc = if let Some(v) = manual {
+            v
+        } else {
+            disk =
+                serde_json::from_str(&read(&Path::new(&args[0]).join("Media/app_details.json"))?)?;
+            &disk
+        };
         for file in read(Path::new(&args[10]))?
             .lines()
             .map(str::trim)

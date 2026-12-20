@@ -53,6 +53,6 @@ and capability result checks remain mandatory. Add new source files to
 `source-package.json` before building.
 
 From v1201, bundled speedscan backup planning commands accept one `BACKUP_MODE`
-argument instead of the former three mode/user/OBB flags. Deploy Shell, Dex and
+argument instead of the former three mode/user/OBB flags. Deploy the APK, Dex and
 native artifacts together; the `speedscan.backup_scope_single.v1` gate rejects
 older native interfaces. Per-row APK-only and existing package exclusions remain.

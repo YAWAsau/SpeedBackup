@@ -65,6 +65,7 @@ object WebDavUtil {
     """.trimIndent().toByteArray(StandardCharsets.UTF_8)
 
     private val http = HttpCore.Client(keepAlive = true)
+    private val identityProbe = HttpCore.Client(keepAlive = false, verifyIdentity = true)
     private val mkcolOkCache = ConcurrentHashMap<String, Boolean>()
     private val listOkCache = ConcurrentHashMap<ListCacheKey, String>()
     private val serverKindCache = WebDavIdentityCache<String>(WebDavIdentityCache.Companion::serverKindLifetime)
@@ -523,21 +524,7 @@ object WebDavUtil {
                 val bytes=ByteArray(16385);var count=0
                 while(count<bytes.size){val n=System.`in`.read(bytes,count,bytes.size-count);if(n<0)break;count+=n}
                 require(count<=16384)
-                val request=org.json.JSONObject(String(bytes,0,count,Charsets.UTF_8))
-                val trace = DiscoveryTrace()
-                val code = runCatching {
-                    val (status, body) = propfindRaw(request.optString("user"), request.optString("password"), request.getString("url"), 0, trace)
-                    when {
-                        trace.transport != "none" -> 0
-                        status == 207 -> probeCollection(body, request.getString("url"), trace)
-                        else -> status
-                    }
-                }.getOrElse {
-                    trace.directory = "invalid_xml"
-                    422
-                }
-                trace.finish(code)
-                println(org.json.JSONObject().put("code", code).toString())
+                println(discoveryCheckSnapshot(String(bytes,0,count,Charsets.UTF_8)))
             }
             "statsRel" -> {
                 val bytes=ByteArray(16385);var count=0
@@ -612,16 +599,12 @@ object WebDavUtil {
     }
 
     private fun runDaemon(
-        listener: DaemonListener,
+        listener: UnixDaemonListener,
         readyLine: String,
         idleTimeoutMs: Long,
         ownerPid: Int?,
     ) {
         DaemonHardening.protectSelf("WEBDAV")
-        val lastActivity = AtomicLong(System.currentTimeMillis())
-        val activeRequests = AtomicInteger(0)
-        val parentPpidAtStart = if (ownerPid == null) readPpid() else -1
-        val ownerStarttime = ownerPid?.let { readProcStarttime(it) }
         val listenerRef = AtomicReference<DaemonListener?>()
 
         fun closeDaemonResources() {
@@ -638,28 +621,15 @@ object WebDavUtil {
 
         Runtime.getRuntime().addShutdownHook(Thread { closeDaemonResources() })
 
-        Thread {
-            while (true) {
-                Thread.sleep(2000)
-                val ownerGone = if (ownerPid != null) {
-                    ownerStarttime == null || readProcStarttime(ownerPid) != ownerStarttime
-                } else {
-                    parentPpidAtStart != -1 && readPpid() != parentPpidAtStart
-                }
-                if (ownerGone) {
-                    closeDaemonResources()
-                    exitProcess(0)
-                }
-                if (activeRequests.get() == 0 && System.currentTimeMillis() - lastActivity.get() > idleTimeoutMs) {
-                    closeDaemonResources()
-                    exitProcess(0)
-                }
-            }
-        }.apply { isDaemon = true; start() }
-
         listenerRef.set(listener)
+        val watcher = DaemonBootstrap.Watch(File(listener.socketPath), listener.identity,
+            ownerPid ?: Os.getppid(), idleTimeoutMs) { _, lost ->
+            closeDaemonResources()
+            exitProcess(if (lost) 1 else 0)
+        }
         println(readyLine)
         System.out.flush()
+        watcher.start("webdav-daemon-watchdog")
 
         try {
             while (true) {
@@ -668,10 +638,11 @@ object WebDavUtil {
                 } catch (_: Exception) {
                     if (listener.isClosed) break else continue
                 }
-                lastActivity.set(System.currentTimeMillis())
-                if (activeRequests.incrementAndGet() > 32) {
+                val count = watcher.begin()
+                if (count < 0) { client.close(); break }
+                if (count > 32) {
                     runCatching { writeDaemonResponseHead(client.output, 503, 0L) }
-                    activeRequests.decrementAndGet()
+                    watcher.end()
                     runCatching { client.close() }
                     continue
                 }
@@ -681,13 +652,13 @@ object WebDavUtil {
                     } catch (e: Exception) {
                         System.err.println("[daemon] unhandled: ${e.javaClass.name}: ${e.message}")
                     } finally {
-                        activeRequests.decrementAndGet()
-                        lastActivity.set(System.currentTimeMillis())
+                        watcher.end()
                         runCatching { client.close() }
                     }
                 }.apply { isDaemon = true; start() }
             }
         } finally {
+            watcher.stop()
             closeDaemonResources()
         }
     }
@@ -704,6 +675,7 @@ object WebDavUtil {
 
     private class UnixDaemonListener(path: String) : DaemonListener {
         val socketPath: String
+        val identity: android.system.StructStat
         private val closed = AtomicBoolean(false)
         private val bindSocket = LocalSocket(LocalSocket.SOCKET_STREAM)
         private val server: LocalServerSocket
@@ -732,6 +704,7 @@ object WebDavUtil {
 
             try {
                 bindSocket.bind(LocalSocketAddress(socketPath, LocalSocketAddress.Namespace.FILESYSTEM))
+                identity = Os.lstat(socketPath)
                 server = LocalServerSocket(bindSocket.fileDescriptor)
                 Os.chmod(socketPath, UNIX_SOCKET_MODE)
             } catch (e: Throwable) {
@@ -752,7 +725,7 @@ object WebDavUtil {
             // LocalSocket that created/bound it is what releases accept() and the inode.
             runCatching { bindSocket.close() }
             runCatching { server.close() }
-            runCatching { File(socketPath).delete() }
+            DaemonBootstrap.deleteOwnedSocket(File(socketPath), identity)
         }
     }
 
@@ -771,10 +744,6 @@ object WebDavUtil {
             socket.close()
         }
     }
-
-    private fun readPpid(): Int = runCatching {
-        File("/proc/self/stat").readText().split(")").last().trim().split(" ")[1].toInt()
-    }.getOrDefault(-1)
 
     private fun readProcStarttime(pid: Int): Long? = runCatching {
         val text = File("/proc/$pid/stat").readText()
@@ -4838,7 +4807,8 @@ object WebDavUtil {
                 "Pragma" to "no-cache",
                 "Content-Length" to DAV_PROPFIND_BODY.size.toString()
             )
-            val code = http.request("PROPFIND", url, user, pass, headers, bodyWriter = { out -> out.write(DAV_PROPFIND_BODY) }, followRedirects = true, canReplayBody = true) { status, respHeaders, input ->
+            val client = if (trace != null && user.isNotEmpty()) identityProbe else http
+            val code = client.request("PROPFIND", url, user, pass, headers, bodyWriter = { out -> out.write(DAV_PROPFIND_BODY) }, followRedirects = true, canReplayBody = true) { status, respHeaders, input ->
                 trace?.http = status
                 bodyOut.reset()
                 if (status in 200..299) HttpCore.readResponseBody(respHeaders, input, bodyOut) else HttpCore.discardErrorResponseBody(respHeaders, input)
@@ -4863,6 +4833,28 @@ object WebDavUtil {
         val representationDigest: String = "",
     )
 
+
+    @JvmStatic
+    fun discoveryCheckSnapshot(raw: String): String {
+        val request = org.json.JSONObject(raw)
+        val trace = DiscoveryTrace()
+        val code = runCatching {
+            val user = request.optString("user")
+            val password = request.optString("password")
+            if (user.isBlank() && (user.isNotEmpty() || password.isNotEmpty())) return@runCatching 401
+            val (status, body) = propfindRaw(user, password, request.getString("url"), 0, trace)
+            when {
+                trace.transport != "none" -> 0
+                status == 207 -> probeCollection(body, request.getString("url"), trace)
+                else -> status
+            }
+        }.getOrElse {
+            trace.directory = "invalid_xml"
+            422
+        }
+        trace.finish(code)
+        return org.json.JSONObject().put("code", code).toString() + "\n"
+    }
 
     @JvmStatic
     fun statsSnapshot(raw: String): String {

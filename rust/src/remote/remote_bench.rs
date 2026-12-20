@@ -53,7 +53,7 @@ impl Run<'_> {
         }
         // Managed streaming owns stdin, stdout and fd 4; cancellation must
         // reap the relay without replacing the caller's descriptors.
-        let mut c = Command::new(env::current_exe()?);
+        let mut c = crate::multicall::native_command(env::current_exe()?);
         c.args(["unixsock", "webdav-managed", "request"])
             .args(self.args);
         c.env("SB_DAV_USER", &self.connection.user)

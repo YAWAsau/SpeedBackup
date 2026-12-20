@@ -4,31 +4,22 @@ fn object(xs: Vec<(&str, V)>) -> V {
     V::Object(xs.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
 fn mode(v: &V) -> V {
-    if null(v) {
-        return atom("3");
-    }
-    if numeric(v) {
-        return v.clone();
-    }
+    // Unknown legacy data must not become a request to reset an AppOp.
     let s = raw(v).to_ascii_lowercase();
-    if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
-        return atom(s.trim_start_matches('0').to_string().as_str()).nonempty_number();
-    }
     atom(match s.as_str() {
-        "allow" | "allowed" | "true" => "0",
-        "ignore" | "ignored" | "false" => "1",
-        "deny" | "denied" | "error" | "errored" => "2",
-        "foreground" => "4",
-        _ => "3",
+        "0" | "allow" | "allowed" | "true" => "0",
+        "1" | "ignore" | "ignored" | "false" => "1",
+        "2" | "deny" | "denied" | "error" | "errored" => "2",
+        "3" | "default" => "3",
+        "4" | "foreground" => "4",
+        _ => "null",
     })
 }
-impl V {
-    fn nonempty_number(self) -> V {
-        if matches!(&self,V::Atom(s)if s.is_empty()) {
-            atom("0")
-        } else {
-            self
-        }
+fn recorded_bool(v: &V) -> V {
+    match raw(v).to_ascii_lowercase().as_str() {
+        "true" => boolean(true),
+        "false" => boolean(false),
+        _ => atom("null"),
     }
 }
 fn mode_name(v: &V) -> V {
@@ -217,7 +208,7 @@ fn canonical(i: usize, x: &V) -> V {
         g(x, "mode"),
         g(x, "effectiveMode"),
         g(x, "packageMode"),
-        atom("3"),
+        atom("null"),
     ]));
     let op = num(&alt(x, "op", atom("-1")), "-1");
     object(vec![
@@ -270,16 +261,13 @@ fn legacy_permissions(p: &V) -> V {
                     .iter()
                     .map(raw)
                     .find(|s| s.starts_with("pflags="))
-                    .unwrap_or_else(|| "pflags=0".into());
-                let flags = num(&string(&flags[7..]), "0");
-                let m = if xs.len() >= 3 {
-                    mode(&at(&xs, 2))
-                } else {
-                    atom("3")
-                };
+                    .and_then(|s| s[7..].parse::<i32>().ok())
+                    .map(|n| atom(&n.to_string()))
+                    .unwrap_or_else(|| atom("null"));
+                let m = mode(&at(&xs, 2));
                 object(vec![
                     ("name", string(k)),
-                    ("granted", boolean(at(&xs, 0).text() == Some("true"))),
+                    ("granted", recorded_bool(&at(&xs, 0))),
                     ("flags", flags),
                     ("runtime", boolean(true)),
                     ("development", boolean(false)),
@@ -307,7 +295,7 @@ fn special_permissions(p: &V) -> V {
         if let Some(i) = special(&k, &object(vec![("publicName", string(&k))])) {
             let xs = parts(&v);
             let op = num(&at(&xs, 1), "-1");
-            let m = mode(&fallback(&[at(&xs, 2), atom("3")]));
+            let m = mode(&at(&xs, 2));
             let x = object(vec![
                 ("publicName", string(k)),
                 ("op", op.clone()),
@@ -371,15 +359,11 @@ fn battery(b: &V, bo: &V) -> V {
         ("RUN_ANY_IN_BACKGROUND", any),
         (
             "deviceidleWhitelist",
-            boolean(
-                raw(&fallback(&[
-                    g(b, "BATTERY:deviceidle_whitelist"),
-                    g(b, "BATTERY:idle_whitelist"),
-                    g(b, "BATTERY:doze_whitelist"),
-                    boolean(false),
-                ]))
-                .eq_ignore_ascii_case("true"),
-            ),
+            ["BATTERY:deviceidle_whitelist", "BATTERY:idle_whitelist", "BATTERY:doze_whitelist"]
+                .iter()
+                .find_map(|k| b.get(k))
+                .map(recorded_bool)
+                .unwrap_or_else(|| atom("null")),
         ),
     ])
 }
@@ -513,4 +497,27 @@ pub(super) fn convert(v: &V, a: &Vars, fast: bool) -> Result<Vec<V>, String> {
         ("ssaid", firstval("Ssaid")),
         ("sourceFormat", string("legacy-app-details-migrated")),
     ])])
+}
+
+#[test]
+fn legacy_unknown_is_not_a_revocation_or_reset() {
+    let empty = obj();
+    let key = "deviceidleWhitelist";
+    assert!(null(&g(&battery(&empty, &empty), key)));
+    for flag in [true, false] {
+        let b = object(vec![("BATTERY:idle_whitelist", boolean(flag))]);
+        assert!(same(&g(&battery(&b, &empty), key), &boolean(flag)));
+    }
+    for bad in ["", "unknown", "5", "-1", "0.5"] {
+        assert!(null(&mode(&string(bad))));
+        assert!(null(&recorded_bool(&string(bad))));
+    }
+    for (i, name) in ["allow", "ignored", "errored", "default", "foreground"].iter().enumerate() {
+        assert_eq!(raw(&mode(&string(*name))), i.to_string());
+    }
+    let permissions = object(vec![("android.permission.CAMERA", string("unknown"))]);
+    let row = &values(&legacy_permissions(&permissions))[0];
+    for k in ["granted", "flags", "appOpMode"] {
+        assert!(null(&g(row, k)));
+    }
 }

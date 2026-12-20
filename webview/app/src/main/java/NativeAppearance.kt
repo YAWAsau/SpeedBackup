@@ -8,7 +8,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.compositeOver
 
 internal class NativeAppearance(private val context:Context) {
-    private val defaults=linkedMapOf("style" to "miuix","material-palette" to "TonalSpot","material-spec" to "SPEC_2025","appearance" to "system","scale" to "100","monet" to "on","miuix-monet" to "off","glass-blur" to "on","glass-blur-strength" to "100","glass-light" to "100","glass-transparency" to "100","glass-refraction" to "100","glass-adaptive" to "off","glass-content" to "off","font-adaptive" to "off","language" to "zh-Hant","monitor-transparency" to "65")
+    private val defaults=linkedMapOf("style" to "miuix","material-palette" to "TonalSpot","material-spec" to "SPEC_2025","appearance" to "system","scale" to "100","monet" to "on","miuix-monet" to "off","glass-blur" to "on","glass-blur-strength" to "100","glass-light" to "100","glass-transparency" to "100","glass-refraction" to "100","glass-adaptive" to "off","glass-content" to "off","font-adaptive" to "off","language" to "auto","monitor-transparency" to "65")
     val values=LinkedHashMap(defaults)
     private val file=java.io.File(context.filesDir,".speedbackup/appearance/preferences.json")
     private val legacy=context.getSharedPreferences("native-appearance",Context.MODE_PRIVATE)
@@ -39,6 +39,7 @@ internal class NativeAppearance(private val context:Context) {
         if(changed && edit.commit() && legacy.all.isEmpty())context.deleteSharedPreferences("native-appearance")
     }
     private fun normalizeAppearance() {
+        values["language"]=NativeLanguage.preference(values["language"])
         values["appearance"]=when(values["appearance"]?.trim()?.substringBefore('\t')) {
             "amoled","rainbow"->"dark"
             "space"->"space"
@@ -113,7 +114,7 @@ internal class NativeAppearance(private val context:Context) {
         }
         model.put("fontAdaptive",fontAdaptive)
         return model.put("theme",values["appearance"]).put("nativeNightSky",night).put("nativeSky",space).put("uiStyle",values["style"]?:"miuix")
-            .put("scale",((values["scale"]?.toIntOrNull()?:100)/100.0).coerceIn(.7,1.5)).put("uiLanguage",values["language"])
+            .put("scale",((values["scale"]?.toIntOrNull()?:100)/100.0).coerceIn(.7,1.5)).put("uiLanguage",NativeLanguage.normalize(values["language"]))
             .put("glassBlurStrength",values["glass-blur-strength"]?.toIntOrNull()?:100).put("glassBlur",values["glass-blur"]!="off").put("glassLight",values["glass-light"]?.toIntOrNull()?:100)
             .put("glassContent",values["glass-content"]=="on")
             .put("glassTransparency",values["glass-transparency"]?.toIntOrNull()?:100)

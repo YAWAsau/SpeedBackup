@@ -7,9 +7,52 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class NativeConsolePage(private val session:NativeSession):NativePage{
-    private companion object {
+    companion object {
+        fun isControl(text:String)=eventLine.containsMatchIn(text.trimStart())
+        private fun formatSeconds(sec:Long):String {
+            val s=sec.coerceAtLeast(1L)
+            val m=s/60
+            val r=s%60
+            return if(m>=60)String.format(java.util.Locale.ROOT,"%d:%02d:%02d",m/60,m%60,r)
+            else String.format(java.util.Locale.ROOT,"%02d:%02d",m,r)
+        }
+        private fun cleanOverlayStep(raw:String):String {
+            val stripped=raw
+                .replace(Regex("(?:已處理約|已处理约)\\s*[0-9]+(?:\\.[0-9]+)?\\s*(?:KB|MB|GB|B)",RegexOption.IGNORE_CASE),"")
+                .replace(speedPattern,"")
+                .replace(Regex("\\s{2,}")," ")
+                .trim()
+            return stripped.ifEmpty{"正在處理…"}
+        }
+        fun replayProgress(frame:JSONObject,status:String=""):JSONObject{
+            val t=frame.optJSONObject("telemetry")?:JSONObject()
+            val step=frame.optString("progress").trim().takeUnless{terminalProgress.containsMatchIn(it)}.orEmpty()
+            val done=status.isNotEmpty()
+            val eta=when{
+                status=="success"->"00:00"
+                done->"—"
+                t.isNull("etaSec")->"估算中"
+                else->formatSeconds(t.optLong("etaSec"))
+            }
+            val pct=if(status=="success")100 else frame.optInt("overallPct").coerceIn(0,100)
+            val phase=percentage.find(step)?.groupValues?.get(1)?.toDoubleOrNull()?.coerceIn(0.0,100.0)
+            val rows=listOf(
+                obj("key" to "overall","label" to "整體進度 $pct%","value" to pct/100.0,"visible" to true),
+                obj("key" to "phase","label" to step,"value" to (phase?:0.0)/100,"visible" to true,"indeterminate" to (phase==null))
+            )
+            return obj("rows" to arr(rows),"consoleFixed" to true,"overallPct" to pct,
+                "ended" to done,"outcome" to status,
+                "outcomeTitle" to (if(status=="skipped")"作業已略過" else ""),
+                "outcomeDetail" to (if(status=="skipped")"本輪排程未執行。" else ""),
+                "jobTitle" to "排程備份","itemKind" to t.optString("kind","app"),
+                "packageName" to t.optString("pkg"),"appName" to t.optString("app"),
+                "countText" to (if(done)"" else t.optString("count")),
+                "stepText" to cleanOverlayStep(step),"etaText" to eta,
+                "speedText" to (if(done)"" else t.optString("speed")),"sizeText" to (if(done)"" else t.optString("size")),
+                "iconUser" to t.optInt("iconUser",-1)).put("workers",if(done)null else t.optJSONArray("workers"))
+        }
         private val eventLine=Regex("^WEBUI_EVENT(?:\\s|$)")
-        private val overallLine=Regex("^-?\\s*完成\\s*(\\d{1,3})%")
+        private val overallLine=Regex("""^-?\s*(?:完成\s*|(?=\d{1,3}%\s+complete\b))(\d{1,3})%""", RegexOption.IGNORE_CASE)
         private val ansiEscape=Regex("\u001b\\[[0-?]*[ -/]*[@-~]")
         private val terminalProgress=Regex("(?:%|[0-9]+/[0-9]+)\\s*\\[[\\s█▓▒░■□▏▎▍▌▋▊▉\\\\/━─=><.\\-]*\\]")
         private val percentage=Regex("(?:^|[^0-9])([0-9]{1,3}(?:\\.[0-9]+)?)\\s*%")
@@ -58,9 +101,17 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
             }
         }
     }
+    private var daemonPill = false
+    private var pillJob = java.util.UUID.randomUUID().toString().replace("-", "")
     override fun lifecycle(visible:Boolean){
         this.visible=visible
-        if (visible) TaskOverlayState.setForeground(session.appContext, true) else pushOverlaySnapshot()
+        if (visible) {
+            TaskOverlayState.setForeground(session.appContext, true)
+            if (daemonPill) {
+                runCatching { session.api.post("pill-visibility", "foreground") }
+                daemonPill = false
+            }
+        } else pushOverlaySnapshot()
     }
     private var overlayKind="app"
     private var overlayPkg=""
@@ -91,7 +142,13 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
     }
     private fun applyBackendTelemetry(t:JSONObject){
         hasBackendTelemetry=true
-        iconUser=t.optInt("iconUser",-1)
+        val nextUser=t.optInt("iconUser",-1)
+        if(structuredOverlay && (iconUser!=nextUser || overlayPkg!=t.optString("pkg") ||
+                overlayKind!=t.optString("kind",overlayKind))) {
+            overlayIconB64=""
+            overlayAppName=""
+        }
+        iconUser=nextUser
         if(structuredOverlay){
             iconRevision=t.getLong("iconRevision")
             if(t.has("icon"))overlayIconB64=t.getString("icon")
@@ -136,22 +193,7 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
         lastEmittedEtaSec=nextEta
         if(backendPct!=null) overall=backendPct
     }
-    private fun formatSeconds(sec:Long):String {
-        val s=sec.coerceAtLeast(1L)
-        val m=s/60
-        val r=s%60
-        return if(m>=60)String.format(java.util.Locale.ROOT,"%d:%02d:%02d",m/60,m%60,r)
-        else String.format(java.util.Locale.ROOT,"%02d:%02d",m,r)
-    }
     private fun archiveEta():String = liveBackendEtaSec()?.let(::formatSeconds) ?: "估算中"
-    private fun cleanOverlayStep(raw:String):String {
-        val stripped=raw
-            .replace(Regex("(?:已處理約|已处理约)\\s*[0-9]+(?:\\.[0-9]+)?\\s*(?:KB|MB|GB|B)",RegexOption.IGNORE_CASE),"")
-            .replace(speedPattern,"")
-            .replace(Regex("\\s{2,}")," ")
-            .trim()
-        return stripped.ifEmpty{"正在處理…"}
-    }
     private fun validationPercent():Int? {
         if(overlayKind!="archive_check" && overlayKind!="json_check")return null
         val done=overlayCount.substringBefore('/').toLongOrNull()?:return null
@@ -163,8 +205,14 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
 
 
     private fun pushOverlaySnapshot(){
-        if(shortTool!=null||returning)return
+        if(!backupRestoreSession||shortTool!=null||returning)return
         val state=OverlayJobState.resolve(operationOutcome,stop,ended,exitCode,pending.isNotEmpty())
+        if (!visible && backupRestoreActive && !daemonPill && session.taskOverlayEnabled()
+                && !TaskOverlayState.dismissed(session.appContext, pillJob)) {
+            daemonPill = runCatching { session.api.post("pill-visibility","background").trim() == "managed" }.getOrDefault(false)
+            if (daemonPill) TaskOverlayState.clear(session.appContext)
+        }
+        if (!visible && daemonPill && backupRestoreActive) return
         val running=state==OverlayJobState.RUNNING
         val success=state==OverlayJobState.SUCCESS
         val error=state==OverlayJobState.FAILED || state==OverlayJobState.PARTIAL
@@ -186,7 +234,7 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
         }
         val speed=if(running)overlaySpeed.ifEmpty{"—"} else state.label
         TaskOverlayState.update(session.appContext,TaskOverlaySnapshot(
-            active=true,
+            job=pillJob, active=true,
             itemKind=when{error->"error";success->"done";else->overlayKind},
             packageName=overlayPkg,
             iconBase64=overlayIconB64,iconUser=iconUser,
@@ -205,15 +253,18 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
     }
     private var cursor=0L
     private var stateRevision:Long?=null
+    private var lastGuardToast=-1000L
     private var displayDark=false
     private var displaySleep=0
     private var displaySleepDeadline=0L
+    private var displaySleepMode="power"
     private var pending=""
     private var continuedReceipt=""
     private var stop=""
     private var rebootReceipt=""
     private var ended=false
     private var backupRestoreActive=false
+    private var backupRestoreSession=false
     private var operationOutcome=""
     private var resultNotes=""
     private var failureDetail=""
@@ -281,7 +332,7 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
                     var lineFrom=pageFrom
                     lateinit var scanDec:NativeLogDecoder
                     scanDec=NativeLogDecoder({text,_->
-                        if(!eventLine.containsMatchIn(text.trimStart())){
+                        if(!isControl(text)){
                             val lvl=classifyLogAnomaly(text)
                             if(lvl>0)batch.add(Triple(lineFrom,text.trim(),lvl))
                         }
@@ -358,6 +409,20 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
                     overlayIconB64=cols[2]
                 }
             }
+            if(updateProgress && text.startsWith("WEBUI_EVENT POWER_KEY_GUARD ")){
+                val fields=text.trim().split(' ',limit=5)
+                val time=fields.getOrNull(3)?.toLongOrNull()
+                val now=android.os.SystemClock.elapsedRealtime()
+                if(time!=null && now-time in 0L until 90L && now-lastGuardToast>=1000L && fields.size==5 &&
+                    fields[2] in setOf("backup","restore","generic") &&
+                    runCatching { session.api.post("power-hint",time.toString()).trim()=="1" }.getOrDefault(false)){
+                    lastGuardToast=now
+                    val ctx=session.appContext
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        android.widget.Toast.makeText(ctx,NativeLanguage.text(ctx,fields[4]),android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
             if(updateProgress && text.startsWith("WEBUI_EVENT DISPLAY_DARK ")){
                 displayDark=text.trim()=="WEBUI_EVENT DISPLAY_DARK 1"
             }
@@ -365,18 +430,21 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
                 val parts=text.trim().split(' ')
                 val deadline=parts.getOrNull(2)?.toLongOrNull()?.times(1000)?:0L
                 val count=parts.getOrNull(3)?.toIntOrNull()?:-1
+                val controlMode=parts.getOrNull(4)?.takeIf { it=="power" || it=="volume" }?:"volume"
                 val delay=deadline-System.currentTimeMillis()
                 if(count in 0..3 && delay in 1..5000){
-                    displaySleep=count;displaySleepDeadline=deadline
+                    displaySleep=count;displaySleepDeadline=deadline;displaySleepMode=controlMode
                     if(count>0 && !closed.get())displayTimer.schedule({session.execute{
                         if(!closed.get() && displaySleepDeadline==deadline && displaySleep>0){displaySleep=0;session.emit()}
                     }},delay,TimeUnit.MILLISECONDS)
                 }
             }
-            if(!eventLine.containsMatchIn(text.trimStart())){
+            if(!isControl(text)){
                 if(updateProgress){
                     val trimmed=text.trim()
-                    if(trimmed.startsWith("執行：")||trimmed.startsWith("执行：")){
+                    if(trimmed.startsWith("Run: ")){
+                        trimmed.removePrefix("Run: ").trim().takeIf { it.isNotEmpty() }?.let { jobTitle=it }
+                    } else if(trimmed.startsWith("執行：")||trimmed.startsWith("执行：")){
                         val parsed=trimmed.substringAfter("：").trim()
                         if(parsed.isNotEmpty())jobTitle=parsed
                     }
@@ -456,7 +524,7 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
                       var retryDelay:Long?=null
                       try{
                         val priorWorkers=workerSignature
-                        val before=listOf(cursor,pending,stop,ended,backupRestoreActive,operationOutcome,resultNotes,failureDetail,failureCode,title,progress,session.status,powerUrl,rebootReceipt,backendPct,backendEtaSec,overlayKind,overlayPkg,overlayAppName,overlayCount,overlaySpeed,overlaySize,overlayIconB64)
+                        val before=listOf(cursor,pending,stop,ended,backupRestoreSession,backupRestoreActive,operationOutcome,resultNotes,failureDetail,failureCode,title,progress,session.status,powerUrl,rebootReceipt,backendPct,backendEtaSec,overlayKind,overlayPkg,overlayAppName,overlayCount,overlaySpeed,overlaySize,overlayIconB64)
                         val initial=firstOutput
                         firstOutput=false
                         // A successful continue clears the server receipt before the
@@ -468,7 +536,13 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
                         structuredOverlay=result.optJSONObject("telemetry")?.has("iconRevision")==true
                         decoder.bytes(bytes);cursor=result.getLong("next");stateRevision=if(result.has("revision")&&!result.isNull("revision"))result.getLong("revision") else null
                         if(session.status.startsWith("日誌連線失敗：")||session.status.startsWith("日誌資料處理失敗："))session.status=""
+                        val operationId = result.optString("pillJob")
+                        if (operationId.isNotEmpty() && operationId != pillJob) {
+                            pillJob = operationId
+                            daemonPill = false
+                        }
                         backupRestoreActive=result.optBoolean("backupRestoreActive")
+                        backupRestoreSession=result.optBoolean("backupRestoreSession",backupRestoreActive || (backupRestoreSession && continuedReceipt.isEmpty()))
                         operationOutcome=result.optString("operationOutcome")
                         resultNotes=result.optString("resultNotes")
                         failureDetail=result.optString("failureDetail")
@@ -496,7 +570,7 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
                             title=when(stop){"graceful"->"工作已停止";"forced"->"工作已強制終止";else->if(rc==0)"工作已結束" else "工作未完成（返回碼 $rc）"}
                             progress=if(rc==0)"工作已結束，詳細結果請查看下方日誌。" else "請查看下方日誌中的錯誤與處理結果。"
                         }else title=if(pending.isNotEmpty())"等待操作" else if(stop=="stopping")"正在停止工作" else "工作執行中"
-                        if(initial||bytes.isNotEmpty()||before!=listOf(cursor,pending,stop,ended,backupRestoreActive,operationOutcome,resultNotes,failureDetail,failureCode,title,progress,session.status,powerUrl,rebootReceipt,backendPct,backendEtaSec,overlayKind,overlayPkg,overlayAppName,overlayCount,overlaySpeed,overlaySize,overlayIconB64)){
+                        if(initial||bytes.isNotEmpty()||before!=listOf(cursor,pending,stop,ended,backupRestoreSession,backupRestoreActive,operationOutcome,resultNotes,failureDetail,failureCode,title,progress,session.status,powerUrl,rebootReceipt,backendPct,backendEtaSec,overlayKind,overlayPkg,overlayAppName,overlayCount,overlaySpeed,overlaySize,overlayIconB64)){
                             pushOverlaySnapshot()
                             session.emit()
                         }else if(visible && priorWorkers!=workerSignature){
@@ -571,7 +645,7 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
         val items=data?.optJSONArray("items")?:JSONArray()
         val diagnostic=action=="remote_network_diagnostics"
         val summary=mutableListOf<String>()
-        val language=session.appearance.values["language"]?:"zh-Hant"
+        val language=NativeLanguage.normalize(session.appearance.values["language"])
         fun tr(s:String)=session.catalog.text(s,language)
         fun endpoint(row:JSONObject):String{
             val tls=row.optString("status")=="tls_unconfirmed"
@@ -585,7 +659,7 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
             return row.optString("target")+"\n"+tr("$status · $connection · $auth · ${row.optString("latencyMs")} ms")
         }
         if(!done){
-            val label=if(returning)"正在返回主選單…" else if(tool==null)"正在讀取工作狀態…" else "正在執行$name…"
+            val label=if(returning)"正在返回主選單…" else if(tool==null)"正在讀取工作狀態…" else "正在執行${tr(name)}…"
             nodes+=c.node("tool:loading","loading",label).put("indicator","orbit")
             if(!returning)footer+=c.button("tool:background","收合至背景"){session.background()}
         }else{
@@ -707,7 +781,7 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
                 val mRows=metrics.mapIndexed{i,m->
                     c.group("tool:m:$i","setting",listOf(c.node("tool:mv:$i","text",m.value).put("muted",true).put("literalLabel",diagnostic&&i==0&&data?.optString("target")!="auto")),m.label)
                         .put("iconKey",m.icon)
-                        .put("detail",m.detail)
+                        .put("detail",tr(m.detail))
                         .put("first",i==0)
                         .put("last",i==metrics.lastIndex)
                 }
@@ -771,9 +845,13 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
     }
     private fun attachPrompts(screen:JSONObject){
         if(displaySleep>0 && !ended && System.currentTimeMillis()<displaySleepDeadline){
+            val hint=if(displaySleepMode=="volume")
+                "短按音量上喚醒螢幕，短按音量下再次關閉。\n請勿按電源鍵，真正鎖屏可能干擾備份／恢復。"
+            else
+                "息屏後短按電源鍵可切換亮屏／息屏。若不支援，請用音量上鍵亮屏、音量下鍵息屏。"
             screen.put("dialog",obj("id" to c.bind("console:display-sleep"){_,_,_->},"nodes" to arr(listOf(
                 c.node("console:display-sleep:title","heading","螢幕即將關閉").put("trailingNumber",displaySleep.toString()),
-                c.node("console:display-sleep:hint","text","短按音量上喚醒螢幕，短按音量下再次關閉。\n請勿按電源鍵，真正鎖屏可能干擾備份／恢復。")
+                c.node("console:display-sleep:hint","text",hint)
             ))))
         }
         if(powerApi!=null){
@@ -914,6 +992,36 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
             }
             footer+=c.button("console:background","收合至背景"){session.background()}
             if(!pendingComplete)footer+=c.button("console:stop","停止工作",stop=="stopping"){session.confirm("停止目前工作？執行中的備份／恢復會中斷。"){session.status=session.api.post("stop","stop-current-job");stop="stopping";session.emit()}}.put("destructive",true)
+        }
+        if(!backupRestoreSession || leavingConsole){
+            // Controller startup, selection, handoff and non-job results never
+            // mount the log view. Keep native actions, failure details and prompts.
+            val body=mutableListOf<JSONObject>()
+            val done=ended || pendingComplete
+            val label=when {
+                leavingConsole -> "正在返回主選單…"
+                !done -> if(stop=="stopping") "正在停止工作" else "處理中"
+                outcomeTitle.isNotEmpty() -> outcomeTitle
+                failureCode!=0 -> "作業未完成"
+                else -> "作業已完成"
+            }
+            if(!done || leavingConsole){
+                body+=c.node("transition:loading","loading",label).put("indicator","orbit")
+            }else{
+                body+=c.node("transition:result","heading",label)
+                val detail=failureDetail.ifBlank {
+                    if(isError || failureCode!=0) "工作未能完整執行，請檢查來源與權限後重試。" else ""
+                }
+                if(detail.isNotBlank())body+=c.node("transition:detail","text",detail)
+                val code=if(failureCode!=0)failureCode else exitCode?:0
+                if(code!=0)body+=c.node("transition:code","text","退出碼：$code")
+                if(resultNotes.isNotBlank())body+=c.node("transition:notes","text",resultNotes)
+            }
+            val transition=c.screen("transition",label,body,footer,session.status)
+            attachPrompts(transition)
+            model.put("screen",transition).put("sectionRoute","console").put("backRoute","")
+                .put("foregroundBackupRestore",false)
+            return
         }
         val screen=c.screen("console",displayTitle,nodes,footer,session.status.ifEmpty{if(ended)"原工作已結束，不會自動再跑一次" else if(leavingConsole)"正在返回主選單…" else if(pendingComplete)"可捲動查看日誌，或返回主選單" else "離開 SpeedBackup 後，工作仍會繼續執行"},"已連線 · 關閉畫面不會中止作業")
         attachPrompts(screen)

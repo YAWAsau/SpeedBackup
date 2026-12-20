@@ -451,7 +451,7 @@ fn endpoint_lines(protocol: &str, url: &str, keep: &str) -> [String; 4] {
     [
         tr("設定詳細:"),
         format!(
-            " {}{}",
+            " {} {}",
             tr("遠端類型:"),
             if protocol.is_empty() {
                 &unset
@@ -460,11 +460,11 @@ fn endpoint_lines(protocol: &str, url: &str, keep: &str) -> [String; 4] {
             }
         ),
         format!(
-            " {}{}",
+            " {} {}",
             tr("遠端位址:"),
             if url.is_empty() { &unset } else { url }
         ),
-        format!(" {}{}", tr("保留本地檔:"), keep),
+        format!(" {} {}", tr("保留本地檔:"), keep),
     ]
 }
 fn show_endpoint() -> Result {
@@ -846,12 +846,17 @@ fn session_code(code: &str) -> Result {
 }
 fn take_code(failed: bool) -> u8 {
     match EXIT_CODE.take() {
+        Some(21) if failed => 130,
         Some(n) if n != 0 => n,
         _ => u8::from(failed),
     }
 }
 #[test]
 fn controller_reports_specific_errors_once() -> Result {
+    session_code("21")?;
+    assert_eq!(take_code(false), 21);
+    session_code("21")?;
+    assert_eq!(take_code(true), 130);
     session_code("130")?;
     assert_eq!(take_code(false), 130);
     assert_eq!(take_code(false), 0);
@@ -874,6 +879,17 @@ pub(super) fn run(args: &[String]) -> i32 {
         let [mode, tmp, work, debug, protocol, rest @ ..] = args else {
             return Err(invalid());
         };
+        if mode == "backup-task"
+            || mode == "transfer" && rest.first().is_some_and(|cmd| {
+                matches!(cmd.as_str(), "pack" | "archive" | "archive-finalize" | "restore-download")
+            })
+            || mode == "restore-task" && rest.first().is_some_and(|cmd| {
+                matches!(cmd.as_str(), "workflow" | "apps" | "extract" | "batch" | "media"
+                    | "local-worker" | "states" | "custom")
+            })
+        {
+            crate::cpu_affinity::worker(crate::cpu_affinity::Job::Transfer);
+        }
         crate::native_ui::bind_console()?;
         bind_launcher()?;
         let restore_reply = crate::native_ui::env("SB_RESTORE_REPLY_V1") == "1"
@@ -970,7 +986,7 @@ pub(super) fn run(args: &[String]) -> i32 {
                 if mode == "stats" {
                     job.stats(started)
                 } else {
-                    job.catalog(rest, None)
+                    job.catalog(rest, None).map(|_| ())
                 }
             }
             "cleanup" => job.cleanup(rest),
@@ -1276,7 +1292,7 @@ impl Session<'_> {
         )?;
         Ok(())
     }
-    fn catalog(&self, params: &[String], report: Option<&Path>) -> Result {
+    fn catalog(&self, params: &[String], report: Option<&Path>) -> Result<bool> {
         let [base, suffix, dest] = params else {
             return Err(invalid());
         };
@@ -1329,7 +1345,7 @@ impl Session<'_> {
             return Err(invalid());
         }
         if !present(&listing) {
-            return fail("遠端目錄為空或讀取失敗");
+            return fail("遠端目錄為空或讀取失敗").map(|_| false);
         }
         let bundle = remote_helpers::remote_list_bundle_pick(&listing, CANON, LEGACY)?;
         let fallback = self.root.join("fallback");
@@ -1349,22 +1365,36 @@ impl Session<'_> {
         let json = self.root.join("media.json");
         let mut names = String::new();
         let source = if read(&listing)?.lines().any(|l| l == "D Media") {
-            self.list(&format!("{dir}/Media"), &media)?;
-            if transfer::single(self, &format!("{dir}/Media/app_details.json"), &json).is_ok() {
-                names = super::super::profile::media_keys(&read(&json)?).unwrap_or_default();
+            let candidates = self.media_catalog(dir, &media)?;
+            if candidates.is_empty()
+                && transfer::single(self, &format!("{dir}/Media/app_details.json"), &json).is_ok()
+            {
+                names = read(&json)
+                    .ok()
+                    .and_then(|raw| super::super::profile::media_keys(&raw).ok())
+                    .unwrap_or_default();
+            }
+            if let Some(report) = report {
+                applist_web::rescue_media::record(report, &candidates)?;
             }
             text(&media)?
         } else {
+            if let Some(report) = report {
+                applist_web::rescue_media::record(report, &Default::default())?;
+            }
             "-"
         };
         let catalog = self.root.join("catalog");
-        applist_web::selection_plan::build_remote_catalog(
+        let omitted_media = applist_web::selection_plan::build_remote_catalog(
             text(&listing)?,
             loose,
             source,
             &names,
             text(&catalog)?,
         )?;
+        if omitted_media {
+            log("REMOTE_MEDIA_OMITTED index=Media/app_details.json reason=no_matching_index")?;
+        }
         applist_web::sync_selection(&[
             "--sync".into(),
             dest.clone(),
@@ -1388,7 +1418,28 @@ impl Session<'_> {
         } else {
             applist_web::index_loose_restore_metadata(Path::new(dest), Path::new(loose))?;
         }
-        Ok(())
+        Ok(omitted_media)
+    }
+
+    fn media_catalog(&self, dir: &str, media: &Path) -> Result<applist_web::rescue_media::Offers> {
+        let data = self.root.join("media-raw");
+        self.list_kind(&format!("{dir}/Media"), &data, "media-catalog")?;
+        let bytes = fs::read(data)?;
+        let rows: Vec<(String, String)> = if bytes.is_empty() {
+            vec![]
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
+        let mut listing = String::new();
+        for (name, _) in &rows {
+            if name.contains(['\r', '\n']) {
+                return Err(invalid());
+            }
+            listing.push_str(name);
+            listing.push('\n');
+        }
+        fs::write(media, listing)?;
+        Ok(applist_web::rescue_media::candidates(rows))
     }
 
     fn uploaded(&self, dir: &str) -> Result<remote_maps::Uploaded> {
@@ -2427,10 +2478,24 @@ impl Session<'_> {
         }
     }
     fn delete(&self, rel: &str, directory: bool) -> Result<bool> {
-        if !safe_relative(rel) || directory && rel.contains('/') {
+        self.delete_at(&self.dir, &[rel], directory)
+    }
+    // A backup worker has no catalog selection. Bind the validated backup leaf
+    // explicitly instead of constructing an absolute path from an empty dir.
+    fn delete_at(&self, leaf: &str, paths: &[&str], directory: bool) -> Result<bool> {
+        let Some(&rel) = paths.first() else {
+            return Ok(false);
+        };
+        if !safe_relative(leaf)
+            || leaf.contains('/')
+            || paths.iter().any(|p| !safe_relative(p))
+            || (directory && rel.contains('/'))
+            || (paths.len() > 1 && (directory || self.protocol != "smb" || paths.len() > 32))
+        {
+            log("REMOTE_DELETE_REFUSED reason=invalid_path_or_batch")?;
             return Ok(false);
         }
-        let path = format!("{}/{rel}", self.dir);
+        let path = format!("{leaf}/{rel}");
         if self.protocol == "webdav" {
             if !self.dav_delete_allowed()? {
                 return Ok(false);
@@ -2468,7 +2533,7 @@ impl Session<'_> {
         use super::super::smb_runtime::{destination, SmbAction};
         let url = base_url()?;
         let suffix = backup_directory()?;
-        if self.protocol != "smb" || suffix != self.dir {
+        if self.protocol != "smb" || suffix != leaf {
             return Ok(false);
         }
         let (_, base) = destination(&url, &suffix)?;
@@ -2480,7 +2545,7 @@ impl Session<'_> {
             }
             listing = read(&file)?;
         }
-        let Ok(batch) = smb_delete(&base, rel, directory, &listing) else {
+        let Ok(batch) = smb_delete_batch(&base, paths, directory, &listing) else {
             return Ok(false);
         };
         let command = self.root.join("smb-input");
@@ -2553,6 +2618,15 @@ fn dav_delete_needs_exact_absence_confirmation() -> Result {
     }
     Ok(())
 }
+fn smb_delete_batch(base: &str, paths: &[&str], directory: bool, listing: &str) -> Result<String> {
+    let mut batch = String::new();
+    for rel in paths {
+        let script = smb_delete(base, rel, directory, listing)?;
+        batch.push_str(script.strip_suffix("exit\n").ok_or_else(invalid)?);
+    }
+    batch.push_str("exit\n");
+    Ok(batch)
+}
 fn smb_delete(base: &str, rel: &str, directory: bool, listing: &str) -> Result<String> {
     if !safe_relative(base) || !safe_relative(rel) || directory && rel.contains('/') {
         return Err(invalid());
@@ -2592,19 +2666,23 @@ fn smb_delete(base: &str, rel: &str, directory: bool, listing: &str) -> Result<S
 fn smb_missing(raw: &str, size: bool) -> bool {
     raw.lines().any(|row| {
         let line = row.trim_start().to_ascii_lowercase();
-        let missing = line.contains("nt_status_object_name_not_found")
-            || line.contains("nt_status_object_path_not_found")
-            || line.contains("errbadpath");
-        (line.starts_with("cd ")
-            || (size
-                && matches!(
-                    line.trim(),
-                    "nt_status_object_name_not_found"
-                        | "nt_status_object_path_not_found"
-                        | "errbadpath"
-                )))
-            && missing
-            || size && line.starts_with("cd ") && line.contains("does not exist")
+        // A directory can itself be named after an error code. Trust the
+        // trailing diagnostic, not arbitrary text in the requested path.
+        let line = line.trim_end();
+        let status = if line.starts_with("cd ") {
+            let Some((_, reason)) = line.rsplit_once(": ") else {
+                return size && line.ends_with(" does not exist");
+            };
+            reason.trim()
+        } else if size {
+            line
+        } else {
+            return false;
+        };
+        matches!(
+            status,
+            "nt_status_object_name_not_found" | "nt_status_object_path_not_found" | "errbadpath"
+        ) || size && status == "does not exist"
     })
 }
 fn smb_failed(raw: &str) -> bool {
@@ -2709,7 +2787,11 @@ impl InventoryScan<'_> {
                     return Err(invalid());
                 }
                 for (attr, bytes, name) in remote_maps::entries(input, prefix)? {
-                    if attr.contains('D') && mode == "delete-list" {
+                    if attr.contains('D')
+                        && (mode == "delete-list"
+                            || mode == "media-catalog"
+                                && name.eq_ignore_ascii_case("app_details.json"))
+                    {
                         files.push((format!("{name}/"), bytes))
                     } else if !attr.contains('D') {
                         files.push((name, bytes))
@@ -2730,6 +2812,13 @@ impl InventoryScan<'_> {
                 for row in input.lines().filter(|s| !s.is_empty()) {
                     let mut cols = row.split('\t');
                     if cols.next() == Some("DIR") {
+                        if mode == "media-catalog"
+                            && cols
+                                .next()
+                                .is_some_and(|s| s.eq_ignore_ascii_case("app_details.json"))
+                        {
+                            files.push(("app_details.json/".into(), String::new()));
+                        }
                         continue;
                     }
                     let name = cols.next().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
@@ -2742,8 +2831,12 @@ impl InventoryScan<'_> {
             _ => return Err(invalid()),
         }
         if !size {
-            for (name, _) in files {
-                writeln!(out, "{name}")?
+            if mode == "media-catalog" {
+                serde_json::to_writer(&mut *out, &files)?;
+            } else {
+                for (name, _) in files {
+                    writeln!(out, "{name}")?
+                }
             }
             out.flush()?;
             guard()?;
@@ -2785,6 +2878,41 @@ impl InventoryScan<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rescue_inventory_preserves_sizes_and_blocks_indexed_backups() -> Result {
+        let dir = Scope::child(&std::env::temp_dir(), "rescue-inventory")?;
+        for (protocol, archive, index) in [
+            ("smb", "DCIM.tar|A|4321\n", "app_details.json|A|0\n"),
+            (
+                "webdav",
+                "FILE\tDCIM.tar\t4321\n",
+                "FILE\tapp_details.json\t0\n",
+            ),
+        ] {
+            let scan = |input: &str| -> Result<_> {
+                let mut out = vec![];
+                InventoryScan {
+                    protocol,
+                    mode: "media-catalog",
+                    success: true,
+                    http: "207",
+                    prefix: "",
+                    base: &dir.0,
+                    before: "",
+                    after: "",
+                    capture: false,
+                }
+                .write(input, "", &mut out)?;
+                Ok(applist_web::rescue_media::candidates(
+                    serde_json::from_slice(&out)?,
+                ))
+            };
+            assert_eq!(scan(archive)?.get("DCIM.tar"), Some(&4321));
+            assert!(scan(&format!("{archive}{index}"))?.is_empty());
+        }
+        Ok(())
+    }
+
     #[test]
     fn smb_inventory_distinguishes_missing_denied_and_nested_files() -> Result {
         let scan = |success| InventoryScan {
@@ -2852,6 +2980,25 @@ mod tests {
             )
             .is_err());
         assert!(listing.is_empty());
+    }
+    #[test]
+    fn retention_smb_batch_rejects_unsafe_paths_before_execution() {
+        let names = [
+            "communications/calls.1.1.1.sbcomm",
+            "communications/calls.2.1.1.sbcomm",
+        ];
+        let plan = smb_delete_batch("share/Backup", &names, false, "").unwrap();
+        assert_eq!(plan.lines().count(), 3);
+        assert!(plan.contains("calls.1.1.1.sbcomm"));
+        assert!(plan.ends_with("exit\n"));
+        for bad in [
+            "/calls",
+            "../calls",
+            "communications/*",
+            "communications/a;b",
+        ] {
+            assert!(smb_delete_batch("share/Backup", &[names[0], bad], false, "").is_err());
+        }
     }
     #[test]
     fn complete_plan_before_smb_delete() -> Result {
@@ -2975,6 +3122,14 @@ mod tests {
             false
         ));
         assert!(!smb_missing("listing failed", false));
+        assert!(!smb_missing(
+            r"cd \NT_STATUS_OBJECT_NAME_NOT_FOUND\: NT_STATUS_ACCESS_DENIED",
+            true
+        ));
+        assert!(!smb_missing(
+            r"cd \does not exist\: NT_STATUS_ACCESS_DENIED",
+            true
+        ));
         assert!(!smb_missing(
             "nested file: NT_STATUS_OBJECT_NAME_NOT_FOUND",
             true

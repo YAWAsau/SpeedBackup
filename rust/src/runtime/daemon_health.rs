@@ -1,4 +1,7 @@
 //! Observe authenticated local daemon handshakes and lifecycle events; only failed core probes use a timer.
+#[path = "event_drivers.rs"]
+pub(super) mod event_drivers;
+
 use super::command_lifecycle::{CancelEvent, OwnedChild};
 use serde_json::{json, Value};
 use speedbackup_native_rs::{
@@ -23,7 +26,7 @@ impl Drop for Watch {
     }
 }
 struct Death {
-    fd: OwnedFd,
+    fd: speedbackup_native_rs::ExitEvent,
     pid: i32,
     start_time: String,
     _child: Option<OwnedChild>,
@@ -128,22 +131,22 @@ fn observe_pid(pid: i32) -> io::Result<Death> {
     // Capture identity only after opening the pidfd. A reused PID cannot
     // inherit this fd; polling after the stat read detects the original death.
     let before = identity(pid).ok_or_else(|| io::Error::other("process identity"))?;
-    let death: io::Result<Death> = match speedbackup_native_rs::pidfd_open(pid) {
-        Ok(fd) => Ok(Death {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+    let death: io::Result<Death> = match speedbackup_native_rs::ExitEvent::open(pid) {
+        Some(fd) => Ok(Death {
+            fd,
             pid,
             start_time: String::new(),
             _child: None,
         }),
-        Err(_) => {
+        None => {
             // Existing eventwait provides the old-kernel compatibility backend.
-            use std::process::{Command, Stdio};
+            use std::process::Stdio;
             let executable = std::env::current_exe()?;
             // libtest cannot dispatch the multicall eventwait applet. As in the
             // discovery test, stage the actual release beside the test binary.
             #[cfg(test)]
             let executable = executable.with_file_name("speednative");
-            let mut command = Command::new(executable);
+            let mut command = crate::multicall::native_command(executable);
             command
                 .args([
                     "eventwait",
@@ -162,7 +165,7 @@ fn observe_pid(pid: i32) -> io::Result<Death> {
                 .take()
                 .ok_or_else(|| io::Error::other("process events"))?;
             Ok(Death {
-                fd: stdout.into(),
+                fd: speedbackup_native_rs::ExitEvent::native(stdout.into()),
                 pid,
                 start_time: String::new(),
                 _child: Some(child),
@@ -170,6 +173,7 @@ fn observe_pid(pid: i32) -> io::Result<Death> {
         }
     };
     let mut death: Death = death?;
+    // Both branches set the verified birth tick only AFTER installing the observer.
     let start = identity(pid).ok_or_else(|| io::Error::other("process exited"))?;
     let mut event = PollFd {
         fd: death.fd.as_raw_fd(),
@@ -257,6 +261,9 @@ fn record_handshake(path: &Path) -> io::Result<Death> {
         .filter(|p| *p > 1)
         .ok_or_else(|| io::Error::other("pid"))?;
     let start = fields.next().ok_or_else(|| io::Error::other("start"))?;
+    if fields.next().is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let death = observe_pid(pid)?;
     if identity(pid).as_deref() != Some(start) {
         return Err(io::Error::other("process exited"));
@@ -269,15 +276,22 @@ fn aggregate(daemons: &[Daemon]) -> Value {
         let mut components = Vec::new();
         let mut failures = Vec::new();
         let mut pending = false;
+        let mut verified = false;
         for d in daemons.iter().filter(|d| d.kind == kind) {
-            // Keep optional services visible, but do not let an inactive service
-            // turn the existing Rust/Dex summary into a false failure.
-            if d.record && d.key.is_none() {
-                components.push(json!({"name":d.name,"status":"idle","reason":"not_started","verification":"process"}));
-                continue;
-            }
             let status = d.state["status"].as_str().unwrap_or("checking");
             components.push(json!({"name":d.name,"status":status,"reason":d.state["reason"],"pid":d.pid.as_ref().map(|p|p.pid),"startTime":d.pid.as_ref().map(|p|p.start_time.as_str()),"verification":if d.record{"process"}else{"handshake"},"handshakeRttMs":if !d.record&&status=="ready"{d.state["handshakeRttMs"].clone()}else{Value::Null}}));
+            // An unused guard has no socket. Only a verified console or a
+            // responding freezer can establish Rust health, never a helper.
+            if status == "idle" && d.state["reason"] == "not_started"
+                && d.key.is_none() && (d.record || d.name == "cgfreezer")
+            {
+                continue;
+            }
+            if status == "ready" && d.pid.is_some()
+                && (!d.record || d.name == "Console service" || kind == "services")
+            {
+                verified = true;
+            }
             if status == "offline" {
                 failures.push(
                     json!({"name":d.name,"reason":d.state["reason"],"attempt":d.state["attempt"]}),
@@ -286,7 +300,7 @@ fn aggregate(daemons: &[Daemon]) -> Value {
                 pending = true;
             }
         }
-        data[kind] = json!({"status":if !failures.is_empty(){"offline"}else if pending{"checking"}else{"ready"},"reason":if failures.is_empty(){""}else{"component_failed"},"components":components,"failures":failures});
+        data[kind] = json!({"status":if !failures.is_empty(){"offline"}else if pending{"checking"}else if verified{"ready"}else{"idle"},"reason":if failures.is_empty(){""}else{"component_failed"},"components":components,"failures":failures});
     }
     data
 }
@@ -447,15 +461,27 @@ impl Retry {
     }
 }
 fn refresh_daemon(d: &mut Daemon) {
-    let key = fs::symlink_metadata(&d.path)
-        .ok()
-        .map(|m| (m.dev(), m.ino()));
+    let key = match fs::symlink_metadata(&d.path) {
+        Ok(m) => Some((m.dev(), m.ino())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && d.path.is_absolute() => None,
+        Err(e) => {
+            d.key = None;
+            d.pid = None;
+            // An unknown inode is not a cached ENOENT. Reclassify even if
+            // the next probe finds no file and the key is still None.
+            d.dirty = true;
+            d.state = json!({"status":"offline","reason":"probe_failed","errno":e.raw_os_error()});
+            return;
+        }
+    };
     if d.dirty || key != d.key {
         d.dirty = false;
         d.key = key;
         d.pid = None;
         d.state = if key.is_none() {
-            if !d.record && (d.state["status"] == "ready" || d.state["status"] == "offline") {
+            if (!d.record || d.name == "Console service")
+                && (d.state["status"] == "ready" || d.state["status"] == "offline")
+            {
                 json!({"status":"offline","reason":"process_exited"})
             } else {
                 json!({"status":"idle","reason":"not_started"})
@@ -526,7 +552,14 @@ fn run(dir: &Path, cancel: Arc<CancelEvent>, mut daemons: Vec<Daemon>) -> io::Re
                 let previous_pid = d.pid.as_ref().map(|p| p.pid);
                 let forced = d.dirty;
                 refresh_daemon(d);
-                if d.record || (!forced && before == d.state) {
+                // Retry transient metadata errors on registrations too.
+                // A successful reclassification clears that retry even when
+                // a required service remains offline (await a new record).
+                if d.record && d.state["reason"] != "probe_failed" {
+                    retry.update(false);
+                    continue;
+                }
+                if !forced && before == d.state {
                     continue;
                 }
                 let failed = d.state["status"] == "offline";
@@ -598,6 +631,15 @@ fn run(dir: &Path, cancel: Arc<CancelEvent>, mut daemons: Vec<Daemon>) -> io::Re
         }
         for (i, n) in indices {
             if fds[n].revents != 0 {
+                if daemons[i].pid.as_ref().is_some_and(|p| {
+                    p.fd.is_hint() && identity(p.pid).as_ref() == Some(&p.start_time)
+                }) {
+                    // A perf wake requests a fresh handshake. Never publish a false death.
+                    daemons[i].dirty = true;
+                    daemons[i].pid = None;
+                    refresh = true;
+                    continue;
+                }
                 if !daemons[i].record {
                     diagnostic(
                         json!({"component":daemons[i].name,"event":"process_exited","pid":daemons[i].pid.as_ref().map(|p|p.pid),"poll":fds[n].revents}),
@@ -636,6 +678,11 @@ fn run(dir: &Path, cancel: Arc<CancelEvent>, mut daemons: Vec<Daemon>) -> io::Re
                             .try_into()
                             .map_err(|_| std::io::ErrorKind::InvalidData)?,
                     );
+                    // Losing a watched directory invalidates the snapshot.
+                    let mask = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
+                    if mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED) != 0 {
+                        return Err(io::Error::other("daemon health watch lost"));
+                    }
                     let len = u32::from_ne_bytes(
                         buf[offset + 12..offset + 16]
                             .try_into()
@@ -737,8 +784,10 @@ impl IdleRepair {
     }
 }
 fn repair(dex: bool) -> io::Result<&'static str> {
-    // Idle menu budget includes spawning the repair CLI. TaskFence supplies its own deadline.
-    repair_until(dex, Instant::now() + Duration::from_millis(3000))
+    // Cold guard bootstrap can spend 3s claiming ownership and 6s starting
+    // the core. Only the idle worker gets this allowance, never TaskFence.
+    let seconds = if dex { 3 } else { 12 };
+    repair_until(dex, Instant::now() + Duration::from_secs(seconds))
 }
 fn repair_until(dex: bool, until: Instant) -> io::Result<&'static str> {
     let env = |name: &str| std::env::var(name).unwrap_or_default();
@@ -804,31 +853,14 @@ fn repair_until(dex: bool, until: Instant) -> io::Result<&'static str> {
             _ => Err(io::Error::other("watchdog repair unavailable")),
         };
     }
-    let mut stream =
-        crate::unixsock::connect_unix_socket_timeout(&socket, Some(remaining(until, 800)?))?;
-    stream.set_write_timeout(Some(remaining(until, 800)?))?;
-    stream.write_all(b"recover-idle-freezer\n")?;
-    stream.shutdown(std::net::Shutdown::Write)?;
-    let mut reply = String::new();
-    let mut buf = [0; 256];
-    while reply.len() < buf.len() {
-        stream.set_read_timeout(Some(remaining(until, 2000)?))?;
-        let n = stream.read(&mut buf[reply.len()..])?;
-        if n == 0 {
-            break;
-        }
-        reply.push_str(
-            std::str::from_utf8(&buf[reply.len()..reply.len() + n])
-                .map_err(|_| io::ErrorKind::InvalidData)?,
-        );
-    }
-    Ok(
-        if reply.starts_with("RESULT 0 OK\n") && reply.lines().last() == Some("READY") {
-            "child_started"
-        } else {
-            "child_unconfirmed"
-        },
-    )
+    let answer = crate::cgfreezer::coordinator::call_until(
+        &socket, "cgroupFreezeDaemonEnsure", &["idle-repair".into()], until,
+    )?;
+    Ok(if answer.starts_with("CGROUP_FREEZE_DAEMON_ENSURE ok=true ") {
+        "child_started"
+    } else {
+        "child_unconfirmed"
+    })
 }
 
 // Task checkpoints never retire a peer, reset the integrity pin or replay
@@ -1145,13 +1177,50 @@ mod tests {
             path: PathBuf::new(),
             key: None,
             pid: None,
-            state: json!({"status":"offline","reason":"process_exited"}),
+            state: json!({"status":"idle","reason":"not_started"}),
         };
         let data = aggregate(&[d]);
-        assert_eq!(data["rust"]["status"], "ready");
+        assert_eq!(data["rust"]["status"], "idle");
         assert_eq!(data["rust"]["components"][0]["status"], "idle");
         assert_eq!(data["rust"]["components"][0]["name"], "File broker");
         assert_eq!(data["rust"]["failures"], json!([]));
+    }
+    #[test]
+    fn lazy_guard_must_not_hide_failure_or_invent_success() {
+        let mut d = Daemon {
+            dirty: true, name: "cgfreezer", record: false, kind: "rust",
+            path: PathBuf::from("/proc/self/no-such-sb-endpoint"), key: None,
+            pid: None, state: json!({"status":"idle","reason":"not_started"}),
+        };
+        let summary = |d: &Daemon| aggregate(std::slice::from_ref(d))["rust"]["status"].clone();
+        refresh_daemon(&mut d);
+        assert_eq!(summary(&d), "idle");
+        d.state = json!({"status":"checking"});
+        assert_eq!(summary(&d), "checking");
+        d.state = json!({"status":"offline","reason":"timeout"});
+        assert_eq!(summary(&d), "offline");
+        d.dirty = true;
+        refresh_daemon(&mut d);
+        assert_eq!(summary(&d), "offline");
+        d.path = PathBuf::from("/proc/self/stat/not-a-directory");
+        d.dirty = true;
+        d.state = json!({"status":"idle","reason":"not_started"});
+        refresh_daemon(&mut d);
+        assert_eq!(summary(&d), "offline");
+        assert_eq!(d.state["reason"], "probe_failed");
+        d.path = PathBuf::from("/proc/self/no-such-sb-endpoint");
+        refresh_daemon(&mut d);
+        assert_eq!(d.state["reason"], "process_exited");
+        assert_eq!(summary(&d), "offline");
+        d.record = true;
+        d.name = "File broker";
+        d.path = PathBuf::from("/proc/self/stat/not-a-directory");
+        refresh_daemon(&mut d);
+        assert_eq!(d.state["reason"], "probe_failed");
+        d.path = PathBuf::from("/proc/self/no-such-sb-endpoint");
+        refresh_daemon(&mut d);
+        assert_eq!(d.state["reason"], "not_started");
+        assert!(!d.dirty);
     }
     #[test]
     fn refresh_missing_core_cannot_keep_green() {
@@ -1160,7 +1229,7 @@ mod tests {
             name: "RootDaemon",
             record: false,
             kind: "dex",
-            path: PathBuf::new(),
+            path: PathBuf::from("/proc/self/no-such-sb-endpoint"),
             key: Some((1, 2)),
             pid: None,
             state: json!({"status":"ready","reason":""}),
@@ -1168,6 +1237,43 @@ mod tests {
         refresh_daemon(&mut d);
         assert_eq!(d.state["status"], "offline");
         assert_eq!(d.state["reason"], "process_exited");
+    }
+    #[test]
+    #[ignore = "controlled Android integration fixture"]
+    fn lazy_console_android() {
+        let base = std::env::current_dir().unwrap().join(format!("lazy-{}",std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let dir = base.join("health");
+        fs::create_dir(&dir).unwrap();
+        std::env::set_var("SPEEDBACKUP_RUN_TMPDIR", &base);
+        std::env::set_var("SPEEDBACKUP_CGROUP_FREEZER_SOCKET", base.join("cg.sock"));
+        std::env::set_var("SPEEDBACKUP_DEX_HEALTH_SOCKET", base.join(".rd.sock"));
+        register_process("console", std::process::id()).unwrap();
+        let watch = start(&dir).unwrap();
+        let wait = |want: &str| {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                let data = snapshot(&dir, true);
+                if data["rust"]["status"] == want {
+                    eprintln!("LAZY {want} {}", data["rust"]);
+                    assert_eq!(data["rust"]["components"][0]["status"], "idle");
+                    assert_eq!(data["dex"]["status"], "checking");
+                    break;
+                }
+                assert!(Instant::now() < end, "expected {want}: {data}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait("ready");
+        assert!(!base.join("cg.sock").exists());
+        let record = base.join(".health-service-console");
+        fs::remove_file(&record).unwrap();
+        wait("offline");
+        register_process("console", std::process::id()).unwrap();
+        wait("ready");
+        drop(watch);
+        std::thread::sleep(Duration::from_millis(50));
+        fs::remove_dir_all(base).unwrap();
     }
     #[test]
     #[ignore = "controlled Android integration fixture"]
@@ -1221,6 +1327,7 @@ mod tests {
         };
         let mut rust = spawn();
         let mut dex = spawn();
+        register_process("console", std::process::id()).unwrap();
         register_process("ui_relay", rust.id()).unwrap();
         register_process("wifi_watcher", dex.id()).unwrap();
         let watch = start(&dir).unwrap();
@@ -1300,6 +1407,9 @@ mod tests {
         rust.kill().unwrap();
         rust.wait().unwrap();
         wait("rust", "ready", None);
+        fs::remove_file(base.join("rust.sock")).unwrap();
+        wait("rust", "offline", Some("cgfreezer"));
+        assert!(dir.join("core-offline").exists());
         let wrong = base.join(".health-service-webdav_daemon");
         fs::write(&wrong, format!("{} invalid-start\n", std::process::id())).unwrap();
         wait("dex", "offline", Some("WebDAV daemon"));

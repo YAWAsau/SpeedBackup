@@ -14,6 +14,15 @@ pub const APPLETS: [&str; 8] = [
 ];
 static ARGS: OnceLock<Vec<OsString>> = OnceLock::new();
 
+/// Keep the executable path in the exec target, separate from the displayed
+/// name. Never look up speednative in PATH or rebuild arguments as shell text.
+pub(crate) fn native_command(path: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    let mut command = std::process::Command::new(path);
+    command.arg0("speednative");
+    command
+}
+
 // Preserve OS argument bytes. speedscan owns its existing UTF-8 validation;
 // no argument is reconstructed through shell text or lossy conversion.
 pub fn select(mut argv: Vec<OsString>) -> Result<(String, Vec<OsString>), Vec<OsString>> {
@@ -99,6 +108,18 @@ mod tests {
             argv,
             vec![OsString::from("unixsock"), "".into(), "a b\t\nc".into()]
         );
+    }
+
+    #[test]
+    fn short_legacy_and_pinned_launchers_dispatch_identically() {
+        for applet in APPLETS {
+            for launcher in ["speednative", "/tools/speednative", "/proc/123/fd/7"] {
+                let args = vec![launcher.into(), applet.into(), "arg".into()];
+                let (name, argv) = select(args).unwrap();
+                assert_eq!(name, applet);
+                assert_eq!(argv, [OsString::from(applet), "arg".into()]);
+            }
+        }
     }
 
     #[test]

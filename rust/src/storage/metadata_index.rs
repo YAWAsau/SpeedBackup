@@ -862,19 +862,14 @@ fn upload(j: &Session, p: Policy) -> Result {
     };
     let expected = receipt_bytes(&receipt, &rel).unwrap_or("");
     ui("3", "正在確認遠端是否已儲存備份索引…")?;
-    for attempt in 0..3 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-        if j.live_file(&rel, Some(expected)).unwrap_or(false) {
-            ui("1", "備份索引已上傳，已確認遠端檔案存在且有內容")?;
-            if !p.allow_empty {
-                if timeline_session::retire_published(j, p.base).is_err() {
-                    operation_problem("timeline_remote_cleanup_failed")?;
-                }
+    if j.confirm_index_file(&rel, expected).unwrap_or(false) {
+        ui("1", "備份索引已上傳，已確認遠端檔案存在且有內容")?;
+        if !p.allow_empty {
+            if timeline_session::retire_published(j, p.base).is_err() {
+                operation_problem("timeline_remote_cleanup_failed")?;
             }
-            return Ok(());
         }
+        return Ok(());
     }
     fatal(
         j,

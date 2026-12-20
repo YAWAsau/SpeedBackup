@@ -2,6 +2,60 @@
 //! execution stays in the caller's original Shell dispatch table.
 use super::*;
 
+fn commit_choice(allowed: bool, pending: Option<(Session, String)>) -> io::Result<()> {
+    if !allowed {
+        return Err(err("遠端尚未連線，請檢查設定或點選連線狀態重新驗證。"));
+    }
+    if let Some((state, output)) = pending {
+        if !super::super::remote_health::same_remote_connection(&state.original, &output)? {
+            return Err(err("設定已變更，請重新開啟選擇"));
+        }
+        // Guarded publication checks the original contents and inode again.
+        // Never republish a ready state or bypass validation on another request.
+        state.save_text(&output)?;
+        if read(&state.path)?.0 != output {
+            return Err(err("設定已寫入但隨後變更，請重新確認"));
+        }
+    }
+    Ok(())
+}
+
+// Only the asynchronous GET /api/backup-stats may abandon this response.
+// A target change or page close cancels its client during the remote scan.
+fn reply_stats(stream: &mut UiStream, json: &str) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use speedbackup_native_rs::{poll, PollFd};
+    let mut peer = PollFd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    // POLLHUP is a full disconnect; a client half-closing its write side
+    // can still receive a response. Errors other than peer cancellation stay visible.
+    if unsafe { poll(&mut peer, 1, 0) } > 0 && peer.revents & speedbackup_native_rs::POLLHUP != 0 {
+        ui_event("stats-peer-closed", "before-reply");
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+    let result = respond_inner(stream, "200 OK", "application/json", json);
+    if let Err(e) = &result {
+        match e.kind() {
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset =>
+                ui_event("stats-peer-closed", "during-reply"),
+            _ => ui_transport_error("stats-write", &format!("kind={:?}", e.kind())),
+        }
+    }
+    result
+}
+
+#[test]
+fn stats_reply_distinguishes_closed_and_half_closed() -> io::Result<()> {
+    let (mut client, mut server) = UiStream::pair()?;
+    client.shutdown(std::net::Shutdown::Write)?;
+    reply_stats(&mut server, "{}")?;
+    let mut prefix = [0; 12];
+    client.read_exact(&mut prefix)?;
+    assert_eq!(&prefix, b"HTTP/1.1 200");
+    drop(client);
+    assert!(reply_stats(&mut server, "{}").is_err());
+    Ok(())
+}
+
 fn backup_marker(dir: &Path, name: &str) -> bool {
     fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file())
 }
@@ -1796,7 +1850,10 @@ impl Menu {
             std::env::var("SPEEDBACKUP_REMOTE_HEALTH_DIR"),
         ) {
             (Some(conf), Ok(dir)) => super::super::remote_health::snapshot(conf, Path::new(&dir)),
-            _ => serde_json::json!({"protocol":"invalid","status":"offline"}),
+            _ => serde_json::json!({
+                "protocol":"invalid", "status":"offline",
+                "eventDrivers":super::super::daemon_health::event_drivers::snapshot()
+            }),
         };
         if self.health_local && result["targetKey"].is_null() {
             result["targetKey"] = serde_json::json!(self
@@ -2175,6 +2232,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
             };
             let mut req = match req {
                 Ok(r) => r,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
                 Err(_) => {
                     let _ = respond(&mut stream, "400 Bad Request", "text/plain", "請求格式錯誤");
                     continue;
@@ -2382,6 +2440,35 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                 }
                 continue;
             }
+            if req.path == "/api/guide-settings"
+                && menu.idle_main
+                && matches!(req.method.as_str(), "GET" | "POST")
+            {
+                let result = (|| -> io::Result<String> {
+                    let path = menu.config.as_ref().ok_or_else(|| err("缺少共用配置"))?;
+                    let state = Session::new(path, false)?;
+                    let write = req.method == "POST";
+                    let output = super::super::web_settings::guide(
+                        &state.original,
+                        write.then_some(req.body.as_str()),
+                    )?;
+                    if write {
+                        state.save_text(&output)?;
+                        return Ok("{}".into());
+                    }
+                    Ok(output)
+                })();
+                match result {
+                    Ok(body) => {
+                        let _ = respond(&mut stream, "200 OK", "application/json", &body);
+                    }
+                    Err(e) => {
+                        let _ =
+                            respond(&mut stream, "400 Bad Request", "text/plain", &e.to_string());
+                    }
+                }
+                continue;
+            }
             if req.method == "GET" && req.path == "/api/settings-export" && menu.idle_main {
                 let result = (|| -> io::Result<String> {
                     let path = menu.config.as_ref().ok_or_else(|| err("缺少共用配置"))?;
@@ -2460,13 +2547,11 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                     };
                     match result {
                         Ok(body) => {
-                            let _ = respond(&mut bg_stream, "200 OK", "application/json", &body);
+                            let _ = reply_stats(&mut bg_stream, &body);
                         }
                         Err(e) => {
-                            let _ = respond(
+                            let _ = reply_stats(
                                 &mut bg_stream,
-                                "200 OK",
-                                "application/json",
                                 &serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
                             );
                         }
@@ -2502,6 +2587,9 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                 }
                 continue;
             }
+            // Request-local only. Do not invalidate the current proof before
+            // /api/choose performs its final live gate.
+            let mut pending_destination = None;
             if req.path == "/api/backup-location"
                 && menu.health
                 && (!menu.health_local
@@ -2634,6 +2722,10 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                             }
                         }
                         next_choice = Some(id.to_owned());
+                        if download && output != state.original {
+                            pending_destination = Some((state, output));
+                            return Ok(String::new());
+                        }
                     }
                     state.save_text(&output)?;
                     if read(path)?.0 != output {
@@ -2830,6 +2922,31 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                     ));
                     let _ = respond(&mut stream, "200 OK", "application/json", &data);
                 }
+                ("GET", path)
+                    if menu.idle_main
+                        && (path == "/api/schedule-history"
+                            || path.starts_with("/api/schedule-history-log?")) =>
+                {
+                    let query = path.split_once('?').map(|(_, q)| q);
+                    match super::super::schedule::history::query(query) {
+                        Ok(data) => {
+                            let _ = respond(
+                                &mut stream,
+                                "200 OK",
+                                "application/json",
+                                &data.to_string(),
+                            );
+                        }
+                        Err(_) => {
+                            let _ = respond(
+                                &mut stream,
+                                "400 Bad Request",
+                                "text/plain",
+                                "無法讀取排程紀錄",
+                            );
+                        }
+                    }
+                }
                 ("GET", "/api/schedule") if menu.idle_main => {
                     let _ = respond(
                         &mut stream,
@@ -2933,20 +3050,13 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                             .is_some_and(|v| v == "text/plain;charset=UTF-8")
                         && menu.selection(&req.body).is_some() =>
                 {
-                    if !menu.allowed(&req.body) {
-                        let _ = respond(
-                            &mut stream,
-                            "409 Conflict",
-                            "text/plain",
-                            "遠端尚未連線，請檢查設定或點選連線狀態重新驗證。",
-                        );
+                    if let Err(e) = commit_choice(menu.allowed(&req.body), pending_destination) {
+                        let _ = respond(&mut stream, "409 Conflict", "text/plain", &e.to_string());
                         continue;
                     }
                     if menu.preparing {
                         let sent = respond(&mut stream, "200 OK", "text/plain", "已取消").is_ok();
-                        if remote_prepare_cancel
-                            || (local_prepare_cancel && selection_flow::flow() == "restore")
-                        {
+                        if remote_prepare_cancel || local_prepare_cancel {
                             if sent
                                 && _console_page
                                     .as_mut()
@@ -2972,7 +3082,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                                 return Ok(130);
                             }
                         }
-                        return Ok(if local_prepare_cancel { 21 } else { 130 });
+                        return Ok(130);
                     }
                     if menu.power {
                         let send = req.body == "1";
@@ -3168,7 +3278,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                             return Ok(130);
                         }
                     }
-                    return Ok(if local_prepare_cancel { 21 } else { 130 });
+                    return Ok(130);
                 }
                 ("POST", "/api/ping") if req.body.is_empty() => {
                     last = Instant::now();
@@ -3296,6 +3406,7 @@ mod preparation_handoff_tests {
         assert_eq!(menu.foreground, BTreeSet::from(["0".into(), "1".into()]));
         let model: serde_json::Value = serde_json::from_str(&menu.json()).unwrap();
         assert_eq!(model["healthEnabled"], true);
+        assert!(model["health"]["eventDrivers"]["pidfd"]["status"].is_string());
         for choice in model["choices"].as_array().unwrap() {
             assert_eq!(choice["hidden"], false);
             assert_eq!(choice["disabled"], choice["id"] == "2");
@@ -3325,6 +3436,63 @@ mod preparation_handoff_tests {
             "Diagnostics\nHEALTH\tmode\tbackup\nCHOICE\t1\tScan\nREMOTE\tx\tconnected\n"
         )
         .is_err());
+    }
+    #[test]
+    fn changed_destination_continue_choice() {
+        let dir = std::env::temp_dir().join(format!("sb-continue-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("backup_settings.conf");
+        let menu = Menu::parse("Test\nHEALTH\tmode\tbackup\nCHOICE\t1\tBackup\nREMOTE\t1\tbackup\nCHOICE\t2\tRestore\nREMOTE\t2\tonly\n").unwrap();
+        for protocol in ["smb","webdav"] {
+            let before = format!("backup_location=remote\nremote_type={protocol}\n{protocol}_url=server\nOutput_path=/sdcard/old\n");
+            let after = before.replace("/old", "/new");
+            for id in ["1","2"] {
+                fs::write(&path, &before).unwrap();
+                let save = |status: &str, output: &str| {
+                    let health = serde_json::json!({"protocol":protocol,"status":status});
+                    commit_choice(menu.allowed_with_health(id, &health),
+                        Some((Session::new(&path, false).unwrap(), output.to_owned())))
+                };
+                assert!(save("checking", &after).is_err());
+                assert!(save("offline", &after).is_err());
+                assert!(save("ready", &after.replace("server","other")).is_err());
+                assert_eq!(fs::read_to_string(&path).unwrap(), before);
+                let stale = Session::new(&path, false).unwrap();
+                let replacement = dir.join("replacement");
+                fs::write(&replacement, &before).unwrap();
+                fs::rename(&replacement, &path).unwrap();
+                assert!(commit_choice(true, Some((stale, after.clone()))).is_err());
+                save("ready", &after).unwrap();
+                assert_eq!(fs::read_to_string(&path).unwrap(), after);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn remote_actions_require_a_current_ready_state() {
+        let menu = Menu::parse(concat!(
+            "Test\nHEALTH\tmode\tbackup\n",
+            "CHOICE\t1\tBackup\nREMOTE\t1\tbackup\n",
+            "CHOICE\t2\tRestore\nREMOTE\t2\tonly\n",
+            "CHOICE\t3\tManage\nREMOTE\t3\tbackup\n",
+            "CHOICE\t4\tConnection\nREMOTE\t4\tsetup\n",
+            "CHOICE\t5\tLocal\nREMOTE\t5\tlocal\n"
+        )).unwrap();
+        for protocol in ["smb", "webdav"] {
+            for status in ["checking", "offline", "", "ready", "checking", "ready"] {
+                let health = serde_json::json!({"protocol": protocol, "status": status});
+                for id in ["1", "2", "3"] {
+                    assert_eq!(menu.allowed_with_health(id, &health), status == "ready");
+                }
+                assert!(menu.allowed_with_health("4", &health));
+                assert!(!menu.allowed_with_health("5", &health));
+            }
+        }
+        let local = serde_json::json!({"protocol": "local", "status": "local"});
+        for id in ["1", "3", "5"] {
+            assert!(menu.allowed_with_health(id, &local));
+        }
+        assert!(!menu.allowed_with_health("2", &local));
     }
     #[test]
     fn local_keeps_backup_and_hides_remote_actions() {

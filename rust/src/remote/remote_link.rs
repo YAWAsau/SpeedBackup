@@ -321,7 +321,7 @@ pub(super) fn observe_until(
     health: &str,
     cancel: &dyn Fn() -> bool,
 ) -> io::Result<i32> {
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = crate::multicall::native_command(std::env::current_exe()?);
     if health.is_empty() {
         cmd.arg("netwatch");
     } else {

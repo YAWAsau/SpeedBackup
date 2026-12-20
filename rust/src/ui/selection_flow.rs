@@ -543,6 +543,7 @@ pub(super) fn save_confirmed(session: &Session, body: &str) -> io::Result<()> {
     }
     let layout = std::env::var("SPEEDBACKUP_PICKER_EXTRAS").unwrap_or_default();
     let (app_body, choices) = picker_choices(body, &layout)?;
+    let (app_body, manual, doc) = rescue_media::split(&app_body, &flow())?;
     let body = app_body.as_str();
     let mut complete = body.to_owned();
     if let Some(allowed) = &session.ssaid_packages {
@@ -582,7 +583,20 @@ pub(super) fn save_confirmed(session: &Session, body: &str) -> io::Result<()> {
     {
         return Err(err("缺少清冊，請重新選擇還原項目"));
     }
-    if !choices.contains(&b'1') && !selected.iter().any(|r| r.enabled) {
+    if flow() == "media" && !rescue_media::offers("media").is_empty() {
+        let mut checked = selected
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.label.clone())
+            .collect::<Vec<_>>();
+        checked.sort();
+        let mut expected = manual.clone();
+        expected.sort();
+        if checked != expected {
+            return Err(err("請先選擇恢復路徑"));
+        }
+    }
+    if manual.is_empty() && !choices.contains(&b'1') && !selected.iter().any(|r| r.enabled) {
         return Err(err("請至少選擇一個項目"));
     }
     let root = PathBuf::from(
@@ -636,8 +650,26 @@ pub(super) fn save_confirmed(session: &Session, body: &str) -> io::Result<()> {
         .mode(0o600)
         .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
         .open(&target)?;
+    let mut own_recovery = false;
     let result = (|| {
         file.write_all(receipt.as_bytes())?;
+        if !manual.is_empty() {
+            if flow() == "remote" {
+                if !receipt.is_empty() && !receipt.ends_with('\n') {
+                    file.write_all(b"\n")?
+                }
+                for name in &manual {
+                    writeln!(file, "{name}")?;
+                }
+            }
+            let sidecar = fs::File::create_new(root.join("rescue-approved"))?;
+            own_recovery = true;
+            serde_json::to_writer(sidecar, &doc)?;
+            if flow() == "media" {
+                session.unchanged()?;
+                return file.sync_all();
+            }
+        }
         file.sync_all()?;
         let extras = root.join("extras");
         let previous = if choices != [b'-'; 4] {
@@ -681,6 +713,9 @@ pub(super) fn save_confirmed(session: &Session, body: &str) -> io::Result<()> {
     })();
     if result.is_err() {
         let _ = fs::remove_file(&target);
+        if own_recovery {
+            let _ = fs::remove_file(root.join("rescue-approved"));
+        }
     }
     result
 }
@@ -1733,6 +1768,16 @@ pub(super) fn list_data(session: Option<&Session>, kind: Option<&str>) -> io::Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_refresh_drops_stale_media_with_missing_index() {
+        for json in [false, true] {
+            let next = super::merge_format("App\nMedia\nA.tar.zst\n", "App\n", "remote", json).unwrap();
+            let rows = super::parse_rows(&next, "remote").unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].enabled && rows[0].label == "App");
+        }
+    }
+
     #[test]
     fn sizes_conditional_snapshot() {
         let scanner = super::AsyncSizeScanner {

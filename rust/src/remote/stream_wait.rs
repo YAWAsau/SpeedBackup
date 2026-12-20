@@ -1,5 +1,6 @@
 //! Watch an owned job. Only its parent can reap it and obtain the real exit status.
 use super::*;
+use crate::speedscan::command_lifecycle::OwnedChild;
 
 fn number(value: &str, default: i64) -> i64 {
     value
@@ -77,7 +78,12 @@ pub(super) fn wait_exit(p: &mut PipelinePid, stamp: u64, ms: i64) -> Result<bool
         if left <= 0 {
             return Ok(false);
         }
-        wait_pipeline_exit(std::slice::from_mut(p), &mut fds, left.min(100));
+        let wait = if p.exit_fd.is_some() {
+            left
+        } else {
+            left.min(100)
+        };
+        wait_pipeline_exit(std::slice::from_mut(p), &mut fds, wait);
     }
 }
 
@@ -88,7 +94,7 @@ pub(super) fn stop(p: &mut PipelinePid, stamp: u64) -> Result<(), i32> {
             return Ok(());
         }
         // pidfd_send_signal on Android arm64. Never retry a failed pidfd signal by PID.
-        let result = match &p.exit_fd {
+        let result = match p.exit_fd.as_ref().filter(|f| !f.is_hint()) {
             Some(fd) => unsafe { syscall(424, fd.as_raw_fd(), sig, 0usize, 0u32) as i32 },
             None => unsafe { kill(p.pid, sig) },
         };
@@ -163,7 +169,11 @@ fn cancel(root: &mut PipelinePid, stamp: u64, grace: i64) -> Result<(), i32> {
     }
 }
 
-fn monitor(args: &[String], emit: fn(EmitPipelineEventArgs<'_>)) -> Result<i32, i32> {
+fn monitor(
+    args: &[String],
+    emit: fn(EmitPipelineEventArgs<'_>),
+    owned_extract: Option<&mut OwnedChild>,
+) -> Result<i32, i32> {
     let [mode, id, identity, rest @ ..] = args else {
         return Err(2);
     };
@@ -249,6 +259,12 @@ fn monitor(args: &[String], emit: fn(EmitPipelineEventArgs<'_>)) -> Result<i32, 
             } else {
                 "-"
             };
+            if owned_extract
+                .as_ref()
+                .is_some_and(|child| upload || child.id() != pid as u32)
+            {
+                return Err(2);
+            }
             let mut pids = vec![root];
             let rc = watch_rate(
                 PipelineRateWatchArgs {
@@ -265,6 +281,7 @@ fn monitor(args: &[String], emit: fn(EmitPipelineEventArgs<'_>)) -> Result<i32, 
                 &mut pids,
                 Some((stamp, upload)),
                 emit,
+                owned_extract,
             );
             if matches!(rc, 124..=126) {
                 cancel(&mut pids[0], stamp, 0)?
@@ -330,7 +347,7 @@ pub(crate) fn sweep_freezer(socket: &str, limit: &str) -> std::io::Result<()> {
         };
         if !fs::metadata(entry.path().join("exe"))
             .is_ok_and(|m| m.dev() == this.dev() && m.ino() == this.ino())
-            || worker.exit_fd.is_none()
+            || worker.exit_fd.as_ref().is_none_or(|f| f.is_hint())
         {
             failed = true;
             continue;
@@ -401,7 +418,8 @@ fn freezer_sweep_requires_exact_arguments() {
 
 // The parent holds the child unreaped until this returns, so its PID cannot
 // be recycled between the initial snapshot and cancellation.
-pub(crate) fn watch_extract(pid: u32, fatal: &str, tag: &str) -> i32 {
+pub(crate) fn watch_extract(child: &mut OwnedChild, fatal: &str, tag: &str) -> i32 {
+    let pid = child.id();
     let Ok(id) = i32::try_from(pid) else {
         return 75;
     };
@@ -425,16 +443,50 @@ pub(crate) fn watch_extract(pid: u32, fatal: &str, tag: &str) -> i32 {
         setting("SPEEDBACKUP_STREAM_PIPELINE_MIN_BPS"),
         setting("SPEEDBACKUP_STREAM_PIPELINE_RATE_WINDOW_MS"),
     ];
-    monitor(&args, |_| {}).unwrap_or_else(|rc| rc)
+    monitor(&args, |_| {}, Some(child)).unwrap_or_else(|rc| rc)
 }
 
 pub(crate) fn run(args: &[String]) -> i32 {
-    monitor(args, emit_pipeline_event).unwrap_or_else(|rc| rc)
+    monitor(args, emit_pipeline_event, None).unwrap_or_else(|rc| rc)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "android")]
+    #[test]
+    fn owned_extract_preserves_status_and_watchdog() -> std::io::Result<()> {
+        use std::process::Command;
+        let mut done = OwnedChild::spawn(Command::new("/system/bin/sh").args(["-c", "exit 7"]))?;
+        assert_eq!(watch_extract(&mut done, "-", "test"), 0);
+        assert_eq!(done.wait()?.code(), Some(7));
+        for (fatal, expected) in [("-", 124), ("/system/bin/sh", 126)] {
+            let mut child = OwnedChild::spawn(Command::new("/system/bin/sleep").arg("10"))?;
+            let pid = child.id();
+            let stamp = snapshot(pid as i32).unwrap().unwrap().0;
+            let args = [
+                "stream-job",
+                &pid.to_string(),
+                &stamp.to_string(),
+                fatal,
+                "extract",
+                "test",
+                "-",
+                "0",
+                "0",
+                "60",
+                "0",
+                "0",
+            ]
+            .map(str::to_owned);
+            let start = Instant::now();
+            assert_eq!(monitor(&args, |_| {}, Some(&mut child)), Ok(expected));
+            assert!(start.elapsed() < Duration::from_secs(5));
+            child.wait()?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn auto_idle_only_with_webdav_log() {
         assert_eq!(idle_limit("auto", "900", "-"), 0);

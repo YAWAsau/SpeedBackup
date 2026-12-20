@@ -114,7 +114,7 @@ fn selected_ssaid_rows(list: &str, generated: &str) -> io::Result<String> {
     }
     Ok(out)
 }
-fn payload(name: &str) -> bool {
+pub(super) fn payload(name: &str) -> bool {
     let exact = selection_rows(&format!("{name}\n"), "media")
         .is_ok_and(|r| r.len() == 1 && r[0].enabled && r[0].label == name);
     exact
@@ -232,6 +232,12 @@ fn remote_catalog(listing: &str, fallback: Option<&str>, media: &str) -> io::Res
                 continue;
             }
             _ => {}
+        }
+        // Directory names must never synthesize media selections or reserved actions.
+        if super::super::restore_item::remote_item_kind(name)
+            != super::super::restore_item::RemoteItemKind::App
+        {
+            continue;
         }
         if fallback.is_none() || payload_apps.contains(name) {
             let parsed = selection_rows(&format!("{name}\n"), "remote")?;
@@ -528,17 +534,18 @@ pub(crate) fn build_remote_catalog(
     media: &str,
     keys: &str,
     dest: &str,
-) -> io::Result<()> {
+) -> io::Result<bool> {
+    let mut omitted_media = false;
     let mut inputs = vec![input(list)?];
     let filtered = if media == "-" {
         String::new()
     } else {
         inputs.push(input(media)?);
         let source = &inputs[1].1;
-        if keys.lines().all(str::is_empty) && source.lines().any(payload) {
-            return Err(err("media index unavailable"));
-        }
-        media_plan(keys, source, None)?
+        // Only indexed payloads may enter the selection, even with a saved Media marker.
+        let matched = media_plan(keys, source, None)?;
+        omitted_media = matched.is_empty() && source.lines().any(payload);
+        matched
     };
     let extra = if fallback == "-" {
         None
@@ -547,5 +554,6 @@ pub(crate) fn build_remote_catalog(
         inputs.last().map(|item| item.1.as_str())
     };
     let result = remote_catalog(&inputs[0].1, extra, &filtered)?;
-    publish(dest, &result, &inputs)
+    publish(dest, &result, &inputs)?;
+    Ok(omitted_media)
 }

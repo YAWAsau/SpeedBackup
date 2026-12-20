@@ -55,11 +55,30 @@ class BootstrapLeaseTest(unittest.TestCase):
                         dex.index('if(desktopRequest && desktopOrigin)'))
         self.assertIn('call(atm,"startActivityAsUser"', dex)
 
+    def test_parallel_origin_preserves_the_desktop_snapshot(self):
+        console = (ROOT/'rust/src/ui/web_console.rs').read_text(encoding='utf8')
+        dex = (ROOT/'dex/app/src/main/java/com/xayah/dex/AppListReturn.java').read_text(encoding='utf8')
+        setup = console[console.index('let standby =', console.index('let direct = desktop_requested()')):console.index('let metadata_ms = clock.elapsed()')]
+        self.assertIn('if direct {', setup)
+        self.assertNotIn('ro.build.version.sdk', setup)
+        self.assertLess(setup.index('"--origin-standby"'), setup.index('"--desktop-parallel"'))
+        self.assertIn('"--desktop"', setup)
+        branch = dex[dex.index('if(parallelOrigin){'):dex.index('} else ensureOrigin(name,owner,identity,expected);')]
+        for check in ('ownLauncher(expected)', 'expected.id', 'expected.user', 'expected.display',
+                      'expected.base', 'expected.top', 'ORIGIN_READY', 'originCommand(name,identity,"PROBE")'):
+            self.assertIn(check, branch)
+        owner = dex[dex.index('void originServer('):dex.index('System.out.println("ORIGIN_READY")')]
+        for check in ('original.token==null', 'checkAncestor(owner,original)', 'origin changed before capture',
+                      'UiSocketLabel.bind(name,original.user)'):
+            self.assertIn(check, owner)
+        self.assertLess(console.index('prepared.activate_origin(server)'), console.index('prepared.view_access(true)'))
+
     def test_navigation_keys_share_the_visible_parent(self):
         menu = (JAVA/'NativeMenuPage.kt').read_text(encoding='utf8')
         editor = (JAVA/'NativeEditorPage.kt').read_text(encoding='utf8')
         history = (JAVA/'NativeBackHistory.kt').read_text(encoding='utf8')
-        self.assertIn('if(panel==1 || menu.getJSONArray("info").length()==0)group else ""', menu)
+        self.assertIn('private fun routeGroup()=group', menu)
+        self.assertNotIn('routeGroup()=if(panel', menu)
         self.assertIn('val documentRoot=routeGroup().isEmpty()', menu)
         self.assertIn('panel==2->1', menu)
         for line in menu.splitlines():

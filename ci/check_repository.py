@@ -12,14 +12,12 @@ import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
-from check_copy_routes import check as check_copy_routes
 from check_dex_apk import verify_dex_signer
-from runtime_hashes import MANIFEST, REQUIRED_TOOLS, parse_manifest, verify_apk, verify_files
+from runtime_hashes import MANIFEST, REQUIRED_TOOLS, parse_manifest, verify_apk, verify_files, verify_runtime_layout
 
 ROOT = Path(__file__).resolve().parent.parent
 TEXT_SUFFIXES = {'.sh', '.rs', '.java', '.kt', '.kts', '.ps1', '.toml', '.yml', '.yaml'}
-# Imported source/test fixtures retain upstream encodings and shell dialects.
-UPSTREAM_PREFIXES = ('rust/vendor/', 'tar/upstream/', 'zstd/upstream/', 'smb/baseline-overlay/')
+WRAPPERS = ("dex", "webview")
 
 
 def require(condition, message):
@@ -36,9 +34,6 @@ def git(*args):
 
 
 def verify_runtime(directory):
-    require(not (directory / 'jq').exists(), 'Retired runtime tool must be removed: tools/jq')
-    for obsolete in ("cmd", "tools.sh"):
-        require(not (directory / obsolete).exists(), f"Retired runtime tool: {obsolete}")
     entries = parse_manifest(MANIFEST.read_bytes())
     verify_files(directory, entries)
     host = json.loads((ROOT / 'webview/embedded/metadata.json').read_text(encoding='utf-8'))
@@ -67,8 +62,15 @@ def check_diagnostic_capabilities():
 
 
 def check_device_keys():
-    source = (ROOT / 'dex/app/src/main/java/com/xayah/dex/DeviceModelDb.java').read_text(encoding='utf-8')
-    keys = re.findall(r'put\(m,\s*"([^"]+)"', source)
+    source = (ROOT / 'rust/src/android/device_model_db.rs').read_text(encoding='utf-8')
+    keys = []
+    for table, count in [('MODELS', 4427), ('EXTRA', 152)]:
+        body = source.split('static ' + table + ':', 1)[1].split('];', 1)[0]
+        rows = re.findall(r'^    \("([A-Z0-9]+)", "([^"]+)", ', body, re.M)
+        require(len(rows) == count and rows == sorted(rows), f'Bad {table} length or order')
+        for key, original in rows:
+            require(key == re.sub(r'[^A-Z0-9]', '', original.upper()), f'Bad model key {original}')
+            keys.append(key)
     normalized = [re.sub(r'[^A-Z0-9]', '', key.strip().upper()) for key in keys]
     require(bool(keys) and all(normalized), 'Empty device model keys')
     require(len(normalized) == len(set(normalized)), 'Duplicate normalized device model key')
@@ -78,8 +80,8 @@ def check_device_keys():
 def check_freezer_capabilities():
     native = (ROOT / 'rust/src/bin/cgfreezer.rs').read_text(encoding='utf-8')
     declared = set(re.search(r'const CAPS: &str = "([^"]+)"', native).group(1).split(','))
-    shell = (ROOT / 'rust/src/runtime/controller.rs').read_text(encoding='utf-8')
-    required = set(re.search(r'^const REQUIRED_FREEZE:\s*&str\s*=\s*"([^"]+)"', shell, re.M).group(1).split())
+    controller = (ROOT / 'rust/src/runtime/controller.rs').read_text(encoding='utf-8')
+    required = set(re.search(r'^const REQUIRED_FREEZE:\s*&str\s*=\s*"([^"]+)"', controller, re.M).group(1).split())
     # Every added native token must be consciously classified as a startup
     # requirement or as an optional diagnostic/legacy interface.
     optional = set('backend-probe binder-freeze binder-info cgroup-v1-freezer cgroup-v2-events check-root '
@@ -144,7 +146,8 @@ def check_versions():
         require(key not in values, f'Duplicate version key: {key}')
         require(re.fullmatch(r'v[1-9][0-9]{2,3}', value), f'Invalid version: {key}={value}')
         values[key] = value
-    required = {'build', 'script', 'dex', 'cgfreezer', 'eventwait', 'filewatch',
+    values.pop('script', None)  # Optional in legacy version files.
+    required = {'build', 'dex', 'cgfreezer', 'eventwait', 'filewatch',
                 'netwatch', 'procwait', 'speedscan', 'uidexec', 'unixsock'}
     require(required == values.keys(), 'Missing or unknown component version keys')
     require((ROOT / 'VERSION').read_text().strip() == values['build'], 'VERSION differs from build')
@@ -179,30 +182,50 @@ def check_versions():
     print('Versions: centralized component metadata checked')
 
 
-def check(shells=False):
+def check_miuix_versions():
+    # Legacy vectors intentionally stay pinned, but must not downgrade the patched core.
+    pins = json.loads((ROOT / 'webview/third_party/upstream.json').read_text(encoding='utf-8'))['Miuix']
+    entries = json.loads((ROOT / 'third_party/licenses/resolved.json').read_text(encoding='utf-8'))['entries']
+    required = {'miuix-core-android', 'miuix-nav-android', 'miuix-ui-android',
+                'miuix-preference-android', 'miuix-icons-android'}
+    for entry in entries:
+        if not entry['id'].startswith('top.yukonga.miuix.kmp:'):
+            continue
+        _, artifact, version = entry['id'].split(':')
+        expected = pins['legacy_icons_version'] if artifact in ('miuix-icons', 'miuix-icons-android') else pins['version']
+        require(version == expected, f'Unexpected Miuix dependency: {artifact} {version}, expected {expected}')
+        required.discard(artifact)
+    require(not required, f'Missing resolved Miuix dependencies: {sorted(required)}')
+
+
+def check(gradle_wrappers=False):
     subprocess.run([sys.executable, '-X', 'utf8', str(ROOT / 'tests/native_language_test.py')], check=True)
     subprocess.run([sys.executable, str(ROOT / 'ci/generate_opencc_phrases.py'), '--check'], check=True)
+    subprocess.run([sys.executable, '-X', 'utf8', str(ROOT / 'ci/sync_i18n.py'), '--check'], check=True)
     subprocess.run([sys.executable, str(ROOT / "ci/check_whitespace.py"), "--repository"], check=True)
     names = git('ls-files', '-z').decode('utf-8').rstrip('\0').split('\0')
     deleted = set(git('ls-files', '--deleted', '-z').decode('utf-8').rstrip('\0').split('\0'))
     names = [name for name in names if name not in deleted]
     for name in ['tools/soc.json',
                  'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/src/main.rs', 'rust/build.ps1',
-                 'dex/build_dex.ps1', 'dex/gradlew', 'dex/gradlew.bat',
-                 'dex/gradle/wrapper/gradle-wrapper.jar', 'dex/gradle/wrapper/gradle-wrapper.properties']:
+                 'dex/build_dex.ps1']:
         require((ROOT / name).is_file(), f'Missing required file: {name}')
+    for project in WRAPPERS:
+        for script in ('gradlew', 'gradlew.bat'):
+            require((ROOT / project / script).is_file(), f'Missing {project}/{script}')
     for name in names:
-        if name.startswith(UPSTREAM_PREFIXES):
+        if name.startswith('rust/vendor/'):
             continue
         path = ROOT / name
-        if path.suffix not in TEXT_SUFFIXES and name != 'dex/gradlew':
+        if path.suffix not in TEXT_SUFFIXES and name not in ('dex/gradlew', 'webview/gradlew'):
             continue
         data = path.read_bytes()
         require(not data.startswith(b'\xef\xbb\xbf'), f'Unexpected UTF-8 BOM: {name}')
         require(b'\r' not in data, f'Expected LF line endings: {name}')
         data.decode('utf-8')
     check_soc_data()
-    check_copy_routes(ROOT)
+    check_miuix_versions()
+    verify_runtime_layout(ROOT)
     cargo = tomllib.loads((ROOT / 'rust/Cargo.toml').read_text(encoding='utf-8'))
     lock = tomllib.loads((ROOT / 'rust/Cargo.lock').read_text(encoding='utf-8'))
     packages = lock['package']
@@ -217,22 +240,19 @@ def check(shells=False):
             require((vendor / '.cargo-checksum.json').is_file(), f"Missing vendored crate: {package['name']}")
             meta = tomllib.loads((vendor / 'Cargo.toml').read_text(encoding='utf-8'))
             require(meta['package']['version'] == package['version'], f"Vendored crate version differs: {package['name']}")
-    with zipfile.ZipFile(ROOT / 'dex/gradle/wrapper/gradle-wrapper.jar') as wrapper:
-        require(wrapper.testzip() is None, 'Corrupt Gradle wrapper JAR')
-        require('org/gradle/wrapper/GradleWrapperMain.class' in wrapper.namelist(), 'Missing wrapper entry point')
-    wrapper_props = (ROOT / 'dex/gradle/wrapper/gradle-wrapper.properties').read_text(encoding='utf-8')
-    require(re.search(r'(?m)^distributionSha256Sum=[0-9a-f]{64}$', wrapper_props),
-            'Gradle distribution SHA256 must be pinned')
+    for project in WRAPPERS:
+        with zipfile.ZipFile(ROOT / project / 'gradle/wrapper/gradle-wrapper.jar') as wrapper:
+            require(wrapper.testzip() is None, 'Corrupt Gradle wrapper JAR')
+            require('org/gradle/wrapper/GradleWrapperMain.class' in wrapper.namelist(), 'Missing wrapper entry point')
+        wrapper_props = (ROOT / project / 'gradle/wrapper/gradle-wrapper.properties').read_text(encoding='utf-8')
+        require(re.search(r'(?m)^distributionSha256Sum=[0-9a-f]{64}$', wrapper_props),
+                'Gradle distribution SHA256 must be pinned')
     verify_runtime(ROOT / 'tools')
     subprocess.run([sys.executable, str(ROOT / 'ci/test_runtime_hashes.py')], check=True)
     check_versions()
-    if shells:
-        for shell in ('bash', 'mksh'):
-            require(shutil.which(shell), f'{shell} is not installed')
-            for name in names:
-                if not name.startswith(UPSTREAM_PREFIXES) and (name.endswith('.sh') or name == 'dex/gradlew'):
-                    subprocess.run([shell, '-n', str(ROOT / name)], cwd=ROOT, check=True)
-        print('Shell syntax: Bash and mksh passed (scripts not executed)')
+    if gradle_wrappers:
+        for project in WRAPPERS:
+            subprocess.run(['sh', '-n', str(ROOT / project / 'gradlew')], cwd=ROOT, check=True)
     subprocess.run([sys.executable, str(ROOT / 'ci/generate_licenses.py'), '--check'], check=True)
     print('Repository checks passed')
 
@@ -288,10 +308,12 @@ def package():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['check', 'package'])
-    parser.add_argument('--shells', action='store_true')
+    parser.add_argument('--gradle-wrappers', action='store_true')
+    # Accept the old CI switch during upgrades.
+    parser.add_argument('--shells', dest='gradle_wrappers', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
-        check(args.shells) if args.command == 'check' else package()
+        check(args.gradle_wrappers) if args.command == 'check' else package()
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:
         print(f'CI ERROR: {exc}', file=sys.stderr)
         sys.exit(1)

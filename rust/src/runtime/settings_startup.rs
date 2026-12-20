@@ -9,12 +9,12 @@ fn default_value(key: &str) -> &'static str {
     }
     match key {
         "Backup_Mode" | "backup_messages" | "backup_calllogs" => "1",
+        "display_control_mode" => "power",
         "restore_allow_low_target_sdk"
         | "recovery_mode"
         | "media_recovery"
         | "restore_messages"
         | "restore_calllogs"
-        | "setDisplayPowerMode"
         | "backup_media"
         | "Background_apps_ignore"
         | "blacklist_mode" => "0",
@@ -34,7 +34,6 @@ fn normalize(key: &str, value: String) -> String {
             | "pc_auto_shutdown"
             | "notification_enable"
             | "Shell_LANG"
-            | "setDisplayPowerMode"
             | "Backup_Mode"
             | "backup_media"
             | "backup_messages"
@@ -53,6 +52,13 @@ fn normalize(key: &str, value: String) -> String {
             "false" | "False" | "FALSE" => return "0".into(),
             _ => (),
         }
+    }
+    if key == "display_control_mode" {
+        return if value == "volume" {
+            value
+        } else {
+            "power".into()
+        };
     }
     value
 }

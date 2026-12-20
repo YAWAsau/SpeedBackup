@@ -98,6 +98,56 @@ fn rule(root: &Path, id: &str) -> Result<Rule, i32> {
     }
     Rule::parse(&read(&dir.join("rule")).map_err(|_| INVALID)?).ok_or(INVALID)
 }
+// Reuse exactly the same charging source and threshold as prepare-run.
+pub(super) fn retry_power(line: &str) -> bool {
+    let Some(rule) = Rule::parse(line) else {
+        return false;
+    };
+    if let Some(state) =
+        super::super::run_scope::schedule_socket().and_then(|p| battery(p.to_str()?).ok())
+    {
+        return rule.check_power(&state).is_ok();
+    }
+    let Ok(charging) = android("/system/bin/dumpsys", &["deviceidle", "get", "charging"]) else {
+        return false;
+    };
+    let Ok(data) = android("/system/bin/dumpsys", &["battery"]) else {
+        return false;
+    };
+    let dump = String::from_utf8_lossy(&data);
+    let Some(level) = battery_percent(&dump) else {
+        return false;
+    };
+    rule.check_power(&format!(
+        "{}\t{}",
+        level,
+        String::from_utf8_lossy(&charging).trim()
+    ))
+    .is_ok()
+}
+fn battery_percent(dump: &str) -> Option<u64> {
+    let field = |key: &str| {
+        dump.lines()
+            .filter_map(|s| s.trim().split_once(':'))
+            .find(|(name, _)| *name == key)?
+            .1
+            .trim()
+            .parse::<u32>()
+            .ok()
+    };
+    let level = field("level")?;
+    let scale = field("scale")?;
+    if scale == 0 || level > scale {
+        return None;
+    }
+    Some(u64::from(level) * 100 / u64::from(scale))
+}
+#[test]
+fn retry_battery_percent() {
+    assert_eq!(battery_percent("level: 400\nscale: 1000"), Some(40));
+    assert_eq!(battery_percent("level: 1\nscale: 0"), None);
+    assert_eq!(battery_percent("level: 101\nscale: 100"), None);
+}
 fn battery(socket: &str) -> Result<String, i32> {
     let reply = Client { socket }
         .args("hiddenapi", "backupBatteryState", &[])

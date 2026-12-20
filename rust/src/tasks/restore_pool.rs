@@ -348,7 +348,7 @@ impl Pool {
                     "2",
                     &backup::display::elapsed(
                         &format!(
-                            "{}{}",
+                            "{} {}",
                             row.label,
                             if ok {
                                 tr("恢復")

@@ -404,7 +404,7 @@ fn deploy(args: &[String]) -> Result<i32> {
                     .mode(0o600)
                     .custom_flags(O_NOFOLLOW_NATIVE)
                     .open(root.join("schedule/upgrade.log"))?;
-                let mut cmd = Command::new(&entry);
+                let mut cmd = crate::multicall::native_command(&entry);
                 cmd.args(["speedscan", "schedule", "upgrade"])
                     .stdout(log.try_clone()?)
                     .stderr(log);
@@ -476,7 +476,7 @@ fn deploy(args: &[String]) -> Result<i32> {
     drop(stage);
     // Always reopen the published image under the lease. The original
     // staging executable may still refer to a detached app mount.
-    let status = Command::new(&entry)
+    let status = crate::multicall::native_command(&entry)
         .args(["speedscan", "console-start"])
         .arg(&entry)
         .args([imported, legacy])
@@ -517,6 +517,11 @@ fn update(args: &[String]) -> Result<i32> {
         Err(e) if e.raw_os_error() == Some(38) => None,
         Err(e) => return Err(e),
     };
+    let mut compat = if pin.is_none() {
+        speedbackup_native_rs::ExitEvent::open(owner)
+    } else {
+        None
+    };
     let legacy = if pin.is_none() {
         Some(speedbackup_native_rs::wait_pid_identity(owner)?)
     } else {
@@ -533,7 +538,7 @@ fn update(args: &[String]) -> Result<i32> {
     let old_pid = pid
         .parse::<u32>()
         .map_err(|_| io::ErrorKind::InvalidInput)?;
-    let exit = crate::speedscan::command_lifecycle::ExitWait::new(old_pid);
+    let mut exit = crate::speedscan::command_lifecycle::ExitWait::new(old_pid);
     while Path::new("/proc").join(old_pid.to_string()).try_exists()? {
         check(Instant::now() < end)?;
         if let Some(fd) = exit.fd() {
@@ -551,6 +556,12 @@ fn update(args: &[String]) -> Result<i32> {
                 continue;
             }
             check(rc > 0 && p.revents & (POLLIN | speedbackup_native_rs::POLLHUP) != 0)?;
+            // A leader hangup cannot release the update lock. Recheck /proc until
+            // the process is gone, with the same deadline even on delayed reap.
+            if matches!(&exit, crate::speedscan::command_lifecycle::ExitWait::Native(Some(f)) if f.is_hint()) {
+                exit=crate::speedscan::command_lifecycle::ExitWait::Native(None);
+                continue;
+            }
             break;
         }
         crate::speedscan::command_lifecycle::wait_activity(
@@ -604,14 +615,26 @@ fn update(args: &[String]) -> Result<i32> {
             revents: 0,
         },
         PollFd {
-            fd: pin.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            fd: pin
+                .as_ref()
+                .map(AsRawFd::as_raw_fd)
+                .or_else(|| compat.as_ref().map(AsRawFd::as_raw_fd))
+                .unwrap_or(-1),
             events: POLLIN,
             revents: 0,
         },
     ];
     loop {
-        let n = unsafe { poll(fds.as_mut_ptr(), 2, 30000) };
+        let n = unsafe { poll(fds.as_mut_ptr(), 2, if fds[1].fd >= 0 { -1 } else { 30000 }) };
         if n > 0 {
+            if fds[0].revents == 0
+                && compat.is_some()
+                && legacy.is_some_and(|start| still_owner(owner, start))
+            {
+                compat = None;
+                fds[1].fd = -1;
+                continue;
+            }
             break;
         }
         if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {

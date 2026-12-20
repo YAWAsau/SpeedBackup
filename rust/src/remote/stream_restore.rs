@@ -33,6 +33,9 @@ fn loose(j: &Session, base: &str, selected: &[String], dest: &Path, listing: &st
         let Some((label, key)) = target(item)? else {
             continue;
         };
+        if label == "Media" && j.restore_docs.rescue.get().is_some() {
+            continue;
+        }
         let rel = format!("{label}/{JSON}");
         if !files.contains(rel.as_str()) {
             if label == "Media" {
@@ -171,6 +174,11 @@ pub(super) fn prepare(
     let source = selection_source(Path::new(root), ix.j.tmp, selected).inspect_err(|_| {
         let _ = ui("0", "找不到有效的恢復清單，請重新列出遠端備份並選擇項目");
     })?;
+    if confirmed {
+        if let Some(doc) = applist_web::rescue_media::load(ix.j.tmp, &source)? {
+            ix.j.restore_docs.rescue.set(doc).map_err(|_| invalid())?;
+        }
+    }
     let source = text(&source)?;
     if !confirmed {
         if !applist_web::has_icon_map(Path::new(source)) {

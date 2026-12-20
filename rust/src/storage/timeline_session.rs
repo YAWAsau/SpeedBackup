@@ -569,7 +569,7 @@ fn restore(j: &Session, d: &Dex, args: &[String]) -> Result {
     };
     let n = rows.len();
     let skipped = unmatched + unselected;
-    log(&format!("TIMELINE_RESTORE_PLAN mode={mode} planned={n} unmatched={unmatched} unselected={unselected}"))?;
+    log(&format!("TIMELINE_RESTORE_PLAN mode={mode} planned={n} unmatched={unmatched} unselected={unselected} availableSelectors={}", identifiers(&accounts).count()))?;
     if unselected > 0 {
         note(
             "3",
@@ -1057,6 +1057,10 @@ mod tests {
         let sources = format!("{a}\tA\n{b}\tB\n");
         let p = plan("match", "", "", &sources, &a, "")?;
         assert_eq!((p.rows.len(), p.unmatched), (1, 1));
+        for available in ["", b.as_str()] {
+            let skipped = plan("match", "", "", &a, available, "")?;
+            assert!(skipped.rows.is_empty() && skipped.unmatched == 1);
+        }
         assert!(plan("match", "", "", &sources, &format!("{a}\n{a}"), "").is_err());
         assert!(plan("match", "", "", &format!("{a}\n{a}"), &sources, "").is_err());
         assert!(plan("merge", &a, &format!("{a},{b}"), &sources, &a, &a).is_ok());

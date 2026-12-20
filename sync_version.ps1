@@ -47,4 +47,4 @@ foreach ($entry in $pending.GetEnumerator()) {
         [IO.File]::WriteAllText($path, $wanted, $utf8)
     }
 }
-Write-Host "Build: $release; script: $($versions['script']); Dex: $($versions['dex']) (APK code $apkCode; Cargo $cargoVersion)"
+Write-Host "Build: $release; Dex: $($versions['dex']) (APK code $apkCode; Cargo $cargoVersion)"

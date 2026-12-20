@@ -34,7 +34,7 @@
      }
  
 -    else -> "-${getGitHashShort()}-SNAPSHOT"
-+    else -> "-25f832f-sb3-SNAPSHOT"
++    else -> "-797f6c2-sb5-SNAPSHOT"
  }
  
  group = BuildConfig.LIBRARY_ID

@@ -27,6 +27,39 @@ fn index(j: &Session, remote: bool, dir: &str, kind: &str) -> Result<String> {
     }
     Ok(name.to_owned())
 }
+fn communication_listing(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    raw.lines()
+        .filter(|name| {
+            KINDS
+                .iter()
+                .any(|kind| restore_helpers::parse_telephony_gen(kind, name).is_some())
+                && seen.insert(*name)
+        })
+        .map(|name| format!("communications/{name}"))
+        .collect()
+}
+fn retired<'a>(kind: &str, current: &str, list: &'a [String]) -> Option<Vec<&'a str>> {
+    restore_helpers::parse_telephony_gen(kind, current)?;
+    if !list
+        .iter()
+        .any(|p| p.strip_prefix("communications/") == Some(current))
+    {
+        return None;
+    }
+    Some(restore_helpers::prune_generations(kind, current, list))
+}
+// A concurrent cleanup can already have removed this file. Other failures
+// must remain visible without preventing cleanup of independent files.
+fn local_removal(result: io::Result<()>, failed: &mut bool) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            *failed |= e.kind() != io::ErrorKind::NotFound;
+            false
+        }
+    }
+}
 pub(super) fn retention(
     j: &Session,
     remote: bool,
@@ -35,18 +68,59 @@ pub(super) fn retention(
     messages: &str,
     calls: &str,
 ) -> Result {
+    if scope == "backup" && !enabled(messages) && !enabled(calls) {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    system_overlay("comms", "檢查舊通訊備份");
+    let result = prune_communications(j, remote, dir, scope, messages, calls);
+    let removed = result.as_ref().map_or(0, |n| *n);
+    system_overlay(
+        "comms",
+        match result {
+            Ok(0) => "通訊備份檢查完成",
+            Ok(_) => "舊通訊備份清理完成",
+            Err(_) => "舊通訊備份清理未完成",
+        },
+    );
+    log(&format!(
+        "COMMUNICATIONS_RETENTION_DONE confirmedRemoved={} failed={} elapsedMs={}",
+        if result.is_ok() {
+            removed.to_string()
+        } else {
+            "unknown".into()
+        },
+        result.is_err(),
+        started.elapsed().as_millis()
+    ))?;
+    result.map(|_| ())
+}
+fn prune_communications(
+    j: &Session,
+    remote: bool,
+    dir: &str,
+    scope: &str,
+    messages: &str,
+    calls: &str,
+) -> Result<usize> {
     let folder = Path::new(dir);
+    let mut leaf = String::new();
+    let mut endpoint = String::new();
     let (base, list) = if remote {
-        let remote_dir = backup_directory()?;
-        if !matches!(j.protocol.as_str(), "smb" | "webdav") || !safe_relative(&remote_dir) {
+        leaf = backup_directory()?;
+        if !matches!(j.protocol.as_str(), "smb" | "webdav")
+            || !safe_relative(&leaf)
+            || leaf.contains('/')
+            || (!j.dir.is_empty() && j.dir != leaf)
+        {
             return Err(invalid());
         }
-        let path = j.root.join("files");
-        j.list(&remote_dir, &path)?;
-        (
-            format!("{}/communications", remote_dir),
-            read(&path)?.lines().map(str::to_owned).collect::<Vec<_>>(),
-        )
+        endpoint = base_url()?;
+        let base = format!("{leaf}/communications");
+        let path = j.root.join("communications.files");
+        j.list_kind(&base, &path, "retention")?;
+        let names = read(&path)?;
+        (base, communication_listing(&names))
     } else {
         if !folder.symlink_metadata()?.is_dir() {
             return Err(invalid());
@@ -63,51 +137,93 @@ pub(super) fn retention(
         (dir.to_owned(), rows)
     };
     let mut failed = false;
+    let mut removed = 0;
     for kind in KINDS {
         if scope == "backup" && !chosen(kind, messages, calls) {
             continue;
         }
+        // At most two generations can never produce a deletion.
+        if list
+            .iter()
+            .filter(|name| {
+                name.strip_prefix("communications/")
+                    .is_some_and(|n| restore_helpers::parse_telephony_gen(kind, n).is_some())
+            })
+            .nth(2)
+            .is_none()
+        {
+            continue;
+        }
         let Ok(current) = index(j, remote, &base, kind) else {
+            log("COMMUNICATIONS_RETENTION_SKIP reason=pointer_unreadable")?;
+            failed = true;
             continue;
         };
-        if restore_helpers::parse_telephony_gen(kind, &current).is_none() {
+        let Some(stale) = retired(kind, &current, &list) else {
+            log("COMMUNICATIONS_RETENTION_SKIP reason=current_missing")?;
+            failed = true;
+            continue;
+        };
+        if stale.is_empty() {
             continue;
         }
-        let drop = restore_helpers::prune_generations(kind, &current, &list);
-        if drop.is_empty() {
-            continue;
-        }
-        // Re-read before deletion. A concurrent pointer change invalidates this plan.
-        match index(j, remote, &base, kind) {
-            Ok(latest) if latest == current => (),
-            Ok(_) => {
-                log("COMMUNICATIONS_RETENTION_SKIP reason=pointer_changed")?;
-                failed = true;
-                continue;
+        let label = if kind == "calls" {
+            "清理舊通話紀錄備份"
+        } else {
+            "清理舊簡訊與多媒體訊息備份"
+        };
+        let mut done = 0;
+        for batch in stale.chunks(32) {
+            system_overlay("comms", &format!("{label} ({done}/{})", stale.len()));
+            // Keep both rails: a pinned target and a second read of the current
+            // pointer before deleting any generation. Recheck for each batch.
+            if remote
+                && (!startup::running()? || backup_directory()? != leaf || base_url()? != endpoint)
+            {
+                return Err(invalid());
             }
-            Err(_) => {
-                log("COMMUNICATIONS_RETENTION_SKIP reason=pointer_unreadable")?;
-                failed = true;
-                continue;
+            match index(j, remote, &base, kind) {
+                Ok(latest) if latest == current => (),
+                Ok(_) => {
+                    log("COMMUNICATIONS_RETENTION_SKIP reason=pointer_changed")?;
+                    failed = true;
+                    break;
+                }
+                Err(_) => {
+                    log("COMMUNICATIONS_RETENTION_SKIP reason=pointer_unreadable")?;
+                    failed = true;
+                    break;
+                }
             }
-        }
-        for rel in drop {
-            if remote {
-                if !j.delete(rel, false)? {
-                    failed = true
+            let step = if remote && j.protocol == "smb" { 32 } else { 1 };
+            for group in batch.chunks(step) {
+                if remote {
+                    if !startup::running()?
+                        || base_url()? != endpoint
+                        || backup_directory()? != leaf
+                        || !j.delete_at(&leaf, group, false)?
+                    {
+                        log(&format!("COMMUNICATIONS_RETENTION_STOP kind={kind} removed={done} reason=delete_unconfirmed"))?;
+                        return Err(error("communications retention failed"));
+                    }
+                } else {
+                    let name = group[0]
+                        .strip_prefix("communications/")
+                        .ok_or_else(invalid)?;
+                    if !local_removal(fs::remove_file(folder.join(name)), &mut failed) {
+                        continue;
+                    }
                 }
-            } else {
-                let name = rel.strip_prefix("communications/").ok_or_else(invalid)?;
-                if fs::remove_file(folder.join(name)).is_err() {
-                    failed = true
-                }
+                done += group.len();
+                removed += group.len();
+                system_overlay("comms", &format!("{label} ({done}/{})", stale.len()));
             }
         }
     }
     if failed {
         return Err(error("communications retention failed"));
     }
-    Ok(())
+    Ok(removed)
 }
 fn save_local(folder: &Path, kind: &str, name: &str) -> Result {
     fs::create_dir_all(folder)?;
@@ -413,27 +529,35 @@ fn save_wifi(j: &Session, dir: &str, exe: &str, base: &str, timeout: &str) -> Re
     ui("", "備份wifi密碼")?;
     system_overlay("wifi", "Wi-Fi 設定");
     let stage = j.root.join("wifi.json");
-    let mut command = Command::new(exe);
-    command
-        .arg(base)
-        .arg("com.xayah.dex.NetworkUtil")
-        .arg("saveValidatedNetworks")
-        .arg(&stage)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    child::parent_guard(&mut command);
-    let mut proc = child::OwnedChild::spawn(&mut command)?;
-    crate::speedscan::process_helpers::protect_worker(proc.id(), "app_process_oneshot_wifi");
     let secs = timeout.parse::<u32>().unwrap_or(20);
-    let rc = match child::wait_checked(&mut proc, Duration::from_secs(secs.into()), || Ok(())) {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-            let _ = proc.kill();
-            let _ = proc.wait();
-            124
+    let hot = stage.to_str().and_then(|p| {
+        crate::speedscan::applist_web::snapshot("wifi-save", p, 4096, secs.into())
+    });
+    let rc = if let Some(reply) = hot {
+        if reply?.trim() != "OK" { return Err(invalid()); }
+        0
+    } else {
+        let mut command = Command::new(exe);
+        command
+            .arg(base)
+            .arg("com.xayah.dex.NetworkUtil")
+            .arg("saveValidatedNetworks")
+            .arg(&stage)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        child::parent_guard(&mut command);
+        let mut proc = child::OwnedChild::spawn(&mut command)?;
+        crate::speedscan::process_helpers::protect_worker(proc.id(), "app_process_oneshot_wifi");
+        match child::wait_checked(&mut proc, Duration::from_secs(secs.into()), || Ok(())) {
+            Ok(status) => status.code().unwrap_or(1),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                let _ = proc.kill();
+                let _ = proc.wait();
+                124
+            }
+            Err(e) => return Err(e),
         }
-        Err(e) => return Err(e),
     };
     if rc == 124 {
         return fail(&format!("wifi備份逾時 {secs}s，已略過，不影響其他備份"));
@@ -503,33 +627,76 @@ fn standalone_wifi(
     publish?;
     Ok(())
 }
-fn restore_networks(j: &Session, input: fs::File) -> Result {
+fn restore_networks(j: &Session, mut input: fs::File) -> Result {
     // Both modes use NetworkUtil's stream result contract. A successful
     // process exit alone says nothing about individual networks.
     let env = crate::native_ui::env;
-    let out = j.root.join("wifi-summary");
-    let mut cmd = Command::new(env("DEX_APP_PROCESS_BIN"));
-    cmd.arg(env("DEX_APP_PROCESS_BASE"))
-        .args(["com.xayah.dex.NetworkUtil", "restoreNetworks", "-"])
-        .stdin(input)
-        .stdout(fs::File::create_new(&out)?)
-        .stderr(Stdio::inherit());
-    child::parent_guard(&mut cmd);
-    let mut proc = child::OwnedChild::spawn(&mut cmd)?;
-    crate::speedscan::process_helpers::protect_worker(proc.id(), "app_process_oneshot_wifi");
-    let status = child::wait_checked(&mut proc, Duration::from_secs(600), || Ok(()))?
-        .code()
-        .and_then(|v| u8::try_from(v).ok())
-        .unwrap_or(1);
-    let body = read(&out)?;
-    if let Ok(mut log) = fs::OpenOptions::new()
-        .append(true)
-        .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
-        .open(env("SPEEDBACKUP_INFO_LOG"))
+    // Private per-attempt scope removes even a partially written file on error.
+    let scope = Scope::child(j.root, "wifi-restore")?;
+    let staged = scope.0.join("wifi-input.json");
     {
-        let _ = log.write_all(body.as_bytes());
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)?;
+        let mut bounded = std::io::Read::take(&mut input, 16 * 1024 * 1024 + 1);
+        if std::io::copy(&mut bounded, &mut f)? > 16 * 1024 * 1024 {
+            return fail("WiFi 備份檔案過大，無法恢復");
+        }
     }
-    if let Some([networks, unsupported, failed]) = summary(&body) {
+    let hot_reply = staged.to_str().and_then(|p| {
+        crate::speedscan::applist_web::snapshot("wifi-restore", p, 4096, 600)
+    });
+    let (status, body) = if let Some(reply) = hot_reply {
+        // Only None means no request was submitted. A lost reply may follow writes.
+        let _ = fs::remove_file(&staged);
+        use crate::speedscan::applist_web::WifiFailure;
+        let body = match reply {
+            Ok(body) if summary(&body).is_some() => body,
+            Ok(_) => return fail("無法確認 Wi-Fi 恢復結果，請先檢查已儲存的網路再重試"),
+            Err(cause) => {
+                let failure = cause.get_ref().and_then(|e| e.downcast_ref::<WifiFailure>());
+                eprintln!("WIFI_RESTORE_REPLY failure={failure:?} kind={:?}", cause.kind());
+                return fail(match failure {
+                    Some(WifiFailure::Busy) => "另一項 Wi-Fi 工作正在執行，請稍後再試",
+                    Some(WifiFailure::Input) => "無法讀取 Wi-Fi 備份或格式有誤，未套用設定",
+                    Some(WifiFailure::Api) => "系統 Wi-Fi 介面不相容，恢復失敗，請檢查已儲存的網路",
+                    Some(WifiFailure::Rejected) => "Wi-Fi 恢復服務回報失敗，請檢查已儲存的網路",
+                    None => "無法確認 Wi-Fi 恢復結果，請先檢查已儲存的網路再重試",
+                });
+            }
+        };
+        (0u8, body)
+    } else {
+        let out = scope.0.join("wifi-summary");
+        // Only the open descriptor is required by the legacy CLI.
+        let stdin = fs::File::open(&staged)?;
+        fs::remove_file(&staged)?;
+        let mut cmd = Command::new(env("DEX_APP_PROCESS_BIN"));
+        cmd.arg(env("DEX_APP_PROCESS_BASE"))
+            .args(["com.xayah.dex.NetworkUtil", "restoreNetworks", "-"])
+            .stdin(stdin)
+            .stdout(fs::File::create_new(&out)?)
+            .stderr(Stdio::inherit());
+        child::parent_guard(&mut cmd);
+        let mut proc = child::OwnedChild::spawn(&mut cmd)?;
+        crate::speedscan::process_helpers::protect_worker(proc.id(), "app_process_oneshot_wifi");
+        let status = child::wait_checked(&mut proc, Duration::from_secs(600), || Ok(()))?
+            .code()
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(1);
+        (status, read(&out)?)
+    };
+    let result = summary(&body);
+    if let Some([networks, unsupported, failed]) = result {
+        if let Ok(mut log) = fs::OpenOptions::new()
+            .append(true)
+            .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
+            .open(env("SPEEDBACKUP_INFO_LOG"))
+        {
+            let _ = writeln!(log, "WIFI_RESTORE_SUMMARY {networks} {unsupported} {failed}");
+        }
         crate::speedscan::applist_web::tool_result(
             "recover_wifi",
             serde_json::json!({"networks":networks,"unsupported":unsupported,"failed":failed}),
@@ -539,7 +706,7 @@ fn restore_networks(j: &Session, input: fs::File) -> Result {
         session_code(&status.to_string())?;
         return fail("WiFi 恢復失敗或部分項目不支援，請查看錯誤紀錄");
     }
-    let Some([n, unsupported, failed]) = summary(&body) else {
+    let Some([n, unsupported, failed]) = result else {
         return fail("WiFi 恢復失敗：缺少項目結果，請查看錯誤紀錄");
     };
     let partial = unsupported != 0 || failed != 0;
@@ -730,6 +897,32 @@ mod tests {
         }
     }
     #[test]
+    fn retention_accepts_only_exact_flat_generation_names() {
+        let rows=communication_listing("calls.1.1.1.sbcomm\ncalls.1.1.1.sbcomm\ncalls.2.1.1.sbcomm\ncalls.3.1.1.sbcomm\nmessages.1.1.1.sbcomm\n../calls.0.1.1.sbcomm\ncalls.current\ncalls.4.1.1.sbcomm.tmp\nother/calls.3.1.1.sbcomm\n");
+        assert_eq!(rows.len(), 4);
+        assert!(retired("calls", "calls.9.1.1.sbcomm", &rows).is_none());
+        assert!(retired("calls", "messages.1.1.1.sbcomm", &rows).is_none());
+        assert_eq!(
+            retired("calls", "calls.3.1.1.sbcomm", &rows).unwrap(),
+            ["communications/calls.1.1.1.sbcomm"]
+        );
+    }
+    #[test]
+    fn local_cleanup_counts_only_removed_files_and_preserves_failures() {
+        let mut failed = false;
+        assert!(!local_removal(
+            Err(io::ErrorKind::NotFound.into()),
+            &mut failed
+        ));
+        assert!(!failed);
+        assert!(!local_removal(
+            Err(io::ErrorKind::PermissionDenied.into()),
+            &mut failed
+        ));
+        assert!(local_removal(Ok(()), &mut failed));
+        assert!(failed);
+    }
+    #[test]
     fn keep_current_and_previous_epoch() {
         let list = [1, 2, 2, 3]
             .iter()
@@ -787,6 +980,15 @@ fn telephony_io(args: &[String], input: Stdio, output: Stdio) -> i32 {
         || user.parse::<u32>().is_err()
     {
         return 2;
+    }
+    if op == "probe" {
+        let spec = format!("{kind}\t{user}");
+        if matches!(
+            crate::speedscan::applist_web::snapshot("telephony-probe", &spec, 4096, 30),
+            Some(Ok(_))
+        ) {
+            return 0;
+        }
     }
     let mut cmd = Command::new(exe);
     cmd.arg(base)

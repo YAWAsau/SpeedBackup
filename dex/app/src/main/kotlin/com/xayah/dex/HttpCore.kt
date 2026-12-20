@@ -209,7 +209,7 @@ object HttpCore {
 
     data class ResponseHead(val code: Int, val message: String, val headers: Map<String, List<String>>, val keepAlive: Boolean)
 
-    class Client(private val keepAlive: Boolean = true) {
+    class Client(private val keepAlive: Boolean = true, private val verifyIdentity: Boolean = false) {
         private val keepAlivePool = ConcurrentHashMap<ConnKey, PooledConn>()
         private val pathModeCache = ConcurrentHashMap<ConnKey, PathMode>()
         private val closing = AtomicBoolean(false)
@@ -303,7 +303,10 @@ object HttpCore {
                     // Preserve authenticated redirects only on the same normalized origin. Cross-host/port
                     // redirects are rejected rather than forwarding Basic credentials to an
                     // untrusted origin; HTTPS->HTTP downgrade is rejected explicitly above.
-                    if (!sameHost || !samePort) {
+                    // A verification challenge is valid only at the selected origin.
+                    // Keep same-origin collection redirects, including trailing slash fixes.
+                    if (!sameHost || !samePort ||
+                        (verifyIdentity && (fromScheme != toScheme || to.userInfo != null))) {
                         lastLocalPolicyReject.set(true)
                         throw IOException("HTTP_REDIRECT_AUTH_CROSS_ORIGIN_REJECT from=${from.protocol}://${from.host}:$fromPort to=${to.protocol}://${to.host}:$toPort")
                     }
@@ -451,7 +454,13 @@ object HttpCore {
             var authAttempts = 0
             val key = authKey(target, user, pass)
             val customAuth = headers.keys.any { it.equals("Authorization", true) }
-            if (user.isNotEmpty() && !customAuth && requestHasBody(method, headers)
+            // A saved identity must prove access to this exact collection.
+            // Keep the challenge local to this hop, even when the daemon has a warm cache.
+            val verify = verifyIdentity && user.isNotEmpty()
+            if (verify && (method != "PROPFIND" || customAuth || !authReplaySafe)) return 401 to null
+            var challenge: HttpDigest? = null
+            var basic = false
+            if (!verify && user.isNotEmpty() && !customAuth && requestHasBody(method, headers)
                 && !prepareBodyAuth(target, user, pass, key)) return 401 to null
             while (true) {
                 val conn = acquireConnection(target)
@@ -461,8 +470,16 @@ object HttpCore {
                     val input = conn.input
                     val output = conn.socket.getOutputStream()
                     val requestHeaders = headers.toMutableMap()
-                    if (user.isNotEmpty() && !customAuth) digestCache[key]?.let { requestHeaders["Authorization"] = it.authorization(method, target.requestTarget, user, pass) }
-                    writeRequestHead(output, method, target, user, pass, requestHeaders)
+                    if (verify) {
+                        val authorization = if (basic) authHeader(user, pass)
+                            else challenge?.authorization(method, target.requestTarget, user, pass)
+                        if (authorization != null) requestHeaders["Authorization"] = authorization
+                        // Suppress preemptive HTTPS Basic and previously negotiated HTTP Basic.
+                        writeRequestHead(output, method, target, "", "", requestHeaders)
+                    } else {
+                        if (user.isNotEmpty() && !customAuth) digestCache[key]?.let { requestHeaders["Authorization"] = it.authorization(method, target.requestTarget, user, pass) }
+                        writeRequestHead(output, method, target, user, pass, requestHeaders)
+                    }
                     guardedBodyWriter(conn, output, requestHasBody(method, headers), bodyWriter)
                     output.flush()
                     onRequestBodyComplete()
@@ -478,7 +495,20 @@ object HttpCore {
                     conn.socket.soTimeout = LONG_TRANSFER_TIMEOUT_MS
                     lastRetryAfterMs.set(parseRetryAfterMs(response.headers.firstHeader("retry-after")))
                     val location = response.headers.firstHeader("location")
-                    if (response.code == 401 && user.isNotEmpty() && !customAuth) {
+                    if (verify && response.code in 200..299 && !requestHeaders.containsKey("Authorization")) {
+                        closeConnection(conn)
+                        return 401 to null
+                    }
+                    if (verify && response.code == 401) {
+                        val digest = try { HttpDigest.from(response.headers) } catch (_: IOException) { null }
+                        if (authAttempts == 0 && (digest != null || offersBasic(response))) {
+                            challenge = digest
+                            basic = digest == null
+                            authAttempts++
+                            closeConnection(conn)
+                            continue
+                        }
+                    } else if (response.code == 401 && user.isNotEmpty() && !customAuth) {
                         authPrepared.remove(key)
                         val digest = try { HttpDigest.from(response.headers) } catch (_: IOException) { null }
                         if (digest == null && target.scheme == "http" && offersBasic(response)
@@ -704,6 +734,13 @@ object HttpCore {
         val raw = Socket()
         raw.connect(InetSocketAddress(target.host, target.port), CONNECT_TIMEOUT_MS)
         raw.soTimeout = LONG_TRANSFER_TIMEOUT_MS
+        // Headers and short DAV bodies are separate writes. Do not wait for
+        // a delayed TCP ACK before sending the body on a reused connection.
+        try {
+            raw.tcpNoDelay = true
+        } catch (_: java.net.SocketException) {
+            // Optional latency hint. Keep the platform default if unavailable.
+        }
         if (target.scheme != "https") return raw
         val ssl = (SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(raw, target.host, target.port, true) as SSLSocket
         ssl.soTimeout = LONG_TRANSFER_TIMEOUT_MS

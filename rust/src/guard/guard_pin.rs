@@ -74,6 +74,27 @@ fn store(root: &Path, reply: &[u8]) -> io::Result<()> {
             && (current.dev(), current.ino()) == (md.dev(), md.ino()),
     )
 }
+pub(crate) fn confirm_existing(root: &Path) -> io::Result<()> {
+    let reply = crate::cgfreezer::coordinator::reuse_integrity(root)?;
+    check(root.join(".cgroup_integrity_pin").try_exists()?)?;
+    store(root, reply.as_bytes())
+}
+
+#[test]
+#[ignore = "isolated Android guard-host fixture"]
+fn reuse_without_environment() {
+    let root = std::env::current_dir().unwrap();
+    assert!(root.starts_with("/data/local/tmp") && root.file_name().unwrap().as_encoded_bytes().starts_with(b".run_sbh"));
+    assert!(std::env::var_os("SPEEDBACKUP_RUN_TMPDIR").is_none());
+    confirm_existing(&root).unwrap();
+    let pin = root.join(".cgroup_integrity_pin");
+    let original = fs::read(&pin).unwrap();
+    fs::write(&pin, b"bad").unwrap();
+    let rejected = confirm_existing(&root).is_err();
+    fs::write(pin, original).unwrap();
+    assert!(rejected);
+}
+
 pub(crate) fn run(socket: &str, root: &str) -> i32 {
     run_until(
         socket,

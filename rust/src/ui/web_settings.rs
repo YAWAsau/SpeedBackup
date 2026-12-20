@@ -290,6 +290,110 @@ pub fn serialize_fields(fields: &[Field]) -> io::Result<String> {
 }
 
 /// Normalize any supported settings document (JSON or legacy .conf) into canonical JSON.
+
+const GUIDE_KEYS: [&str; 5] = [
+    "Backup_Mode",
+    "backup_messages",
+    "backup_calllogs",
+    "display_control_mode",
+    "Compression_method",
+];
+
+// Keep credentials, paths and unrelated preferences outside the guide document.
+pub fn guide(text: &str, request: Option<&str>) -> io::Result<String> {
+    let mut fields = parse_runtime(text)?;
+    let mut current = serde_json::Map::new();
+    for (key, default) in GUIDE_KEYS.iter().zip(["1", "1", "1", "power", "zstd"]) {
+        let raw = fields
+            .iter()
+            .rev()
+            .find(|f| f.key == *key)
+            .map_or(default, |f| f.value.as_str());
+        let value = match (*key, raw) {
+            ("display_control_mode", "volume" | "power") => raw,
+            ("Compression_method", "tar" | "zstd" | "") => raw,
+            ("Backup_Mode" | "backup_messages" | "backup_calllogs", "true" | "1") => "1",
+            ("Backup_Mode" | "backup_messages" | "backup_calllogs", "false" | "0") => "0",
+            _ => return Err(err("設定值無效")),
+        };
+        current.insert((*key).into(), value.into());
+    }
+    let Some(body) = request else {
+        return Ok(serde_json::Value::Object(current).to_string());
+    };
+    if body.len() > 2048 {
+        return Err(err("設定檔過大"));
+    }
+    let doc: serde_json::Value = serde_json::from_str(body).map_err(|_| err("設定請求格式錯誤"))?;
+    if doc.get("before").and_then(|v| v.as_object()) != Some(&current) {
+        return Err(err("設定已變更"));
+    }
+    let changes = doc["changes"]
+        .as_object()
+        .ok_or_else(|| err("設定請求格式錯誤"))?;
+    for (key, val) in changes {
+        let value = val.as_str().ok_or_else(|| err("設定值無效"))?;
+        if !matches!(
+            (key.as_str(), value),
+            (
+                "Backup_Mode" | "backup_messages" | "backup_calllogs",
+                "0" | "1"
+            ) | ("display_control_mode", "power" | "volume")
+                | ("Compression_method", "tar" | "zstd")
+        ) {
+            return Err(err("設定值無效"));
+        }
+        fields.push(Field {
+            key: key.clone(),
+            value: value.into(),
+        });
+    }
+    serialize_fields(&fields)
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+    #[test]
+    fn guide_only_edits_approved_fields() {
+        let source = "user=10\nBackup_Mode=0\nremote_type=smb\n";
+        let before = guide(source, None).unwrap();
+        assert!(!before.contains("remote_type") && !before.contains("user"));
+        let save = |changes: &str| {
+            guide(
+                source,
+                Some(&format!(r#"{{"before":{before},"changes":{changes}}}"#)),
+            )
+        };
+        for bad in [
+            r#"{"user":"0"}"#,
+            r#"{"display_control_mode":"off"}"#,
+            r#"{"Compression_method":"zip"}"#,
+            r#"{"backup_messages":true}"#,
+        ] {
+            assert!(save(bad).is_err());
+        }
+        let out = save(r#"{"backup_messages":"0","backup_calllogs":"0","display_control_mode":"volume","Compression_method":"tar"}"#).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+        for (k, v) in [
+            ("user", "10"),
+            ("remote_type", "smb"),
+            ("Backup_Mode", "0"),
+            ("backup_messages", "0"),
+            ("backup_calllogs", "0"),
+            ("display_control_mode", "volume"),
+            ("Compression_method", "tar"),
+        ] {
+            assert_eq!(doc["settings"][k], v);
+        }
+        assert!(guide(
+            &out,
+            Some(&format!(r#"{{"before":{before},"changes":{{}}}}"#))
+        )
+        .is_err());
+    }
+}
+
 pub fn compact(text: &str) -> io::Result<String> {
     let fields = parse_runtime(text)?;
     serialize_fields(&fields)
@@ -433,6 +537,8 @@ pub fn language(text: &str, lang: &str) -> io::Result<String> {
     let code = match lang {
         "zh-Hant" => "0",
         "zh-Hans" => "1",
+        "en" => "en",
+        "auto" => "",
         _ => return Err(err("invalid language")),
     };
     let mut fields = parse(text)?;

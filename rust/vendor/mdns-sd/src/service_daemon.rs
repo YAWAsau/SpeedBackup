@@ -31,7 +31,7 @@
 #[cfg(feature = "logging")]
 use crate::log::{debug, error, trace};
 use crate::{
-    dns_cache::{DnsCache, IpType},
+    dns_cache::{DnsCache, IpType, RemovalResult},
     dns_parser::{
         escaped_label_wire_len, ip_address_rr_type, max_pkt_absolute, truncate_label_to_wire_len,
         DnsAddress, DnsEntryExt, DnsIncoming, DnsNSec, DnsOutgoing, DnsPointer, DnsQuestion,
@@ -3291,11 +3291,11 @@ impl Zeroconf {
     /// active.
     fn query_unresolved_instances(&mut self, ty_domain: &str) {
         let now = Instant::now();
-        let mut instances = Vec::new();
+        let mut instances = HashSet::new(); // Each interface can have its own PTR.
         if let Some(records) = self.cache.get_ptr(ty_domain) {
             for record in records.iter().filter(|r| !r.record.expires_soon(now)) {
                 if let Some(ptr) = record.record.any().downcast_ref::<DnsPointer>() {
-                    instances.push(ptr.alias().to_string());
+                    instances.insert(ptr.alias().to_string());
                 }
             }
         }
@@ -3315,7 +3315,8 @@ impl Zeroconf {
         sender: &Sender<ServiceEvent>,
         now: Instant,
     ) {
-        let aliases: Vec<String> = self
+        // Each interface can have its own PTR for the same instance.
+        let aliases: HashSet<String> = self
             .cache
             .get_ptr(ty_domain)
             .map(|records| {
@@ -3550,7 +3551,7 @@ impl Zeroconf {
             }
 
             debug!("record is expired, removing it from cache.");
-            if self.cache.remove(record) {
+            if self.cache.remove(record, if_index) {
                 // for PTR records, send event to listeners
                 if let Some(dns_ptr) = record.any().downcast_ref::<DnsPointer>() {
                     removed_ptrs
@@ -3634,7 +3635,7 @@ impl Zeroconf {
         };
         for record in msg.all_records() {
             // For a subtype PTR already in the cache: (service type, instance,
-            // whether the cached record is live).
+            // whether it is live on any interface).
             let subtype_before = self.watched_subtype_ptr(&watched, &record, now);
 
             match self
@@ -3688,7 +3689,8 @@ impl Zeroconf {
                     // A goodbye (TTL 1) withdraws a subtype, and a new announcement
                     // can restore it before it expires.
                     if let Some((ty, instance, was_live)) = subtype_before {
-                        if was_live == dns_record.record.expires_soon(now) {
+                        let name = dns_record.record.get_name().to_string();
+                        if was_live != self.cache.has_live_ptr(&name, &instance, now) {
                             subtype_changes.insert((ty, instance));
                         }
                     }
@@ -3743,7 +3745,7 @@ impl Zeroconf {
 
     /// If `record` is a PTR record of a subtype of a type in `watched`, and the
     /// cache has it, returns (service type, instance, whether the cached record
-    /// is live, i.e. does not expire soon).
+    /// is live on any interface, i.e. does not expire soon).
     fn watched_subtype_ptr(
         &self,
         watched: &HashSet<String>,
@@ -3760,15 +3762,18 @@ impl Zeroconf {
             return None;
         }
         let instance = record.any().downcast_ref::<DnsPointer>()?.alias();
-        let cached = self
+        if !self
             .cache
             .get_ptr(record.get_name())?
             .iter()
-            .find(|r| r.record.matches(record.as_ref()))?;
+            .any(|r| r.record.matches(record.as_ref()))
+        {
+            return None;
+        }
         Some((
             ty.to_string(),
             instance.to_string(),
-            !cached.record.expires_soon(now),
+            self.cache.has_live_ptr(record.get_name(), instance, now),
         ))
     }
 
@@ -3827,201 +3832,27 @@ impl Zeroconf {
         }
     }
 
+    /// Checks for conflicts between our own services and the answers in `msg`.
     fn conflict_handler(&mut self, msg: &DnsIncoming, if_index: u32) {
         let Some(my_intf) = self.my_intfs.get(&if_index) else {
-            debug!("handle_response: no intf found for index {if_index}");
+            debug!("conflict_handler: no intf found for index {if_index}");
             return;
         };
 
         let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) else {
+            debug!("conflict_handler: no dns_registry found for index {if_index}");
             return;
         };
 
         for answer in msg.answers().iter() {
-            let mut new_records = Vec::new();
-
-            let name = answer.get_name();
-            if !dns_registry.probing.contains_key(name) {
-                continue;
-            }
-
-            let is_address = matches!(answer.get_type(), RRType::A | RRType::AAAA);
-
-            if is_address {
-                if let Some(answer_addr) = answer.any().downcast_ref::<DnsAddress>() {
-                    // check against possible multicast forwarding
-                    if answer_addr.interface_id.index != if_index {
-                        debug!(
-                            "conflict handler: answer addr {:?} not in the subnet of intf {}",
-                            answer_addr, my_intf.name
-                        );
-                        continue;
-                    }
-
-                    // RFC 6762 section 9: only a record with different rdata
-                    // from another host is a conflict.
-                    if is_own_address(
-                        &self.my_services,
-                        my_intf,
-                        dns_registry,
-                        name,
-                        &answer_addr.ip(),
-                    ) {
-                        debug!(
-                            "conflict handler: answer addr {} for '{name}' is our own",
-                            answer_addr.ip()
-                        );
-                        continue;
-                    }
-                }
-            }
-
-            let Some(probe) = dns_registry.probing.get_mut(name) else {
-                continue;
-            };
-
-            if is_address {
-                // double check if any other address record matches rrdata,
-                // as there could be multiple addresses for the same name.
-                let any_match = probe.records.iter().any(|r| {
-                    r.get_type() == answer.get_type()
-                        && r.get_class() == answer.get_class()
-                        && r.rrdata_match(answer.as_ref())
-                });
-                if any_match {
-                    continue; // no conflict for this answer.
-                }
-            }
-
-            // Note: for address records, a conflict is detected at this point.
-
-            probe.records.retain(|record| {
-                let is_conflict = if is_address {
-                    // A conflict on a hostname renames the host, so all of its
-                    // address records (A and AAAA) move to the new name together.
-                    matches!(record.get_type(), RRType::A | RRType::AAAA)
-                        && record.get_class() == answer.get_class()
-                } else {
-                    record.get_type() == answer.get_type()
-                        && record.get_class() == answer.get_class()
-                        && !record.rrdata_match(answer.as_ref())
-                };
-
-                if is_conflict {
-                    debug!(
-                        "found conflict name: '{name}' record: {}: {} PEER: {}",
-                        record.get_type(),
-                        record.rdata_print(),
-                        answer.rdata_print()
-                    );
-
-                    // create a new name for this record
-                    // then remove the old record in probing.
-                    let mut new_record = record.clone();
-                    let new_name = if is_address {
-                        hostname_change(name)
-                    } else {
-                        name_change(name)
-                    };
-                    new_record.get_record_mut().set_new_name(new_name);
-                    new_records.push(new_record);
-                    return false; // old record is dropped from the probe.
-                }
-
-                true
-            });
-
-            // ?????
-            // if probe.records.is_empty() {
-            //     dns_registry.probing.remove(name);
-            // }
-
-            if new_records.is_empty() {
-                continue;
-            }
-
-            let mut waiting_services = probe.waiting_services.clone();
-
-            // The address records of this host that already finished probing
-            // also move to the new hostname, so that the new probe has all of
-            // the host's addresses.
-            if is_address {
-                if let Some(active_records) = dns_registry.active.get_mut(name) {
-                    active_records.retain(|record| {
-                        if matches!(record.get_type(), RRType::A | RRType::AAAA) {
-                            let mut new_record = record.clone();
-                            new_record
-                                .get_record_mut()
-                                .set_new_name(hostname_change(name));
-                            new_records.push(new_record);
-                            return false;
-                        }
-                        true
-                    });
-                }
-
-                // A new hostname affects every service on the host, not only
-                // the ones waiting on this probe. Note: must run before
-                // `name_changes` is updated below, while `name` still resolves.
-                for service in self.my_services.values() {
-                    let original = service.get_hostname();
-                    if original.eq_ignore_ascii_case(name)
-                        || dns_registry
-                            .resolve_name(original)
-                            .eq_ignore_ascii_case(name)
-                    {
-                        waiting_services.insert(service.get_fullname().to_string());
-                    }
-                }
-            }
-
-            // The rename invalidates what these services announced on this
-            // interface. They go back to probing, and are announced again under
-            // the new names when the new probes finish.
-            for service_name in waiting_services.iter() {
-                if let Some(info) = self.my_services.get_mut(&service_name.to_lowercase()) {
-                    info.set_status(if_index, ServiceStatus::Probing);
-                }
-            }
-
-            // Probing again with the new names.
-            let create_time = Instant::now() + Duration::from_millis(fastrand::u64(0..250));
-
-            for record in new_records {
-                if dns_registry.update_hostname(name, record.get_name(), create_time) {
-                    self.timers.push(Reverse(create_time));
-                }
-
-                // remember the name changes (note: `name` might not be the original, it could be already changed once.)
-                dns_registry.name_changes.insert(
-                    record.get_record().get_original_name().to_string(),
-                    record.get_name().to_string(),
-                );
-
-                let new_probe = match dns_registry.probing.get_mut(record.get_name()) {
-                    Some(p) => p,
-                    None => {
-                        let new_probe = dns_registry
-                            .probing
-                            .entry(record.get_name().to_string())
-                            .or_insert_with(|| {
-                                debug!("conflict handler: new probe of {}", record.get_name());
-                                Probe::new(create_time)
-                            });
-                        self.timers.push(Reverse(new_probe.next_send));
-                        new_probe
-                    }
-                };
-
-                debug!(
-                    "insert record with new name '{}' {} into probe",
-                    record.get_name(),
-                    record.get_type()
-                );
-                new_probe.insert_record(record);
-
-                new_probe.waiting_services.extend(waiting_services.clone());
-            }
+            handle_answer_conflict(
+                answer,
+                my_intf,
+                dns_registry,
+                &mut self.my_services,
+                &mut self.timers,
+                if_index,
+            );
         }
     }
 
@@ -4049,13 +3880,16 @@ impl Zeroconf {
                 continue;
             }
 
+            // Each interface can have its own PTR for the same instance.
+            let mut checked = HashSet::new();
+
             for ptr in records.iter().filter(|r| !r.record.expires_soon(now)) {
                 let Some(dns_ptr) = ptr.record.any().downcast_ref::<DnsPointer>() else {
                     continue;
                 };
 
                 let instance = dns_ptr.alias();
-                if !updated_instances.contains(instance) {
+                if !updated_instances.contains(instance) || !checked.insert(instance) {
                     continue;
                 }
 
@@ -4257,7 +4091,10 @@ impl Zeroconf {
                 // Simultaneous Probe Tiebreaking (RFC 6762 section 8.2)
                 if qtype == RRType::ANY && msg.is_probe() {
                     if let Some(probe) = dns_registry.probing.get_mut(q_name) {
-                        probe.tiebreaking(msg, q_name);
+                        // Nothing else may wake us up for the retry.
+                        if let Some(retry_time) = probe.tiebreaking(msg, q_name) {
+                            self.timers.push(Reverse(retry_time));
+                        }
                     }
                 }
 
@@ -4505,20 +4342,27 @@ impl Zeroconf {
     /// service listeners.
     fn evict_expired_services(&mut self, now: Instant) {
         // Read before eviction removes them.
-        let subtype_changes = if self.subtype_watched_types().is_empty() {
+        let mut subtype_changes = if self.subtype_watched_types().is_empty() {
             HashSet::new()
         } else {
             self.cache.expired_subtype_ptrs(now)
         };
 
-        let expired_services = self.cache.evict_expired_services(now);
-        if !expired_services.is_empty() {
+        let RemovalResult {
+            removed_instances,
+            modified_instances,
+        } = self.cache.evict_expired_services(now);
+        if !removed_instances.is_empty() {
             debug!(
                 "run: send {} service removal to listeners",
-                expired_services.len()
+                removed_instances.len()
             );
-            self.notify_service_removal(expired_services);
+            self.notify_service_removal(removed_instances);
         }
+
+        // The SRV or TXT record in use changed, e.g. to one from another interface.
+        self.resolve_updated_instances(&modified_instances);
+        subtype_changes.retain(|(_, instance)| !modified_instances.contains(instance));
 
         self.resolve_subtype_changes(&subtype_changes);
     }
@@ -5100,6 +4944,203 @@ impl Zeroconf {
     }
 }
 
+fn handle_answer_conflict(
+    answer: &DnsRecordBox,
+    my_intf: &MyIntf,
+    dns_registry: &mut DnsRegistry,
+    my_services: &mut HashMap<String, ServiceInfo>,
+    timers: &mut BinaryHeap<Reverse<Instant>>,
+    if_index: u32,
+) {
+    let name = answer.get_name();
+    if !dns_registry.probing.contains_key(name) {
+        return;
+    }
+
+    let is_address = matches!(answer.get_type(), RRType::A | RRType::AAAA);
+
+    if is_address {
+        if let Some(answer_addr) = answer.any().downcast_ref::<DnsAddress>() {
+            // An address outside the subnets of the receiving interface
+            // came from another link: an mDNS reflector, multicast forwarding,
+            // or our own record of another interface copied over to this one.
+            if !addr_on_intf_link(my_intf, &answer_addr.ip()) {
+                debug!(
+                    "conflict handler: answer addr {} not in the subnet of intf {}",
+                    answer_addr.ip(),
+                    my_intf.name
+                );
+                return;
+            }
+
+            // RFC 6762 section 9: only a record with different rdata
+            // from another host is a conflict.
+            if is_own_address(my_services, dns_registry, name, &answer_addr.ip()) {
+                debug!(
+                    "conflict handler: answer addr {} for '{name}' is our own",
+                    answer_addr.ip()
+                );
+                return;
+            }
+        }
+    }
+
+    let Some(probe) = dns_registry.probing.get_mut(name) else {
+        return;
+    };
+
+    if is_address {
+        // double check if any other address record matches rrdata,
+        // as there could be multiple addresses for the same name.
+        let any_match = probe.records.iter().any(|r| {
+            r.get_type() == answer.get_type()
+                && r.get_class() == answer.get_class()
+                && r.rrdata_match(answer.as_ref())
+        });
+        if any_match {
+            return; // no conflict for this answer.
+        }
+    }
+
+    // Note: for address records, a conflict is detected at this point.
+
+    // A conflict renames the host or the service instance, not only the record
+    // that conflicts. So the records of these types move together as a group:
+    // A and AAAA for a hostname, SRV and TXT for an instance name.
+    let group_type_match = |rr_type: RRType| {
+        if is_address {
+            matches!(rr_type, RRType::A | RRType::AAAA)
+        } else {
+            matches!(rr_type, RRType::SRV | RRType::TXT)
+        }
+    };
+
+    let conflict = probe.records.iter().find(|record| {
+        group_type_match(record.get_type())
+            && record.get_class() == answer.get_class()
+            && (is_address
+                || (record.get_type() == answer.get_type()
+                    && !record.rrdata_match(answer.as_ref())))
+    });
+    let Some(record) = conflict else {
+        return; // no conflict found for this answer.
+    };
+    debug!(
+        "found conflict name: '{name}' record: {}: {} PEER: {}",
+        record.get_type(),
+        record.rdata_print(),
+        answer.rdata_print()
+    );
+
+    let new_name = if is_address {
+        hostname_change(name)
+    } else {
+        name_change(name)
+    };
+
+    let mut new_records = Vec::new();
+    probe.records.retain(|record| {
+        if !group_type_match(record.get_type()) {
+            return true;
+        }
+        new_records.push(record.clone());
+        false
+    });
+
+    // The records that already finished probing move too, so that the new
+    // probe has all the records of the new name from the start.
+    if let Some(active_records) = dns_registry.active.get_mut(name) {
+        active_records.retain(|record| {
+            if !group_type_match(record.get_type()) {
+                return true;
+            }
+            // An instance has one SRV and one TXT. The one being probed
+            // replaces the active one, otherwise move the active one to `new_records`.
+            let replaced = !is_address
+                && new_records
+                    .iter()
+                    .any(|r: &DnsRecordBox| r.get_type() == record.get_type());
+            if !replaced {
+                new_records.push(record.clone());
+            }
+            false
+        });
+    }
+
+    for record in new_records.iter_mut() {
+        record.get_record_mut().set_new_name(new_name.clone());
+    }
+
+    let mut waiting_services = probe.waiting_services.clone();
+    if probe.records.is_empty() {
+        dns_registry.probing.remove(name); // nothing left to probe.
+    }
+
+    if is_address {
+        // A new hostname affects every service on the host, not only
+        // the ones waiting on this probe. Note: must run before
+        // `name_changes` is updated below, while `name` still resolves.
+        for service in my_services.values() {
+            let original = service.get_hostname();
+            if original.eq_ignore_ascii_case(name)
+                || dns_registry
+                    .resolve_name(original)
+                    .eq_ignore_ascii_case(name)
+            {
+                waiting_services.insert(service.get_fullname().to_string());
+            }
+        }
+    }
+
+    // The rename invalidates what these services announced on this
+    // interface. They go back to probing, and are announced again under
+    // the new names when the new probes finish.
+    for service_name in waiting_services.iter() {
+        if let Some(info) = my_services.get_mut(&service_name.to_lowercase()) {
+            info.set_status(if_index, ServiceStatus::Probing);
+        }
+    }
+
+    // Probing again with the new names.
+    let create_time = Instant::now() + Duration::from_millis(fastrand::u64(0..250));
+
+    for record in new_records {
+        if dns_registry.update_hostname(name, record.get_name(), create_time) {
+            timers.push(Reverse(create_time));
+        }
+
+        // remember the name changes (note: `name` might not be the original, it could be already changed once.)
+        dns_registry.name_changes.insert(
+            record.get_record().get_original_name().to_string(),
+            record.get_name().to_string(),
+        );
+
+        let new_probe = match dns_registry.probing.get_mut(record.get_name()) {
+            Some(p) => p,
+            None => {
+                let new_probe = dns_registry
+                    .probing
+                    .entry(record.get_name().to_string())
+                    .or_insert_with(|| {
+                        debug!("conflict handler: new probe of {}", record.get_name());
+                        Probe::new(create_time)
+                    });
+                timers.push(Reverse(new_probe.next_send));
+                new_probe
+            }
+        };
+
+        debug!(
+            "insert record with new name '{}' {} into probe",
+            record.get_name(),
+            record.get_type()
+        );
+        new_probe.insert_record(record);
+
+        new_probe.waiting_services.extend(waiting_services.clone());
+    }
+}
+
 /// Adds one or more answers of a service for incoming msg and RR entry name.
 ///
 /// RFC 6762 section 8.1: leaves out the records that are still being probed.
@@ -5165,15 +5206,17 @@ fn add_answer_of_service(
     }
 }
 
-/// Returns true if `addr` is one of our own addresses for `hostname` on `intf`,
-/// i.e. one of our services publishes it on `intf` for that hostname (original
-/// or renamed).
+/// Returns true if `addr` is one of our own addresses for `hostname`, i.e. one of
+/// our services publishes it for that hostname (original or renamed).
 ///
-/// Note: an address being on `intf` is not enough to call it ours. It might be an
-/// address that our services don't publish, that is a real conflict.
+/// The address may be published on any of our interfaces, not only the one that
+/// received it.
+///
+/// Note: an address being on one of our interfaces is not enough to call it
+/// ours. It might be an address that our services don't publish, that is a real
+/// conflict.
 fn is_own_address(
     services: &HashMap<String, ServiceInfo>,
-    intf: &MyIntf,
     dns_registry: &DnsRegistry,
     hostname: &str,
     addr: &IpAddr,
@@ -5183,12 +5226,22 @@ fn is_own_address(
         let current = dns_registry.resolve_name(original);
         let same_host =
             original.eq_ignore_ascii_case(hostname) || current.eq_ignore_ascii_case(hostname);
-        same_host
-            && match addr {
-                IpAddr::V4(_) => service.get_addrs_on_my_intf_v4(intf).contains(addr),
-                IpAddr::V6(_) => service.get_addrs_on_my_intf_v6(intf).contains(addr),
-            }
+        same_host && service.get_addresses().contains(addr)
     })
+}
+
+/// Returns false if `addr` cannot be on the link of `intf`: the interface has
+/// addresses of the same family, and `addr` is in none of their subnets.
+///
+/// If the interface has no address of that family, there is no subnet to check
+/// against, and `addr` is taken as on the link.
+fn addr_on_intf_link(intf: &MyIntf, addr: &IpAddr) -> bool {
+    let mut same_family = intf
+        .addrs
+        .iter()
+        .filter(|if_addr| if_addr.ip().is_ipv4() == addr.is_ipv4())
+        .peekable();
+    same_family.peek().is_none() || same_family.any(|if_addr| valid_ip_on_intf(addr, if_addr))
 }
 
 /// Answers a query for a hostname we own: A/AAAA (address records), SVCB/HTTPS
@@ -6313,15 +6366,16 @@ fn resolve_addr_to_index(if_kind: IfKind, interfaces: &[Interface]) -> IfKind {
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_hostname_question, check_domain_suffix, check_instance_label_length,
-        check_service_name_length, hostname_change, ip_address_rr_type, is_off_link_unicast,
-        is_own_address, my_ip_interfaces, name_change, new_multicast_socket,
-        resolve_max_packet_size, send_dns_outgoing_impl, valid_instance_name, valid_ip_on_intf,
-        BrowseOptions, DaemonEvent, HostnameResolutionEvent, IfKind, MaxPacketSizeSelection,
-        MyIntf, SendConfig, ServiceDaemon, ServiceEvent, ServiceInfo, GROUP_ADDR_V4, GROUP_ADDR_V6,
-        INITIAL_QUERY_DELAY_MAX_MILLIS, INITIAL_QUERY_DELAY_MIN_MILLIS, MAX_PKT_ABSOLUTE_IPV6,
-        MAX_PKT_DEFAULT, MDNS_PORT, MIN_MAX_PACKET_SIZE, RESOLVE_MAX_TRY,
-        SHARED_RESPONSE_DELAY_MAX_MILLIS, SHARED_RESPONSE_DELAY_MIN_MILLIS,
+        addr_on_intf_link, answer_hostname_question, check_domain_suffix,
+        check_instance_label_length, check_service_name_length, hostname_change,
+        ip_address_rr_type, is_off_link_unicast, is_own_address, my_ip_interfaces, name_change,
+        new_multicast_socket, resolve_max_packet_size, send_dns_outgoing_impl, valid_instance_name,
+        valid_ip_on_intf, BrowseOptions, DaemonEvent, HostnameResolutionEvent, IfKind,
+        MaxPacketSizeSelection, MyIntf, SendConfig, ServiceDaemon, ServiceEvent, ServiceInfo,
+        GROUP_ADDR_V4, GROUP_ADDR_V6, INITIAL_QUERY_DELAY_MAX_MILLIS,
+        INITIAL_QUERY_DELAY_MIN_MILLIS, MAX_PKT_ABSOLUTE_IPV6, MAX_PKT_DEFAULT, MDNS_PORT,
+        MIN_MAX_PACKET_SIZE, RESOLVE_MAX_TRY, SHARED_RESPONSE_DELAY_MAX_MILLIS,
+        SHARED_RESPONSE_DELAY_MIN_MILLIS,
     };
     use crate::{
         dns_parser::{
@@ -6330,12 +6384,15 @@ mod tests {
             CLASS_CACHE_FLUSH, CLASS_IN, FLAGS_AA, FLAGS_QR_QUERY, FLAGS_QR_RESPONSE,
             LEGACY_UNICAST_MAX_TTL,
         },
-        service_daemon::{add_answer_of_service, check_hostname},
+        service_daemon::{
+            add_answer_of_service, check_hostname, check_probing, handle_answer_conflict,
+            handle_expired_probes, prepare_announce,
+        },
         service_info::{DnsRegistry, Probe, ServiceStatus},
     };
     use if_addrs::{IfAddr, Ifv4Addr, Ifv6Addr, Interface};
     use std::{
-        collections::{HashMap, HashSet},
+        collections::{BinaryHeap, HashMap, HashSet},
         net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
         thread,
         time::{Duration, Instant, SystemTime},
@@ -7437,6 +7494,62 @@ mod tests {
         let respond = super::Counter::Respond.to_string();
         assert_eq!(daemon.counters.get(&respond), Some(&1));
         assert!(daemon.delayed_responses.is_empty());
+    }
+
+    /// RFC 6762 section 8.2: a probe that lost a tiebreak is retried after one
+    /// second. That needs a timer: on a quiet network nothing else wakes up the
+    /// daemon in time.
+    #[test]
+    fn test_lost_tiebreak_schedules_retry() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let hostname = "lost-tiebreak.local.";
+        let interface = InterfaceId {
+            name: "test".to_string(),
+            index,
+        };
+        let service = ServiceInfo::new(
+            "_lost-tiebreak._udp.local.",
+            "instance",
+            hostname,
+            address,
+            8080,
+            None,
+        )
+        .unwrap();
+        daemon.register_service(service);
+
+        // Our probe is in progress, and no timer is left.
+        let now = Instant::now();
+        let registry = daemon.dns_registry_map.get_mut(&index).unwrap();
+        registry.probing.get_mut(hostname).unwrap().start_time = now - Duration::from_millis(100);
+        daemon.timers.clear();
+
+        // A peer probes for the same name with a later address, so it wins.
+        let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
+        out.add_question(hostname, RRType::ANY);
+        out.add_authority(
+            DnsAddress::new(
+                hostname,
+                RRType::A,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+                interface.clone(),
+            )
+            .boxed(),
+        );
+        let packet = out.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
+        daemon.handle_query(
+            DnsIncoming::new(packet, interface).unwrap(),
+            index,
+            (address, daemon.port).into(),
+            IpAddr::V4(GROUP_ADDR_V4),
+        );
+
+        let next_send = daemon.dns_registry_map[&index].probing[hostname].next_send;
+        assert!(next_send >= now + Duration::from_millis(1000));
+        assert_eq!(daemon.peek_earliest_timer(), Some(next_send));
     }
 
     const HTTP_SERVICE_TYPE: &str = "_http._tcp.local.";
@@ -9130,20 +9243,63 @@ mod tests {
         let intf_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
         let service_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
         let other_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12));
-        let (intf, services, registry) = renamed_host_fixture(&[service_addr]);
-        let own = |hostname: &str, addr: IpAddr| {
-            is_own_address(&services, &intf, &registry, hostname, &addr)
-        };
+        // Published on another interface, not on `intf`.
+        let other_intf_addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let other_intf_addr_v6 = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 5));
+        let (_intf, services, registry) =
+            renamed_host_fixture(&[service_addr, other_intf_addr, other_intf_addr_v6]);
+        let own =
+            |hostname: &str, addr: IpAddr| is_own_address(&services, &registry, hostname, &addr);
 
         // An address the service publishes, under the renamed and the
         // original hostname.
         assert!(own("rename545-2.local.", service_addr));
         assert!(own("RENAME545.local.", service_addr));
+        // An address the service publishes on another interface
+        // is ours too, wherever it is received.
+        assert!(own("rename545-2.local.", other_intf_addr));
+        assert!(own("rename545.local.", other_intf_addr_v6));
         // Not ours, not even an address of the interface itself: another
         // responder on this host can claim the hostname with it.
         assert!(!own("rename545-2.local.", intf_addr));
         assert!(!own("rename545-2.local.", other_addr));
         assert!(!own("other.local.", service_addr));
+        assert!(!own("other.local.", other_intf_addr));
+    }
+
+    #[test]
+    fn test_addr_on_intf_link() {
+        let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        let v6_link_local = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 7));
+        let intf = |addrs: &[IfAddr]| MyIntf {
+            name: "dummy0".to_string(),
+            index: 1,
+            addrs: addrs.iter().cloned().collect(),
+            max_packet_size_v4: MAX_PKT_DEFAULT,
+            max_packet_size_v6: MAX_PKT_DEFAULT,
+        };
+
+        let v4_only = intf(&[test_ifaddr_v4(Ipv4Addr::new(192, 168, 1, 10))]);
+        assert!(addr_on_intf_link(&v4_only, &v4(192, 168, 1, 99)));
+        // Loopback records copied over to a LAN interface.
+        assert!(!addr_on_intf_link(&v4_only, &v4(127, 0, 0, 1)));
+        assert!(!addr_on_intf_link(&v4_only, &v4(10, 0, 0, 5)));
+        // No IPv6 subnet to check against.
+        assert!(addr_on_intf_link(&v4_only, &v6_link_local));
+
+        // Any of the subnets of the interface will do.
+        let dual = intf(&[
+            test_ifaddr_v4(Ipv4Addr::new(192, 168, 1, 10)),
+            test_ifaddr_v4(Ipv4Addr::new(10, 0, 0, 1)),
+            test_ifaddr_v6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+        ]);
+        assert!(addr_on_intf_link(&dual, &v4(10, 0, 0, 5)));
+        assert!(addr_on_intf_link(&dual, &v6_link_local));
+        assert!(!addr_on_intf_link(&dual, &v4(172, 16, 0, 1)));
+        assert!(!addr_on_intf_link(
+            &dual,
+            &IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1))
+        ));
     }
 
     /// Adds `record` to the probe for its name in `registry`.
@@ -9453,6 +9609,198 @@ mod tests {
         // A peer still causes another rename.
         daemon.conflict_handler(&response("rename545-2.local.", peer), index);
         assert_eq!(current_hostname(&daemon), "rename545-3.local.");
+    }
+
+    /// An address record from another link, such as our own record
+    /// of another interface copied over, is not a conflict on this link.
+    #[test]
+    fn test_off_link_address_is_not_a_hostname_conflict() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let interface = InterfaceId {
+            name: "loopback-test".to_string(),
+            index,
+        };
+        let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // Published by us on another interface, and not on loopback.
+        let other_intf_addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5));
+        // Not ours, and not on the loopback link either.
+        let off_link_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+        let peer = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+        let service = ServiceInfo::new(
+            "_conflict560._tcp.local.",
+            "instance",
+            "conflict560.local.",
+            &[addr, other_intf_addr][..],
+            8080,
+            None,
+        )
+        .unwrap();
+        daemon.register_service(service);
+
+        let response = |addr: IpAddr| -> DnsIncoming {
+            let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+            out.add_answer_record(DnsAddress::new(
+                "conflict560.local.",
+                RRType::A,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                addr,
+                interface.clone(),
+            ));
+            let packets = out.to_data_on_wire(MAX_PKT_DEFAULT, true);
+            DnsIncoming::new(packets[0].clone(), interface.clone()).unwrap()
+        };
+        let current_hostname = |daemon: &super::Zeroconf| {
+            daemon.dns_registry_map[&index]
+                .resolve_name("conflict560.local.")
+                .to_string()
+        };
+
+        let registry = &daemon.dns_registry_map[&index];
+        assert!(registry.is_address_probing("conflict560.local.", &addr));
+        assert!(!registry.is_address_probing("conflict560.local.", &other_intf_addr));
+
+        daemon.conflict_handler(&response(other_intf_addr), index);
+        assert_eq!(current_hostname(&daemon), "conflict560.local.");
+
+        daemon.conflict_handler(&response(off_link_peer), index);
+        assert_eq!(current_hostname(&daemon), "conflict560.local.");
+
+        // A peer on the link is still a conflict.
+        daemon.conflict_handler(&response(peer), index);
+        assert_eq!(current_hostname(&daemon), "conflict560-2.local.");
+    }
+
+    /// An interface, a service that is being probed on it, and its registry.
+    fn probing_service_fixture() -> (MyIntf, HashMap<String, ServiceInfo>, DnsRegistry) {
+        let addr = Ipv4Addr::new(192, 168, 1, 10);
+        let intf = MyIntf {
+            name: "dummy0".to_string(),
+            index: 1,
+            addrs: HashSet::from([test_ifaddr_v4(addr)]),
+            max_packet_size_v4: MAX_PKT_DEFAULT,
+            max_packet_size_v6: MAX_PKT_DEFAULT,
+        };
+        let service = ServiceInfo::new(
+            "_srv-txt._tcp.local.",
+            "instance",
+            "srv-txt.local.",
+            IpAddr::V4(addr),
+            8080,
+            None,
+        )
+        .unwrap();
+        let mut registry = DnsRegistry::new();
+        assert!(prepare_announce(&service, &intf, &mut registry, true).is_none());
+        let services = HashMap::from([(service.get_fullname().to_lowercase(), service)]);
+        (intf, services, registry)
+    }
+
+    /// A peer answers with its own SRV record for `name`.
+    fn peer_claims_instance(
+        name: &str,
+        intf: &MyIntf,
+        services: &mut HashMap<String, ServiceInfo>,
+        registry: &mut DnsRegistry,
+    ) {
+        let answer = DnsSrv::new(
+            name,
+            CLASS_IN | CLASS_CACHE_FLUSH,
+            120,
+            0,
+            0,
+            8080,
+            "peer.local.".to_string(),
+        )
+        .boxed();
+        let mut timers = BinaryHeap::new();
+        handle_answer_conflict(&answer, intf, registry, services, &mut timers, intf.index);
+    }
+
+    fn record_types(records: &[DnsRecordBox]) -> Vec<RRType> {
+        records.iter().map(|r| r.get_type()).collect()
+    }
+
+    /// A conflict on the SRV record renames the instance, so the TXT record moves
+    /// to the new name too, even if the peer has the same TXT. Otherwise TXT joins
+    /// the new probe after its first packet was sent, and the probe then loses the
+    /// tiebreak to that packet when it loops back.
+    #[test]
+    fn test_instance_conflict_renames_srv_and_txt() {
+        let (intf, mut services, mut registry) = probing_service_fixture();
+        let service = services.values().next().unwrap().clone();
+        let fullname = service.get_fullname();
+
+        // Two peers claim the original name and the next one.
+        let mut name = fullname.to_string();
+        for _ in 0..2 {
+            peer_claims_instance(&name, &intf, &mut services, &mut registry);
+            assert!(!registry.probing.contains_key(&name));
+            name = name_change(&name);
+            assert_eq!(registry.resolve_name(fullname), name);
+            let probe = &registry.probing[&name];
+            assert_eq!(record_types(&probe.records), [RRType::TXT, RRType::SRV]);
+            assert!(probe.waiting_services.contains(fullname));
+        }
+        assert_eq!(name, "instance (3)._srv-txt._tcp.local.");
+
+        // Send the first probe of the new name.
+        let now = Instant::now();
+        let probe = registry.probing.get_mut(&name).unwrap();
+        probe.start_time = now - Duration::from_millis(10);
+        probe.next_send = probe.start_time;
+        let (out, _) = check_probing(&mut registry, &mut BinaryHeap::new(), now);
+        let packet = out.to_data_on_wire(MAX_PKT_DEFAULT, true).remove(0);
+        let looped_back = DnsIncoming::new(packet, (&intf).into()).unwrap();
+        assert!(looped_back.is_probe());
+
+        // Another probe that the service waits on finishes before the packet
+        // loops back. The records being probed must not change.
+        assert!(prepare_announce(&service, &intf, &mut registry, true).is_none());
+        let probe = registry.probing.get_mut(&name).unwrap();
+        assert_eq!(record_types(&probe.records), [RRType::TXT, RRType::SRV]);
+        assert_eq!(probe.tiebreaking(&looped_back, &name), None);
+
+        // When the probes finish, the service is ready under the new name.
+        for probe in registry.probing.values_mut() {
+            probe.start_time = now - Duration::from_millis(1000);
+            probe.next_send = probe.start_time;
+        }
+        let (_, expired) = check_probing(&mut registry, &mut BinaryHeap::new(), now);
+        let waiting = handle_expired_probes(expired, &intf.name, &mut registry, &mut Vec::new());
+        assert!(waiting.contains(fullname));
+        assert!(prepare_announce(&service, &intf, &mut registry, true).is_some());
+        assert_eq!(
+            record_types(&registry.active[&name]),
+            [RRType::TXT, RRType::SRV]
+        );
+        assert!(!registry.active.contains_key(fullname));
+    }
+
+    /// After a hostname rename only SRV is probed again, as TXT did not change.
+    /// If the instance is renamed then, the active TXT moves too.
+    #[test]
+    fn test_instance_conflict_renames_active_txt() {
+        let (intf, mut services, mut registry) = probing_service_fixture();
+        let fullname = services.values().next().unwrap().get_fullname().to_string();
+        let expired = registry.probing.keys().cloned().collect();
+        handle_expired_probes(expired, &intf.name, &mut registry, &mut Vec::new());
+        assert!(registry.probing.is_empty());
+
+        assert!(registry.update_hostname("srv-txt.local.", "srv-txt-2.local.", Instant::now()));
+        assert_eq!(
+            record_types(&registry.probing[&fullname].records),
+            [RRType::SRV]
+        );
+        assert_eq!(record_types(&registry.active[&fullname]), [RRType::TXT]);
+
+        peer_claims_instance(&fullname, &intf, &mut services, &mut registry);
+        assert!(!registry.probing.contains_key(&fullname));
+        assert!(registry.active[&fullname].is_empty());
+        assert_eq!(
+            record_types(&registry.probing[&name_change(&fullname)].records),
+            [RRType::TXT, RRType::SRV]
+        );
     }
 
     /// Finishes all probes on `index` and wakes up the services waiting on them.
@@ -10667,7 +11015,7 @@ mod tests {
         assert_eq!(zc.cache.subtype_count(), 1);
     }
 
-    /// A `ResolvedService` answers the name that was browsed (issue #574):
+    /// A `ResolvedService` answers the name that was browsed:
     /// browsing the service type reports no subtype, and browsing a subtype
     /// reports that subtype, even when the instance has other subtypes too.
     #[test]
@@ -10773,6 +11121,25 @@ mod tests {
         (index, interface_id)
     }
 
+    /// Adds a made-up interface to `zc` as a second link, and returns its index and id.
+    fn add_second_interface(zc: &mut super::Zeroconf) -> (u32, InterfaceId) {
+        let interface_id = InterfaceId {
+            name: "test-b".to_string(),
+            index: 99_999,
+        };
+        zc.my_intfs.insert(
+            interface_id.index,
+            MyIntf {
+                name: interface_id.name.clone(),
+                index: interface_id.index,
+                addrs: HashSet::new(),
+                max_packet_size_v4: MAX_PKT_DEFAULT,
+                max_packet_size_v6: MAX_PKT_DEFAULT,
+            },
+        );
+        (interface_id.index, interface_id)
+    }
+
     /// Feeds a response into `zc` with a PTR record of `ttl` seconds for each
     /// `(name, ttl)` in `ptrs`, all pointing to `instance`. With `with_records`,
     /// it also has the SRV, TXT and A records of the instance.
@@ -10782,8 +11149,20 @@ mod tests {
         instance: &str,
         with_records: bool,
     ) {
-        let host = "subtype-host.local.";
         let (index, interface_id) = loopback_interface();
+        receive_ptrs_on(zc, index, &interface_id, ptrs, instance, with_records);
+    }
+
+    /// Like [`receive_ptrs`], but the response is received on the interface `index`.
+    fn receive_ptrs_on(
+        zc: &mut super::Zeroconf,
+        index: u32,
+        interface_id: &InterfaceId,
+        ptrs: &[(&str, u32)],
+        instance: &str,
+        with_records: bool,
+    ) {
+        let host = "subtype-host.local.";
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
         for (name, ttl) in ptrs {
             out.add_answer_record(DnsPointer::new(
@@ -11020,6 +11399,160 @@ mod tests {
         );
         assert!(zc.cache.get_ptr(sub_a).is_none());
         assert!(zc.cache.get_ptr(sub_c).is_none());
+    }
+
+    /// A subtype PTR received on two interfaces stays in `live_subtypes` until its
+    /// copy on each of them is gone, by a goodbye or by expiring.
+    #[test]
+    fn test_browse_with_subtypes_on_two_interfaces() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_twosub._tcp.local.";
+        let sub_a = "_a._sub._twosub._tcp.local.";
+        let sub_b = "_b._sub._twosub._tcp.local.";
+        let instance = "i0._twosub._tcp.local.";
+        let (index_a, intf_a) = loopback_interface();
+        let (index_b, intf_b) = add_second_interface(&mut zc);
+
+        let (sender, receiver) = flume::bounded(20);
+        zc.exec_command_browse(
+            false,
+            ty.to_string(),
+            1,
+            false,
+            sender,
+            BrowseOptions::new().with_live_subtypes(true),
+        );
+
+        // `sub_b` on the first interface expires before the one on the second.
+        receive_ptrs_on(
+            &mut zc,
+            index_a,
+            &intf_a,
+            &[(ty, 4500), (sub_a, 4500), (sub_b, 120)],
+            instance,
+            true,
+        );
+        assert_eq!(
+            resolved_subtypes(&receiver).last(),
+            Some(&subtypes(&[sub_a, sub_b]))
+        );
+
+        // The second interface adds no subtype.
+        receive_ptrs_on(
+            &mut zc,
+            index_b,
+            &intf_b,
+            &[(ty, 4500), (sub_a, 4500), (sub_b, 4500)],
+            instance,
+            false,
+        );
+        assert!(resolved_subtypes(&receiver).is_empty());
+
+        // A goodbye for `sub_a` on the first interface: still live on the second.
+        receive_ptrs_on(&mut zc, index_a, &intf_a, &[(sub_a, 0)], instance, false);
+        assert!(resolved_subtypes(&receiver).is_empty());
+
+        // Neither the goodbye expiring nor `sub_b` expiring on the first interface
+        // changes the subtypes.
+        zc.cache.age_records(Duration::from_secs(200));
+        zc.evict_expired_services(Instant::now());
+        assert!(resolved_subtypes(&receiver).is_empty());
+        assert_eq!(zc.cache.get_ptr(sub_a).unwrap().len(), 1);
+        assert_eq!(zc.cache.get_ptr(sub_b).unwrap().len(), 1);
+
+        // A goodbye for `sub_a` on the second interface: its last copy.
+        receive_ptrs_on(&mut zc, index_b, &intf_b, &[(sub_a, 0)], instance, false);
+        assert_eq!(resolved_subtypes(&receiver), vec![subtypes(&[sub_b])]);
+    }
+
+    /// Two devices on different links use the same names. A goodbye from one of them
+    /// must not remove the service while the other one is still there.
+    #[test]
+    fn test_goodbye_on_one_interface_keeps_service() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_twolinks._tcp.local.";
+        let instance = "dev._twolinks._tcp.local.";
+        let host = "two-links-host.local.";
+
+        let (index_a, intf_a) = loopback_interface();
+        let (index_b, intf_b) = add_second_interface(&mut zc);
+
+        let (sender, receiver) = flume::bounded(20);
+        zc.service_queriers.insert(ty.to_string(), sender);
+
+        // The announcement of a device, or its goodbye if `ttl` is 0.
+        let receive = |zc: &mut super::Zeroconf, intf: &InterfaceId, if_index, port, ttl| {
+            let unique = CLASS_IN | CLASS_CACHE_FLUSH;
+            let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+            out.add_answer_record(DnsPointer::new(
+                ty,
+                RRType::PTR,
+                CLASS_IN,
+                ttl,
+                instance.to_string(),
+            ));
+            out.add_answer_record(DnsSrv::new(
+                instance,
+                unique,
+                ttl,
+                0,
+                0,
+                port,
+                host.to_string(),
+            ));
+            out.add_answer_record(DnsTxt::new(instance, unique, ttl, vec![0]));
+            out.add_answer_record(DnsAddress::new(
+                host,
+                RRType::A,
+                unique,
+                ttl,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                intf.clone(),
+            ));
+            for packet in out.to_data_on_wire(MAX_PKT_DEFAULT, true) {
+                let msg = DnsIncoming::new(packet, intf.clone()).unwrap();
+                zc.handle_response(msg, if_index);
+            }
+        };
+        let expire_goodbyes = |zc: &mut super::Zeroconf| {
+            zc.cache.age_records(Duration::from_secs(2));
+            zc.evict_expired_services(Instant::now());
+        };
+        // Summary of the events: found, ports of resolved, removed.
+        let summary = || {
+            let (mut found, mut ports, mut removed) = (0, Vec::new(), 0);
+            for event in receiver.try_iter() {
+                match event {
+                    ServiceEvent::ServiceFound(..) => found += 1,
+                    ServiceEvent::ServiceResolved(info) => ports.push(info.port),
+                    ServiceEvent::ServiceRemoved(..) => removed += 1,
+                    _ => {}
+                }
+            }
+            (found, ports, removed)
+        };
+
+        receive(&mut zc, &intf_a, index_a, 80, 4500);
+        assert_eq!(summary(), (1, vec![80], 0));
+
+        // `ServiceFound` is not sent again for the second interface.
+        zc.cache.age_records(Duration::from_secs(2));
+        receive(&mut zc, &intf_b, index_b, 81, 4500);
+        assert_eq!(summary(), (0, vec![81], 0));
+
+        // The cache flush on one link did not expire the records of the other.
+        expire_goodbyes(&mut zc);
+        assert_eq!(summary(), (0, vec![], 0));
+
+        // One device leaves: the other one is now reported.
+        receive(&mut zc, &intf_b, index_b, 81, 0);
+        expire_goodbyes(&mut zc);
+        assert_eq!(summary(), (0, vec![80], 0));
+
+        // The last device leaves.
+        receive(&mut zc, &intf_a, index_a, 80, 0);
+        expire_goodbyes(&mut zc);
+        assert_eq!(summary(), (0, vec![], 1));
     }
 
     #[test]

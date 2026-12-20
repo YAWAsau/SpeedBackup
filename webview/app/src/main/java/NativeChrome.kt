@@ -68,7 +68,8 @@ internal object NativeMenuFeedback {
 }
 
 /** Semantic documents only; scrolling, geometry and hit testing belong to Compose. */
-class NativeChrome(activity:ComponentActivity,private val dispatch:Action) {
+class NativeChrome(activity:ComponentActivity,private val dispatch:Action,private val reader:HistoryReader) {
+    fun interface HistoryReader { @Throws(java.io.IOException::class) fun get(epoch:String,route:String):String }
     init { NativeUserWallpaper.initialize() }
     fun interface Action { fun invoke(id:String,epoch:String) }
     private var state by mutableStateOf<JSONObject?>(null)
@@ -95,7 +96,21 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action) {
             }
 
             LaunchedEffect(Unit){NativeUserWallpaper.load(activity)}
-            val customWallpaper=NativeUserWallpaper.rendered.takeIf{NativeUserWallpaper.enabled}
+            val chromeContext=androidx.compose.ui.platform.LocalContext.current
+            var today by remember { mutableStateOf(ConsoleHoliday.detectToday()) }
+            val holidayPrefs=remember(chromeContext){
+                chromeContext.getSharedPreferences("native_holiday_v1",android.content.Context.MODE_PRIVATE)
+            }
+            var holidayChoice by remember(holidayPrefs) {
+                val saved=holidayPrefs.getString("choice",HOLIDAY_AUTO)
+                mutableStateOf(saved?.takeIf { id -> id==HOLIDAY_AUTO || id==HOLIDAY_OFF || ConsoleHoliday.entries.any { it.name==id } } ?: HOLIDAY_AUTO)
+            }
+            val holiday=activeHoliday(holidayChoice,today)
+            // Only a calendar holiday temporarily masks the image. Keep the user's
+            // enabled flag, file and preview intact, including manual previews off-date.
+            val customWallpaper=NativeUserWallpaper.rendered.takeIf{
+                NativeUserWallpaper.enabled && (today==null || holiday==null)
+            }
             val skyLayer=rememberGraphicsLayer()
             var skyCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
             val backdrop=remember(skyLayer){GlassWindowBackdrop(skyLayer){skyCoordinates}}
@@ -196,16 +211,6 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action) {
                     original*(1f-dim)+overlay*dim
                 }
             }
-            val chromeContext=androidx.compose.ui.platform.LocalContext.current
-            var today by remember { mutableStateOf(ConsoleHoliday.detectToday()) }
-            val holidayPrefs=remember(chromeContext){
-                chromeContext.getSharedPreferences("native_holiday_v1",android.content.Context.MODE_PRIVATE)
-            }
-            var holidayChoice by remember(holidayPrefs) {
-                val saved=holidayPrefs.getString("choice",HOLIDAY_AUTO)
-                mutableStateOf(saved?.takeIf { id -> id==HOLIDAY_AUTO || id==HOLIDAY_OFF || ConsoleHoliday.entries.any { it.name==id } } ?: HOLIDAY_AUTO)
-            }
-            val holiday=activeHoliday(holidayChoice,today)
             val chooseHoliday: (String) -> Unit = remember(holidayPrefs) {
                 { id ->
                     holidayPrefs.edit().putString("choice",id).apply()
@@ -308,7 +313,7 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action) {
                     val foreground=Color(data.optLong("foreground",0xffeeeeeeL).toInt())
                     val controlForeground=Color(data.optLong("controlForeground",data.optLong("foreground")).toInt())
                     NativeAppTheme(data) {
-                    CompositionLocalProvider(LocalConsoleHoliday provides holiday,LocalHolidayChoice provides holidayChoice,LocalChooseHoliday provides chooseHoliday,LocalNativeBackdrop provides backdrop,LocalNativeUiScale provides data.optDouble("scale",1.0).toFloat().coerceIn(.7f,1.5f),com.kyant.backdrop.catalog.components.LocalGlassBackgroundKey provides ("${customWallpaper?.hashCode()}:${NativeUserWallpaper.transparency}:${NativeUserWallpaper.dim}:${data.optLong("foreground")}:${data.optString("theme")}:${data.optLong("background")}:${data.optDouble("scale")}"),com.kyant.backdrop.catalog.components.LocalGlassInitialLuminance provides initialLuminance,com.kyant.backdrop.catalog.components.LocalGlassDynamicBackground provides dynamicGlassBackground,GlassMaterial.LocalActive provides (resumed&&!moving),GlassMaterial.LocalReducedMotion provides data.optBoolean("reducedMotion"),GlassMaterial.LocalControls provides glassControls,GlassMaterial.LocalBlurEnabled provides data.optBoolean("glassBlur",true)) {
+                    CompositionLocalProvider(LocalWallpaperVisible provides (customWallpaper!=null),LocalConsoleHoliday provides holiday,LocalHolidayChoice provides holidayChoice,LocalChooseHoliday provides chooseHoliday,LocalNativeBackdrop provides backdrop,LocalNativeUiScale provides data.optDouble("scale",1.0).toFloat().coerceIn(.7f,1.5f),com.kyant.backdrop.catalog.components.LocalGlassBackgroundKey provides ("${customWallpaper?.hashCode()}:${NativeUserWallpaper.transparency}:${NativeUserWallpaper.dim}:${data.optLong("foreground")}:${data.optString("theme")}:${data.optLong("background")}:${data.optDouble("scale")}"),com.kyant.backdrop.catalog.components.LocalGlassInitialLuminance provides initialLuminance,com.kyant.backdrop.catalog.components.LocalGlassDynamicBackground provides dynamicGlassBackground,GlassMaterial.LocalActive provides (resumed&&!moving),GlassMaterial.LocalReducedMotion provides data.optBoolean("reducedMotion"),GlassMaterial.LocalControls provides glassControls,GlassMaterial.LocalBlurEnabled provides data.optBoolean("glassBlur",true)) {
                     key(navigationGeneration){NativeNavHost(nativeDocumentRoute(baseData),base?:currentPrepared!!,data.optBoolean("reducedMotion"),
                         modifier=Modifier.fillMaxSize().then(if(android.os.Build.VERSION.SDK_INT>=30)Modifier.imePadding() else Modifier),
                         onBack={dispatch.invoke("back",state?.optString("epoch").orEmpty())},root=data.optBoolean("navigationRoot"),previewBack=!prompt,boundaryBack=!prompt,backRoute=data.optString("backRoute").ifEmpty{if(data.optBoolean("returnToMenu"))restoredParent?.let{nativeDocumentRoute(it.data)}?:menuReturnRoute else ""},restoredParent=restoredParent,liveMenuInput=data.has("menu")&&!prompt&&!menuHandoff&&!readingBeforeHandoff&&!data.has("overlay"),onMotion={navMoving=it}) { prepared ->
@@ -352,7 +357,7 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action) {
                                 key(page.getString("epoch")) { NativeSpeedTestView(st,page,backdrop,resumed,pageDispatch) }
                             }
                             page.optJSONObject("schedule")?.let { sched ->
-                                key(page.getString("epoch")) { NativeScheduleView(sched,page,backdrop,pageDispatch) }
+                                key(page.getString("epoch")) { NativeScheduleView(sched,page,backdrop,pageDispatch,reader,resumed&&interactive) }
                             }
                             page.optJSONObject("picker")?.let { picker ->
                                 val density=androidx.compose.ui.platform.LocalDensity.current

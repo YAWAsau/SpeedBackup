@@ -1,5 +1,5 @@
 // Generated from pinned Apache-2.0 OpenCC dictionaries. Do not edit by hand.
-pub const UNCOMPRESSED_BYTES: usize = 2654637;
+pub const UNCOMPRESSED_BYTES: usize = 2655197;
 pub const S2TWP_NORMALIZE: &[&[usize]] = &[&[0]];
 pub const S2TWP_SEGMENT: &[usize] = &[1];
 pub const S2TWP_CHAIN: &[&[usize]] = &[&[1, 2], &[3, 4, 5]];

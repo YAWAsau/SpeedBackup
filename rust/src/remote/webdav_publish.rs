@@ -130,7 +130,7 @@ impl Client<'_, '_> {
         // cannot contain newlines. Older readers fail the path hash safely.
         let pending = if !self.pending {
             ""
-        } else if large_object(t.bytes) {
+        } else if large_object(t.bytes) || self.move_uncertain {
             "\nMOVE_PENDING_LARGE"
         } else {
             "\nMOVE_PENDING"
@@ -257,9 +257,9 @@ impl Client<'_, '_> {
         let mut observe = false;
         let mut unavailable_since = None;
         for index in 0usize.. {
-            // A large asynchronous MOVE (or a lost response) may still be
-            // copying on the server. Observing must never replay the mutation.
-            observe |= large && self.move_uncertain;
+            // Server-side copy latency is independent of the object size.
+            // An ambiguous MOVE must never be replayed, even for a small object.
+            observe |= self.move_uncertain;
             // A count of four exhausted the observation window after only
             // 27 seconds during a proxy outage. Budget consecutive downtime.
             if (observe || (large && self.preflight_failed)) && self.status != "202" {
@@ -346,6 +346,8 @@ impl Client<'_, '_> {
                 break;
             }
         }
+        // Keep the extended cleanup grace after a read-only status probe.
+        self.move_uncertain |= observe;
         false
     }
 }
@@ -353,8 +355,10 @@ fn large_object(bytes: &str) -> bool {
     bytes.parse::<u64>().is_ok_and(|size| size >= 1 << 30)
 }
 fn publish_budget(large: bool, observe: bool) -> Duration {
-    Duration::from_secs(if observe {
+    Duration::from_secs(if observe && large {
         3600
+    } else if observe {
+        900
     } else if large {
         600
     } else {
@@ -405,6 +409,12 @@ fn large_move_observation_outlives_three_minutes_without_unbounded_retries() {
     let after = Duration::from_secs(240);
     assert!(large_object("6394749437"));
     assert!(!large_object("1073741823"));
+    assert_eq!(publish_budget(false, false).as_secs(), 180);
+    assert_eq!(publish_budget(false, true).as_secs(), 900);
+    assert_eq!(publish_budget(true, true).as_secs(), 3600);
+    assert_eq!(next_delay(40, "202", false, true, false, Duration::from_secs(900)), Some(0));
+    assert_eq!(next_delay(10, "202", false, true, false, after), Some(30));
+    assert_eq!(next_delay(10, "403", false, true, false, after), None);
     assert_eq!(next_delay(10, "202", true, true, false, after), Some(30));
     assert_eq!(next_delay(10, "423", true, false, false, after), Some(30));
     assert_eq!(next_delay(10, "423", false, false, false, after), None);

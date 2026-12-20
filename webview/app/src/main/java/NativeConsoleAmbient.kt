@@ -103,6 +103,7 @@ internal enum class ConsoleHoliday(val label: String, val greeting: String) {
     }
 }
 
+internal val LocalWallpaperVisible = androidx.compose.runtime.compositionLocalOf { false }
 internal val LocalConsoleHoliday = androidx.compose.runtime.compositionLocalOf<ConsoleHoliday?> { null }
 
 internal const val HOLIDAY_AUTO = "auto"

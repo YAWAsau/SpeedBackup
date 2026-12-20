@@ -14,6 +14,7 @@ val projectRelease = releaseMetadata.getProperty("build")
 val nativeBytes = providers.fileContents(rootProject.layout.projectDirectory.file("../tools/speednative")).asBytes.get()
 val nativeSha256 = MessageDigest.getInstance("SHA-256").digest(nativeBytes).joinToString("") { "%02x".format(it) }
 android {
+    sourceSets["main"].java.srcDir("../../shared/notifications")
  namespace = "io.github.yawasau.speedbackup.webview"
  compileSdkVersion("android-37.2")
  defaultConfig { applicationId = "io.github.yawasau.speedbackup.webview"; minSdk = 28; targetSdk = 36; versionCode = releaseMetadata.getProperty("versionCode").toInt(); versionName = projectRelease }
@@ -63,10 +64,17 @@ dependencies {
  implementation("androidx.compose.material:material-icons-extended:1.7.8")
  implementation("com.materialkolor:material-kolor-material3:6.1.0")
  implementation("com.github.topjohnwu.libsu:core:6.0.0-4910d8dc-SNAPSHOT")
- implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-25f832f-sb3-SNAPSHOT")
- implementation("top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-25f832f-sb3-SNAPSHOT")
- implementation("top.yukonga.miuix.kmp:miuix-icons-android:0.9.5-b00169b-sb1-SNAPSHOT")
- implementation("top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-25f832f-sb3-SNAPSHOT")
+ val miuixVersion = "0.9.5-797f6c2-sb5-SNAPSHOT"
+ implementation("top.yukonga.miuix.kmp:miuix-core-android:$miuixVersion")
+ implementation("top.yukonga.miuix.kmp:miuix-ui-android:$miuixVersion")
+ implementation("top.yukonga.miuix.kmp:miuix-glass-android:$miuixVersion")
+ implementation("top.yukonga.miuix.kmp:miuix-preference-android:$miuixVersion")
+ implementation("top.yukonga.miuix.kmp:miuix-nav-android:$miuixVersion")
+ // Keep the old vector collection without letting its hash select an older core.
+ implementation("top.yukonga.miuix.kmp:miuix-icons-android:0.9.5-b00169b-sb1-SNAPSHOT") {
+  exclude(group = "top.yukonga.miuix.kmp", module = "miuix-core")
+  exclude(group = "top.yukonga.miuix.kmp", module = "miuix-core-android")
+ }
  implementation("com.materialkolor:material-color-utilities:6.1.0")
  implementation("io.github.kyant0:shapes-android:1.2.1")
  implementation("androidx.compose.foundation:foundation:1.13.1")

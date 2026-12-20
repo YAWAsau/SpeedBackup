@@ -16,7 +16,7 @@ fn elapsed(seconds: u64) -> String {
 }
 pub(super) fn last_backup(date: &str) -> Result {
     let when = crate::speedscan::debug_archive::since_backup(date)
-        .map(elapsed)
+        .map(|seconds| tr(&elapsed(seconds)))
         .unwrap_or_else(|| date.to_owned());
     ui("", &format!("上次備份時間{when}"))
 }

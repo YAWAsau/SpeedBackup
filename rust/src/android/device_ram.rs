@@ -158,7 +158,7 @@ pub fn mv_fallback() -> Option<MvFacts> {
     static RESULT: std::sync::OnceLock<Option<MvFacts>> = std::sync::OnceLock::new();
     RESULT
         .get_or_init(|| {
-            let mut command = Command::new(std::env::current_exe().ok()?);
+            let mut command = crate::multicall::native_command(std::env::current_exe().ok()?);
             command.args(["speedscan", "ram-devinfo-read", "mv"]);
             parse_mv(&collect(command, Duration::from_millis(300))?)
         })
@@ -228,7 +228,7 @@ fn collect(mut command: Command, budget: Duration) -> Option<String> {
 pub fn fallback() -> Option<(&'static str, u32)> {
     static RESULT: std::sync::OnceLock<Option<(&'static str, u32)>> = std::sync::OnceLock::new();
     *RESULT.get_or_init(|| {
-        let mut command = Command::new(std::env::current_exe().ok()?);
+        let mut command = crate::multicall::native_command(std::env::current_exe().ok()?);
         command.args(["speedscan", "ram-devinfo-read"]);
         let text = collect(command, Duration::from_millis(300))?;
         parse(&text)

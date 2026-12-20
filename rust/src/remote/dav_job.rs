@@ -230,8 +230,14 @@ impl Job {
             Stdio::inherit(),
         )
     }
-    pub(super) fn ready(&mut self) -> Result<bool> {
-        Ok(self.worker.try_wait()?.is_some())
+    pub(super) fn wait_dirs(
+        &mut self,
+        path: &Path,
+        remaining: Duration,
+        step: Duration,
+        report: impl FnMut() -> Result,
+    ) -> Result<bool> {
+        wait_directory_worker(&mut self.worker, path, remaining, step, report)
     }
     pub(super) fn finish(self) -> Result<(u8, String)> {
         self.finish_by(Duration::from_secs(86400))
@@ -409,4 +415,116 @@ fn managed_status_requires_process_and_http_success() {
     ] {
         assert_eq!(receipt(line, exit).0, expected);
     }
+}
+
+// A notification only schedules a fresh read. Only waitpid proves completion,
+// and Job::finish still verifies the receipt and HTTP result afterwards.
+fn wait_directory_worker(
+    child: &mut OwnedChild,
+    path: &Path,
+    remaining: Duration,
+    step: Duration,
+    mut report: impl FnMut() -> Result,
+) -> Result<bool> {
+    use crate::speedscan::command_lifecycle::wait_activity;
+    use speedbackup_native_rs::event_condition::PathWake;
+    let deadline = Instant::now() + remaining;
+    let mut watch = PathWake::new(&[path]);
+    let mut next = Instant::now();
+    let mut dirty = true;
+    loop {
+        if child.try_wait()?.is_some() {
+            report()?;
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        dirty |= watch.drain() || !watch.armed();
+        if dirty && Instant::now() >= next {
+            report()?;
+            next = Instant::now() + step;
+            dirty = !watch.armed();
+        }
+        let exit = child.exit_event();
+        let now = Instant::now();
+        let left = deadline.saturating_duration_since(now);
+        // Coalesce progress bursts only. Child exit always wakes immediately.
+        let events = watch.fd().filter(|_| !dirty);
+        let timeout = if dirty {
+            left.min(next.saturating_duration_since(now))
+        } else {
+            left
+        };
+        // Only when both pidfd and waitid are unavailable, preserve the
+        // original refresh interval as the bounded process-status fallback.
+        wait_activity(&[exit], events.as_slice(), timeout, step.as_millis() as u64)?;
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_exit_preempts_refresh_and_reads_final_progress() -> Result {
+    let path = std::env::temp_dir().join(format!("dav-progress-{}", std::process::id()));
+    struct ProgressFile(PathBuf);
+    impl Drop for ProgressFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let output = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)?;
+    let _cleanup = ProgressFile(path.clone());
+    let mut worker = OwnedChild::spawn(
+        Command::new(if cfg!(target_os = "android") {
+            "/system/bin/sh"
+        } else {
+            "/bin/sh"
+        })
+        .args(["-c", "sleep 0.05 && echo '1 1'"])
+        .stdout(output),
+    )?;
+    let start = Instant::now();
+    let mut final_row = String::new();
+    assert!(wait_directory_worker(
+        &mut worker,
+        &path,
+        Duration::from_secs(5),
+        Duration::from_secs(4),
+        || {
+            final_row = fs::read_to_string(&path).unwrap_or_default();
+            Ok(())
+        }
+    )?);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(final_row.trim(), "1 1");
+    assert!(worker.try_wait()?.unwrap().success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_wait_preserves_deadline() -> Result {
+    let mut worker = OwnedChild::spawn(
+        Command::new(if cfg!(target_os = "android") {
+            "/system/bin/sleep"
+        } else {
+            "/bin/sleep"
+        })
+        .arg("20"),
+    )?;
+    let path = std::env::temp_dir().join("dav-absent-progress");
+    assert!(!wait_directory_worker(
+        &mut worker,
+        &path,
+        Duration::from_millis(50),
+        Duration::from_secs(4),
+        || Ok(())
+    )?);
+    assert!(worker.try_wait()?.is_none());
+    worker.kill()?;
+    worker.wait()?;
+    Ok(())
 }

@@ -1014,7 +1014,8 @@ fn device_list(j: &Session, args: &[String]) -> Result {
         ("Motorola", "motorola_cn"),
         ("Nokia", "nokia_cn"),
         ("nothing", "nothing"),
-        ("nubia", "nubia"),
+        ("nubia", "nubia_cn"),
+        ("nubia_global", "nubia_global_en"),
         ("OnePlus", "oneplus"),
         ("OnePlus_en", "oneplus_en"),
         ("Sony", "sony_cn"),
@@ -1176,7 +1177,7 @@ pub(super) fn collapse(
     if remote && remaining == 0 {
         fs::write(j.tmp.join(".stream_all_apps_fast_skipped"), "")?;
     }
-    let place = if remote { "遠端" } else { "本地" };
+    let place = tr(if remote { "遠端" } else { "本地" });
     j.accounting.merge([0, skipped as u64, 0, 0, 0, 0])?;
     let total = skipped.checked_add(remaining).ok_or_else(invalid)?;
     ui(
@@ -1952,6 +1953,7 @@ fn edit_selection(
     list: &str,
     before: &str,
     offered: &str,
+    omitted_media: bool,
     ssaid: bool,
 ) -> Result<u8> {
     use super::super::super::command_lifecycle::{parent_guard, OwnedChild};
@@ -1983,7 +1985,8 @@ fn edit_selection(
         .mode(0o600)
         .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
         .open(report.join("ui.log"))?;
-    cmd.env("SPEEDBACKUP_SELECTION_ORIGIN", origin)
+    cmd.env("SPEEDBACKUP_MEDIA_OMITTED", if omitted_media { "1" } else { "0" })
+        .env("SPEEDBACKUP_SELECTION_ORIGIN", origin)
         .env("SPEEDBACKUP_SELECTION_BEFORE", before)
         .env("SPEEDBACKUP_SELECTION_REPORT", report)
         .env("SPEEDBACKUP_SELECTION_FLOW", mode)
@@ -2059,6 +2062,7 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
         }
     }
     let mut remote_inventory = None;
+    let mut omitted_media = false;
     if rc == 0 {
         let user = crate::unixsock::root_daemon_client::current_user();
         let prepared = match mode {
@@ -2090,7 +2094,7 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
                     },
                 )?;
                 remote_inventory = Some(inventory);
-                result
+                result.map(|omitted| omitted_media = omitted)
             }
             _ => regenerate(j, root, &report, &user),
         };
@@ -2132,6 +2136,12 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
             )?;
         }
     } else if mode == "media" {
+        use crate::speedscan::applist_web::rescue_media;
+        if root.join("Media").is_dir() {
+            rescue_media::record(&report, &rescue_media::local(&root.join("Media"))?)?;
+        } else {
+            rescue_media::record(&report, &Default::default())?;
+        }
         let _ = selector_inventory(&report);
     }
     let rc = page.finish("ready")?;
@@ -2139,7 +2149,7 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
         return cancel(rc);
     }
     let offered = extras(mode, root, ssaid, values)?;
-    let rc = edit_selection(&report, mode, root, list, &before, &offered, ssaid)?;
+    let rc = edit_selection(&report, mode, root, list, &before, &offered, omitted_media, ssaid)?;
     if rc != 20 {
         return cancel(rc);
     }
@@ -2163,7 +2173,15 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
         return Err(invalid());
     }
     let mut approved = String::new();
-    if mode == "remote" || ssaid {
+    let manual = report.join("rescue-approved");
+    let has_recovery = manual.try_exists()?;
+    if has_recovery {
+        receipts.copy(
+            &manual,
+            &j.tmp.join(format!("selection-approved.{suffix}.media")),
+        )?;
+    }
+    if mode == "remote" || ssaid || has_recovery {
         let path = j.tmp.join(format!("selection-approved.{suffix}"));
         receipts.copy(&report.join("approved"), &path)?;
         approved = text(&path)?.to_owned();

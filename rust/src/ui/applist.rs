@@ -62,7 +62,7 @@ pub(crate) fn decode_input(bytes: Vec<u8>) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "invalid UTF-8".into())
 }
 
-fn preload(pkg: &str) -> bool {
+pub(crate) fn preload(pkg: &str) -> bool {
     [
         "com.oneplus.",
         "com.miui.",

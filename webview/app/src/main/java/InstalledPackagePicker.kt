@@ -6,20 +6,6 @@ import org.json.JSONObject
 private val entryToken = Regex("\\S+")
 private fun activeTokens(line: String) = entryToken.findAll(line).takeWhile { it.value.first() !in "#＃!！" }
 
-// Matches rust/src/ui/applist.rs::preload() for removable ROM preinstalled apps.
-private val preloadPrefixes = listOf(
-    "com.oneplus.", "com.miui.", "com.xiaomi.", "com.oppo.",
-    "com.flyme.", "com.meizu.", "com.coloros."
-)
-private val preloadExact = setOf(
-    "com.android.soundrecorder", "com.mfashiongallery.emag", "com.mi.health",
-    "com.duokan.phone.remotecontroller", "com.android.calendar", "com.android.deskclock",
-    "com.google.android.safetycore", "com.google.android.contactkeys",
-    "com.google.android.apps.messaging", "com.google.android.calendar"
-)
-private fun isPreloadPackage(pkg: String): Boolean =
-    preloadPrefixes.any { pkg.startsWith(it) } || pkg in preloadExact
-
 internal class InstalledPackagePicker(
     private val user: Int,
     private val listKey: String,
@@ -32,30 +18,19 @@ internal class InstalledPackagePicker(
     var entries: List<Pair<String,String>>? = null
     var failed = false
 
-    private fun fetch(api: NativeApi, filter: String): List<Pair<String,String>> {
-        val rows=JSONArray(api.post("installed-packages","$user\t$filter"))
-        return (0 until rows.length()).map { index ->
-            val row=rows.getJSONArray(index)
-            row.getString(0) to row.getString(1)
-        }
-    }
-
     fun load(api: NativeApi): List<Pair<String,String>> {
-        val items = when (listKey) {
-            "system" -> fetch(api, "system")
-            "whitelist" -> {
-                val systemPkgs = fetch(api, "system").map { it.first }.toSet()
-                fetch(api, "all").filter { (pkg, _) ->
-                    (pkg !in systemPkgs && isPreloadPackage(pkg)) || pkg in originalPackages
-                }
+        val rows = JSONArray(api.post("installed-packages", "$user\tpicker"))
+        val items = (0 until rows.length()).mapNotNull { index ->
+            val row = rows.getJSONObject(index)
+            val pkg = row.getString("package")
+            val system = row.getBoolean("system")
+            val include = when (listKey) {
+                "system" -> system
+                "whitelist", "blacklist" -> pkg in originalPackages ||
+                    (!system && row.optBoolean("preload") == (listKey == "whitelist"))
+                else -> true
             }
-            "blacklist" -> {
-                val systemPkgs = fetch(api, "system").map { it.first }.toSet()
-                fetch(api, "all").filter { (pkg, _) ->
-                    (pkg !in systemPkgs && !isPreloadPackage(pkg)) || pkg in originalPackages
-                }
-            }
-            else -> fetch(api, "all")
+            if (include) pkg to row.getString("label") else null
         }
         return items.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { item: Pair<String,String> -> item.second }.thenBy { it.first })
     }

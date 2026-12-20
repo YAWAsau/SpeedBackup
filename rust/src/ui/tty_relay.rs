@@ -1,6 +1,6 @@
 //! One optional-UI writer per shell. Only the private FIFO description is shared
 //! with the producer; the terminal always has a separate nonblocking open.
-use speedbackup_native_rs::{pidfd_open, poll, PollFd, O_CLOEXEC, O_NONBLOCK};
+use speedbackup_native_rs::{poll, ExitEvent, PollFd, O_CLOEXEC, O_NONBLOCK};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -593,9 +593,7 @@ pub(super) fn run(
         return 125;
     }
     let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
-    let parent_fd = pidfd_open(parent)
-        .ok()
-        .map(|fd| unsafe { File::from_raw_fd(fd) });
+    let mut parent_fd = ExitEvent::open(parent);
     if process_start(parent) != Some(parent_start) {
         let _ = fs::remove_file(socket_path);
         return 2;
@@ -637,7 +635,7 @@ pub(super) fn run(
             finish_parent_output(&mut fifo, &mut tty, &mut queue, &mut stats, paused);
             break;
         }
-        if parent_check.elapsed() >= Duration::from_secs(1) {
+        if parent_fd.is_none() && parent_check.elapsed() >= Duration::from_secs(1) {
             if process_start(parent) != Some(parent_start) {
                 finish_parent_output(&mut fifo, &mut tty, &mut queue, &mut stats, paused);
                 break;
@@ -919,6 +917,12 @@ pub(super) fn run(
             poll(fds.as_mut_ptr(), fds.len() as _, ms);
         }
         if parent_index.map(|i| fds[i].revents != 0).unwrap_or(false) {
+            if parent_fd.as_ref().is_some_and(ExitEvent::is_hint)
+                && process_start(parent) == Some(parent_start)
+            {
+                parent_fd = None;
+                continue;
+            }
             finish_parent_output(&mut fifo, &mut tty, &mut queue, &mut stats, paused);
             break;
         }

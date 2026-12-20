@@ -17,6 +17,16 @@ grep -q 'stage=mkdir rc=0 reason=output_match' remote_smb_write_precheck.log
 grep -q NT_STATUS_ACCESS_DENIED remote_smb_write_precheck.log
 if grep -q sample-secret remote_smb_write_precheck.log; then exit 11; fi
 _speedscan_cmd smb-runtime classify <<< 'NT_STATUS_OBJECT_NAME_COLLISION making remote directory \Backup_zstd_0' || exit 12
+if _speedscan_cmd smb-runtime classify <<< 'NT_STATUS_ACCESS_DENIED making remote directory \File exists'; then exit 16; fi
+cat > "$tmp/smbclient" <<'MOCK'
+#!/system/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != "-D" ]; do shift; done
+[ "$#" -eq 4 ] && [ "$2" = 'Folder A\Backup_zstd_0' ] && [ "$3" = "-c" ] && [ "$4" = 'recurse ON; prompt OFF; ls' ] || exit 17
+print -r -- 'cd \Folder A\Backup_zstd_0\: NT_STATUS_OBJECT_NAME_NOT_FOUND'
+exit 1
+MOCK
+size=$(_speedscan_cmd smb-runtime inventory "$tmp" "$tmp" "$tmp/smbclient" "smb://fixture/share/Folder A" "" -N "$tmp/conf" "$$" "" "" size Backup_zstd_0 "" "" 0 "$tmp/list.log" "$tmp" 1 remote "")
+[ "$size" = 0 ] || exit 18
 events(){
     { cat; echo __complete__; } | _speedscan_cmd transfer-link-events wlan2 12:34:56:78:90:ab 100 105
 }

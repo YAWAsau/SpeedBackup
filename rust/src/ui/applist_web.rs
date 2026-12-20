@@ -11,6 +11,8 @@ pub(crate) use selection_flow::{
 pub(crate) use selection_plan::{restore_media_plan, wants_media};
 #[path = "../runtime/process_monitor.rs"]
 mod process_monitor;
+#[path = "rescue_media.rs"]
+pub(crate) mod rescue_media;
 #[path = "selection_plan.rs"]
 pub(super) mod selection_plan;
 #[path = "../storage/timeline_options.rs"]
@@ -188,64 +190,98 @@ impl RequestWake {
         Ok(())
     }
 }
-// All human-facing native output shares the product OpenCC dictionary.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TerminalLang {
+    ZhHant,
+    ZhHans,
+    En,
+}
+// All human-facing native output shares Crowdin i18n tables and the product OpenCC dictionary.
 // Never feed protocol fields, paths or identifiers through this converter.
-fn terminal_simplified(ui: &str, script: &str, fallback: impl FnOnce() -> bool) -> bool {
+fn terminal_lang(ui: &str, script: &str, fallback: impl FnOnce() -> TerminalLang) -> TerminalLang {
     match ui {
-        "zh-Hans" => true,
-        "zh-Hant" => false,
+        "zh-Hans" => TerminalLang::ZhHans,
+        "zh-Hant" => TerminalLang::ZhHant,
+        "en" | "EN" => TerminalLang::En,
         _ => match script {
-            "CN" | "cn" | "zh-Hans" => true,
-            "TW" | "tw" | "zh-Hant" => false,
+            "CN" | "cn" | "zh-Hans" => TerminalLang::ZhHans,
+            "TW" | "tw" | "zh-Hant" => TerminalLang::ZhHant,
+            "EN" | "en" => TerminalLang::En,
             _ => fallback(),
         },
     }
 }
 
-fn render_terminal(text: &str, simplified: bool) -> String {
-    if simplified {
-        super::opencc::t2s(text)
-    } else {
-        text.to_owned()
+fn render_terminal(text: &str, lang: TerminalLang) -> String {
+    match lang {
+        TerminalLang::ZhHant => text.to_owned(),
+        TerminalLang::ZhHans => super::i18n_table::lookup_zh_cn_override(text)
+            .map(str::to_owned)
+            .unwrap_or_else(|| super::opencc::t2s(text)),
+        TerminalLang::En => super::i18n_table::translate_en(text),
     }
 }
 
-fn current_simplified() -> bool {
-    terminal_simplified(
+fn current_terminal_lang() -> TerminalLang {
+    terminal_lang(
         &std::env::var("SPEEDBACKUP_UI_LANGUAGE").unwrap_or_default(),
         &std::env::var("SCRIPT_LANG").unwrap_or_default(),
-        || matches!(web_language(None).as_deref(), Ok("zh-Hans")),
+        || match web_language(None).as_deref() {
+            Ok("zh-Hans") => TerminalLang::ZhHans,
+            Ok("en") => TerminalLang::En,
+            _ => TerminalLang::ZhHant,
+        },
     )
 }
 
 pub(crate) fn terminal_text(text: &str) -> String {
-    render_terminal(text, current_simplified())
+    render_terminal(text, current_terminal_lang())
 }
 
 // A foreground controller is a separate process with one fixed language.
 // The long-lived web console continues to resolve live preference changes.
 pub(super) fn session_text(text: &str) -> String {
-    static SIMPLIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    render_terminal(text, *SIMPLIFIED.get_or_init(current_simplified))
+    static LANG: std::sync::OnceLock<TerminalLang> = std::sync::OnceLock::new();
+    render_terminal(text, *LANG.get_or_init(current_terminal_lang))
+}
+
+#[test]
+fn backup_restore_english_output() {
+    let en = |s: &str| render_terminal(s, TerminalLang::En);
+    assert_eq!(en(&format!("上次備份時間{}", en("1天15小時51分前"))), "Last backup: 1d 15h 51m ago");
+    assert_eq!(en("2時13分7秒"), "2h 13m 7s");
+    assert_eq!(format!("{} user · {}: 12 MB", en("恢復"), en("大小")), "Restore user · Size: 12 MB");
+    assert_eq!(en("清理舊簡訊與多媒體訊息備份"), "Clean up old SMS/MMS backups");
+    assert_eq!(en("已經用時:"), "Elapsed:");
+    assert_eq!(en("完成{0}% {1}").replace("{0}", "11").replace("{1}", "").trim(), "11% complete");
+    assert_eq!(en("正在完成 {0} 備份收尾...").replace("{0}", "地圖"), "Finalizing backup for 地圖...");
+    let preview = en("本輪備份預掃完成\n App：106 個\n APK：8 GB\n App 資料：15 GB\n 外部資料 / OBB：4 GB\n 媒體 / 自訂資料夾：0 GB\n 排除快取：5 GB\n 壓縮前總量：23 GB\n 遠端可跳過：1 GB\n Planned：22 GB");
+    assert!(preview.is_ascii() && preview.starts_with("Backup scan complete\n") && preview.ends_with("Planned: 22 GB"), "{preview}");
+    let stats = en("本輪實際處理統計\n 成功 archive：14 個\n 實際封裝 / 壓縮輸入：6 GB\n 壓縮後實際保存 / 傳輸：4 GB\n Space saved：2 GB\n 整體壓縮率：33%\n 壓縮比：1.5:1");
+    assert!(stats.is_ascii() && stats.contains("Space saved: 2 GB"), "{stats}");
 }
 
 #[test]
 fn native_terminal_language_uses_opencc_phrases() {
-    for (ui, script, saved, cn) in [
-        ("zh-Hant", "CN", true, false),
-        ("zh-Hans", "TW", false, true),
-        ("", "cn", false, true),
-        ("", "TW", true, false),
-        ("invalid", "CN", false, true),
-        ("", "", true, true),
-        ("", "", false, false),
+    for (ui, script, saved, expected) in [
+        ("zh-Hant", "CN", TerminalLang::ZhHans, TerminalLang::ZhHant),
+        ("zh-Hans", "TW", TerminalLang::ZhHant, TerminalLang::ZhHans),
+        ("en", "TW", TerminalLang::ZhHant, TerminalLang::En),
+        ("", "cn", TerminalLang::ZhHant, TerminalLang::ZhHans),
+        ("", "TW", TerminalLang::ZhHans, TerminalLang::ZhHant),
+        ("", "EN", TerminalLang::ZhHant, TerminalLang::En),
+        ("invalid", "CN", TerminalLang::ZhHant, TerminalLang::ZhHans),
+        ("", "", TerminalLang::ZhHans, TerminalLang::ZhHans),
+        ("", "", TerminalLang::ZhHant, TerminalLang::ZhHant),
+        ("", "", TerminalLang::En, TerminalLang::En),
     ] {
-        let simplified = terminal_simplified(ui, script, || saved);
-        assert_eq!(simplified, cn);
-        assert_eq!(
-            render_terminal("資料夾", simplified),
-            if cn { "文件夹" } else { "資料夾" }
-        );
+        let lang = terminal_lang(ui, script, || saved);
+        assert_eq!(lang, expected);
+        match lang {
+            TerminalLang::ZhHans => assert_eq!(render_terminal("資料夾", lang), "文件夹"),
+            TerminalLang::ZhHant => assert_eq!(render_terminal("資料夾", lang), "資料夾"),
+            TerminalLang::En => assert!(!render_terminal("資料夾", lang).is_empty()),
+        }
     }
 }
 // Human-facing notices must not abort a successfully detached worker when its
@@ -1064,6 +1100,13 @@ fn serialize_json_rows(rows: &[Row], kind: &str) -> io::Result<String> {
     Ok(out)
 }
 
+#[test]
+fn spaced_label_keeps_package_in_second_field() {
+    let rows = parse_json_rows(r#"{"schema":"speedbackup.list.v1","kind":"apps","items":[{"label":"SB fixture","pkg":"local.sb.reuse1637","enabled":true,"dataOnly":false}]}"#, "apps").unwrap();
+    assert_eq!(export_lines(&rows, "apps", false), "SB_fixture local.sb.reuse1637\n");
+    assert_eq!(export_lines(&rows, "media", false), "SB fixture\n");
+}
+
 fn export_lines(rows: &[Row], kind: &str, active_only: bool) -> String {
     let mut out = String::with_capacity(rows.len() * 40);
     for r in rows {
@@ -1076,7 +1119,13 @@ fn export_lines(rows: &[Row], kind: &str, active_only: bool) -> String {
         if r.data_only {
             out.push('!');
         }
-        out.push_str(&r.label);
+        // The execution format is whitespace-delimited. Match the inventory
+        // projection without altering the editable JSON or media paths.
+        if kind == "apps" && r.label.contains(char::is_whitespace) {
+            out.extend(r.label.chars().map(|c| if c.is_whitespace() { '_' } else { c }));
+        } else {
+            out.push_str(&r.label);
+        }
         if kind == "apps" {
             out.push(' ');
             out.push_str(&r.pkg);
@@ -1454,6 +1503,11 @@ struct Request {
 fn request(stream: &mut UiStream) -> io::Result<Request> {
     let mut progress = ("headers", 0usize, 0usize);
     let result = request_inner(stream, &mut progress);
+    // An abandoned connection with zero request bytes has no HTTP request
+    // to reject. Preserve evidence for partial headers and truncated bodies.
+    if result.as_ref().is_err_and(|e| empty_disconnect(e, progress)) {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    }
     if let Err(e) = &result {
         ui_transport_error(
             "http-read",
@@ -1469,6 +1523,11 @@ fn request(stream: &mut UiStream) -> io::Result<Request> {
     }
     result
 }
+fn empty_disconnect(e: &io::Error, progress: (&str, usize, usize)) -> bool {
+    progress == ("headers", 0, 0) && matches!(e.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)
+}
+
 fn request_inner(
     stream: &mut UiStream,
     progress: &mut (&'static str, usize, usize),
@@ -1660,11 +1719,15 @@ fn localized_error(
     status: &str,
     kind: &str,
     body: &str,
-    simplified: impl FnOnce() -> bool,
+    resolve_lang: impl FnOnce() -> TerminalLang,
 ) -> Option<String> {
     let failed = status.starts_with('4') || status.starts_with('5');
     if kind == "text/plain" {
-        return (failed && !body.is_ascii() && simplified()).then(|| render_terminal(body, true));
+        if !failed || body.is_ascii() {
+            return None;
+        }
+        let lang = resolve_lang();
+        return (lang != TerminalLang::ZhHant).then(|| render_terminal(body, lang));
     }
     // Keep application data, addresses, credentials and machine-readable codes unchanged.
     if kind != "application/json" || (!failed && !body.contains("\"error\"")) {
@@ -1674,19 +1737,26 @@ fn localized_error(
     let fields = value.as_object_mut()?;
     let rejected = failed || fields.get("ok").and_then(|v| v.as_bool()) == Some(false);
     let mut changed = false;
-    let mut enabled = Some(simplified);
+    let mut resolver = Some(resolve_lang);
+    let mut active_lang = None;
     for key in ["error", "message", "hint"] {
         if !rejected && key != "error" {
             continue;
         }
         if let Some(item) = fields.get_mut(key) {
             if let Some(text) = item.as_str().filter(|s| !s.is_ascii()) {
-                if let Some(check) = enabled.take() {
-                    if !check() {
-                        return None;
+                let lang = match active_lang {
+                    Some(l) => l,
+                    None => {
+                        let l = resolver.take().map(|f| f()).unwrap_or(TerminalLang::ZhHant);
+                        if l == TerminalLang::ZhHant {
+                            return None;
+                        }
+                        active_lang = Some(l);
+                        l
                     }
-                }
-                *item = serde_json::Value::String(render_terminal(text, true));
+                };
+                *item = serde_json::Value::String(render_terminal(text, lang));
                 changed = true;
             }
         }
@@ -1696,37 +1766,59 @@ fn localized_error(
 #[test]
 fn simplified_errors_preserve_payload() {
     let body = r#"{"ok":false,"error":"已損壞","path":"/資料/檔案","errorKind":"bad_file"}"#;
-    let text = localized_error("200 OK", "application/json", body, || true).expect("localized");
+    let text = localized_error("200 OK", "application/json", body, || TerminalLang::ZhHans)
+        .expect("localized");
     let json: serde_json::Value = serde_json::from_str(&text).expect("json");
     assert_eq!(json["error"], "已损坏");
     assert_eq!(json["path"], "/資料/檔案");
     assert_eq!(json["errorKind"], "bad_file");
+    let en_text = localized_error("200 OK", "application/json", body, || TerminalLang::En)
+        .expect("en localized");
+    let en_json: serde_json::Value = serde_json::from_str(&en_text).expect("en json");
+    assert_eq!(en_json["path"], "/資料/檔案");
+    assert_eq!(en_json["errorKind"], "bad_file");
     assert!(
-        localized_error("400 Bad Request", "text/plain", "請重新選擇", || true)
-            .is_some_and(|s| s == "请重新选择")
+        localized_error("400 Bad Request", "text/plain", "請重新選擇", || {
+            TerminalLang::ZhHans
+        })
+        .is_some_and(|s| s == "请重新选择")
     );
-    assert_eq!(localized_error("200 OK", "text/plain", body, || true), None);
     assert_eq!(
-        localized_error("400 Bad Request", "application/json", body, || false),
+        localized_error("200 OK", "text/plain", body, || TerminalLang::ZhHans),
+        None
+    );
+    assert_eq!(
+        localized_error("400 Bad Request", "application/json", body, || {
+            TerminalLang::ZhHant
+        }),
         None
     );
 }
+#[track_caller]
 fn respond(s: &mut UiStream, status: &str, kind: &str, body: &str) -> io::Result<()> {
     if !status.starts_with('2') {
         ui_transport_error("http-status", status);
     }
-    let translated = localized_error(status, kind, body, current_simplified);
+    let translated = localized_error(status, kind, body, current_terminal_lang);
     let result = respond_inner(s, status, kind, translated.as_deref().unwrap_or(body));
     if let Err(e) = &result {
         ui_transport_error(
             "http-write",
-            &format!("kind={:?} errno={:?}", e.kind(), e.raw_os_error()),
+            &format!("kind={:?} errno={:?} site={}", e.kind(), e.raw_os_error(),
+                std::panic::Location::caller().line()),
         );
     }
     result
 }
 fn respond_inner(s: &mut UiStream, status: &str, kind: &str, body: &str) -> io::Result<()> {
-    write!(s,"HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n{body}",body.len())
+    // Keep small responses in one write. Large bodies are never copied.
+    let mut head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n",body.len());
+    if body.len() <= 4096 {
+        head.push_str(body);
+        return s.write_all(head.as_bytes());
+    }
+    s.write_all(head.as_bytes())?;
+    s.write_all(body.as_bytes())
 }
 // Track replacement as well as content: copying identical JSON is an explicit reset.
 pub(crate) fn selection_revision(path: &Path) -> io::Result<String> {
@@ -2477,6 +2569,45 @@ fn read_theme() -> io::Result<String> {
     ))
 }
 
+// Keep legacy two-column replies for older clients. New pickers need just
+// one inventory snapshot, including the Android system flag and Rust policy.
+fn picker_response(filter: &str, body: String) -> io::Result<String> {
+    if filter != "picker" {
+        return Ok(body);
+    }
+    let rows: Vec<(String, String, bool)> = serde_json::from_str(&body)?;
+    let mut out = Vec::with_capacity(body.len() + rows.len() * 52);
+    out.push(b'[');
+    for (i, (pkg, label, system)) in rows.into_iter().enumerate() {
+        if i != 0 {
+            out.push(b',')
+        }
+        out.extend_from_slice(br#"{"package":"#);
+        serde_json::to_writer(&mut out, &pkg)?;
+        out.extend_from_slice(br#","label":"#);
+        serde_json::to_writer(&mut out, &label)?;
+        write!(
+            out,
+            r#","system":{system},"preload":{}}}"#,
+            crate::applist::preload(&pkg)
+        )?;
+    }
+    out.push(b']');
+    String::from_utf8(out).map_err(|_| err("invalid picker json"))
+}
+
+#[test]
+fn picker_policy_and_legacy_rows() -> io::Result<()> {
+    let raw = r#"[["com.miui.notes","Mi",false],["org.example","a\"b",true]]"#;
+    let v: serde_json::Value = serde_json::from_str(&picker_response("picker", raw.into())?)?;
+    assert_eq!(v[0]["preload"], true);
+    assert_eq!(v[1]["preload"], false);
+    assert_eq!(v[1]["system"], true);
+    assert_eq!(v[1]["label"], "a\"b");
+    assert_eq!(picker_response("all", "[]".into())?, "[]");
+    Ok(())
+}
+
 fn installed_package_rows(request: &str) -> io::Result<String> {
     let (user, filter) = request
         .split_once('\t')
@@ -2484,7 +2615,7 @@ fn installed_package_rows(request: &str) -> io::Result<String> {
     if user.is_empty()
         || user.len() > 5
         || !user.bytes().all(|b| b.is_ascii_digit())
-        || !matches!(filter, "all" | "system")
+        || !matches!(filter, "all" | "system" | "picker")
     {
         return Err(err("invalid package filter"));
     }
@@ -2493,7 +2624,7 @@ fn installed_package_rows(request: &str) -> io::Result<String> {
     let request = format!("hiddenapi\nappInventorySnapshot\n1\n{}\n{args}", args.len());
     if let Ok(payload) = root_dex_reply(request.as_bytes(), LIMIT, 10) {
         if payload.starts_with('[') {
-            return Ok(payload);
+            return picker_response(filter,payload);
         }
     }
     let dex = std::env::current_exe()?.with_file_name("classes.dex");
@@ -2515,7 +2646,7 @@ fn installed_package_rows(request: &str) -> io::Result<String> {
     if !status.success() || !body.starts_with('[') {
         return Err(err("DEX package inventory unavailable"));
     }
-    Ok(body)
+    picker_response(filter,body)
 }
 #[cfg(all(test, target_os = "android"))]
 #[test]
@@ -2554,6 +2685,26 @@ fn settings_picker_matches_android_package_lists() {
     assert!(installed_package_rows("0\tsystem\nrefresh").is_err());
 }
 
+pub(super) fn set_dex_locale(socket: &str, label: &str, language: &str) -> io::Result<()> {
+    let ui = match language {
+        "TW" => "zh-Hant",
+        "CN" => "zh-Hans",
+        "EN" => "en",
+        _ => return Err(err("invalid UI language")),
+    };
+    if label.is_empty() || label.len() > 96
+        || !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(err("invalid label locale"));
+    }
+    let stream = if socket.is_empty() { root_connection()? } else { UiStream::connect(socket)? };
+    let request = format!("set-locale\n{ui}\n{label}\n");
+    if dex_frame(stream, request.as_bytes(), 16, 1)? != "OK\n" {
+        return Err(err("DEX language acknowledgement"));
+    }
+    Ok(())
+}
+
 fn root_connection() -> io::Result<UiStream> {
     let path = ["SPEEDBACKUP_DEX_HEALTH_SOCKET", "SB_ROOT_SOCKET"]
         .into_iter()
@@ -2570,17 +2721,32 @@ pub(crate) fn snapshot(
     limit: usize,
     timeout: u64,
 ) -> Option<io::Result<String>> {
-    if input.len() > 16384
-        || !matches!(
-            op,
-            "ui-theme" | "apk-identity" | "apk-min-sdk" | "webdav-stats"
-        )
+    snapshot_until(op, input, limit, Duration::from_secs(timeout), None)
+}
+
+fn snapshot_allowed(op: &str) -> bool {
+    matches!(op, "ui-theme" | "apk-identity" | "apk-min-sdk" | "webdav-stats"
+        | "device-users" | "webdav-probe" | "wifi-save" | "wifi-restore" | "telephony-probe")
+}
+#[test]
+fn daemon_fast_commands_are_admitted() {
+    for op in ["device-users", "webdav-probe", "wifi-save", "wifi-restore", "telephony-probe"] {
+        assert!(snapshot_allowed(op));
+    }
+    assert!(!snapshot_allowed("wifi-restore\n"));
+}
+
+pub(crate) fn snapshot_until(
+    op: &str, input: &str, limit: usize, budget: Duration,
+    cancel: Option<&super::command_lifecycle::CancelEvent>,
+) -> Option<io::Result<String>> {
+    if input.len() > 16384 || !snapshot_allowed(op)
     {
         return Some(Err(err("invalid snapshot request")));
     }
     let socket = root_connection().ok()?;
     let wire = format!("{op}\n{}\n{input}", input.len());
-    Some(dex_frame(socket, wire.as_bytes(), limit, timeout))
+    Some(dex_exchange(socket, wire.as_bytes(), limit, budget, cancel))
 }
 #[test]
 fn invalid_snapshot_never_requests_a_jvm_retry() {
@@ -2594,11 +2760,16 @@ fn root_dex_reply(request: &[u8], limit: usize, timeout: u64) -> io::Result<Stri
     dex_frame(root_connection()?, request, limit, timeout)
 }
 pub(super) fn dex_frame(
-    mut socket: UiStream,
+    socket: UiStream,
     request: &[u8],
     limit: usize,
     timeout: u64,
 ) -> io::Result<String> {
+    dex_exchange(socket, request, limit, Duration::from_secs(timeout), None)
+}
+
+fn dex_exchange(mut socket: UiStream, request: &[u8], limit: usize, budget: Duration,
+    cancel: Option<&super::command_lifecycle::CancelEvent>) -> io::Result<String> {
     unsafe extern "C" {
         fn getsockopt(fd: i32, l: i32, o: i32, v: *mut std::ffi::c_void, n: *mut u32) -> i32;
     }
@@ -2618,25 +2789,133 @@ pub(super) fn dex_frame(
     {
         return Err(err("DEX peer identity"));
     }
-    socket.set_read_timeout(Some(Duration::from_secs(timeout)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    if budget.is_zero() {return Err(io::ErrorKind::TimedOut.into())}
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let deadline = std::time::Instant::now().checked_add(budget).ok_or_else(|| err("DEX timeout"))?;
+    socket.set_write_timeout(Some(Duration::from_secs(2).min(budget)))?;
     socket.write_all(request)?;
     socket.shutdown(std::net::Shutdown::Write)?;
-    let mut frame = String::new();
-    socket
-        .take((limit + 128) as u64)
-        .read_to_string(&mut frame)?;
-    let (length, body) = frame
-        .strip_prefix("RESULT 0 OK\n")
-        .and_then(|s| s.split_once('\n'))
+    let frame = read_dex_reply(socket, limit, deadline, cancel)?;
+    decode_dex_frame(&frame, limit, request.starts_with(b"wifi-restore\n"))
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum WifiFailure {
+    Busy,
+    Input,
+    Api,
+    Rejected,
+}
+impl std::fmt::Display for WifiFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Wi-Fi restore failed ({self:?})")
+    }
+}
+impl std::error::Error for WifiFailure {}
+
+fn decode_dex_frame(frame: &str, limit: usize, wifi: bool) -> io::Result<String> {
+    let (header, payload) = frame.split_once('\n').ok_or_else(|| err("DEX response"))?;
+    let (length, body) = payload.split_once('\n')
         .ok_or_else(|| err("DEX response"))?;
     if body.len() > limit || length.parse::<usize>().ok() != Some(body.len()) {
         return Err(err("DEX frame length"));
     }
+    if wifi && header == "RESULT 1 FAIL" {
+        // A complete negative acknowledgement is distinct from a broken transport.
+        // Never expose arbitrary data from the peer, or replay a submitted write.
+        let failure = match body {
+            "WIFI_BUSY\n" => WifiFailure::Busy,
+            "WIFI_INPUT\n" => WifiFailure::Input,
+            "WIFI_API\n" => WifiFailure::Api,
+            _ => WifiFailure::Rejected,
+        };
+        return Err(io::Error::other(failure));
+    }
+    if header != "RESULT 0 OK" {
+        return Err(err("DEX response"));
+    }
     Ok(body.to_owned())
 }
 
+#[test]
+fn wifi_restore_requires_complete_ack() {
+    for (code, expected) in [
+        ("WIFI_BUSY", WifiFailure::Busy),
+        ("WIFI_INPUT", WifiFailure::Input),
+        ("WIFI_API", WifiFailure::Api),
+        ("SNAPSHOT_UNAVAILABLE", WifiFailure::Rejected),
+        ("sensitive", WifiFailure::Rejected),
+    ] {
+        let frame = format!("RESULT 1 FAIL\n{}\n{code}\n", code.len() + 1);
+        let error = decode_dex_frame(&frame, 4096, true).unwrap_err();
+        assert_eq!(error.get_ref().unwrap().downcast_ref::<WifiFailure>(), Some(&expected));
+        assert!(!error.to_string().contains(code));
+        for malformed in [&frame[..frame.len() - 1], "RESULT 1 FAIL\n", ""] {
+            let err = decode_dex_frame(malformed, 4096, true).unwrap_err();
+            assert!(err.get_ref().and_then(|e| e.downcast_ref::<WifiFailure>()).is_none());
+        }
+        assert!(decode_dex_frame(&frame, 4096, false).is_err());
+    }
+    assert_eq!(decode_dex_frame("RESULT 0 OK\n2\nok", 2, true).unwrap(), "ok");
+}
+
+fn read_dex_reply(mut socket: UiStream, limit: usize, deadline: std::time::Instant,
+    cancel: Option<&super::command_lifecycle::CancelEvent>) -> io::Result<String> {
+    use speedbackup_native_rs::{poll, PollFd, POLLIN};
+    let mut fds = [
+        PollFd { fd: socket.as_raw_fd(), events: POLLIN, revents: 0 },
+        PollFd { fd: cancel.map_or(-1, |c| c.fd()), events: POLLIN, revents: 0 },
+    ];
+    let mut frame = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+        let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        if unsafe { poll(fds.as_mut_ptr(), 2, ms) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted { continue; }
+            return Err(e);
+        }
+        if fds[1].revents != 0 { return Err(io::ErrorKind::Interrupted.into()); }
+        if fds[0].revents == 0 { continue; }
+        let n = socket.read(&mut buf)?;
+        if n == 0 { return String::from_utf8(frame).map_err(|_| err("DEX encoding")); }
+        if frame.len()+n > limit.saturating_add(128) { return Err(err("DEX response too large")); }
+        frame.extend_from_slice(&buf[..n]);
+    }
+}
+
+#[test]
+fn cancel_partial_dex_response() -> io::Result<()> {
+    use std::time::Instant;
+    let (a,mut b) = UiStream::pair()?;
+    b.write_all(b"RESULT 0 OK")?;
+    let cancel = super::command_lifecycle::CancelEvent::new()?;
+    cancel.store(true, std::sync::atomic::Ordering::Release);
+    let e = read_dex_reply(a, 128, Instant::now()+Duration::from_secs(1), Some(&cancel)).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    Ok(())
+}
+
 fn device_users() -> io::Result<String> {
+    if let Some(Ok(raw)) = snapshot("device-users", "", 4096, 3) {
+        if let Ok(ids) = serde_json::from_str::<Vec<u32>>(raw.trim()) {
+            let users: std::collections::BTreeSet<u32> = ids.into_iter().collect();
+            if !users.is_empty() {
+                return Ok(format!(
+                    "[{}]",
+                    users
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+        }
+    }
     let (status, text) = bounded_output(Command::new("/system/bin/pm").args(["list", "users"]), 3)?;
     if !status.success() {
         return Err(err("無法列出手機使用者"));
@@ -2884,7 +3163,7 @@ impl ReturnTask {
             )
             .env(
                 "SPEEDBACKUP_UI_LANGUAGE",
-                web_language(None).unwrap_or_else(|_| "zh-Hant".into()),
+                web_language(None).unwrap_or_else(|_| default_ui_language().into()),
             )
             .args(["/system/bin", "com.xayah.dex.AppListReturn"]);
         if let Some(url) = url {
@@ -3639,6 +3918,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
             };
             let req = match req {
                 Ok(v) => v,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
                 Err(_) => {
                     let _ = respond(&mut stream, "400 Bad Request", "text/plain", "請求格式錯誤");
                     continue;
@@ -3851,6 +4131,20 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                         {
                             return Err(err("路徑選擇請求無效"));
                         }
+                        if parts[0] == "rescue"
+                            && parts[1] == "Output_path"
+                            && !rescue_media::offers(&flow).is_empty()
+                        {
+                            return picker_listing(
+                                Path::new("/sdcard"),
+                                parts[3],
+                                parts[2].parse().map_err(|_| err("頁碼無效"))?,
+                                false,
+                                parts.get(4) == Some(&"1"),
+                                parts.get(5).copied().unwrap_or("name"),
+                                parts.get(6) == Some(&"1"),
+                            );
+                        }
                         let state = configs
                             .get(parts[0])
                             .and_then(|v| v.as_ref().ok())
@@ -3972,9 +4266,6 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                     } else {
                         let busy = packages_busy.clone();
                         std::thread::spawn(move || {
-                            // The whitelist and blacklist request system then all.
-                            // Release the inventory lock before the first reply can
-                            // trigger its follow-up request on another connection.
                             let rows = installed_package_rows(&req.body);
                             busy.store(false, std::sync::atomic::Ordering::Release);
                             match rows {
@@ -4046,7 +4337,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                     };
                     let available = |k: &str| configs.get(k).is_some_and(|v| v.is_ok());
                     let body = format!(
-                    "{{\"apps\":{},\"backup\":{},\"restore\":{},\"panel\":{},\"managed\":{},\"choiceScope\":{},\"choiceBefore\":{},\"choiceRevision\":{},\"extras\":{},\"flow\":{},\"mode\":{},\"discoverySetup\":{},\"authSetup\":{}}}",
+                    "{{\"apps\":{},\"backup\":{},\"restore\":{},\"panel\":{},\"managed\":{},\"choiceScope\":{},\"choiceBefore\":{},\"choiceRevision\":{},\"extras\":{},\"flow\":{},\"rescueMedia\":{},\"mediaOmitted\":{},\"mode\":{},\"discoverySetup\":{},\"authSetup\":{}}}",
                     session.is_ok(),
                     available("backup"),
                     available("restore"),
@@ -4057,6 +4348,8 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                     json(&session.as_ref().ok().and_then(|s|selection_revision_parts(&s.original, &s.metadata).ok()).unwrap_or_default()),
                     json(&std::env::var("SPEEDBACKUP_PICKER_EXTRAS").unwrap_or_default()),
                     json(&flow),
+                    serde_json::to_string(&rescue_media::offers(&flow)).unwrap(),
+                    flow == "remote" && std::env::var("SPEEDBACKUP_MEDIA_OMITTED").as_deref() == Ok("1"),
                     json(selection.unwrap_or_else(||args.get(4).map(String::as_str).unwrap_or("apps"))),
                     discovery_setup,
                     auth_setup
@@ -4247,7 +4540,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                         }
                     }
                     if remote_manage_cancel
-                        || (matches!(flow.as_str(), "remote" | "restore")
+                        || ((flow == "remote" || selection_flow::local_cancel_ack(&flow))
                             && !configs_saved
                             && !auth_setup
                             && std::env::var("SPEEDBACKUP_LOCAL_CANCEL_ACK").as_deref() == Ok("1"))
@@ -4267,9 +4560,6 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                         && (selection.is_some() || !flow.is_empty() || auth_setup)
                     {
                         return Ok(130);
-                    }
-                    if !configs_saved && !auth_setup && selection_flow::local_cancel_ack(&flow) {
-                        return Ok(21);
                     }
                     if !configs_saved
                         && !auth_setup
@@ -4568,6 +4858,7 @@ pub(crate) use web_menu::{choose, is_custom_archive_name, prompt_menu};
 mod web_connection;
 #[path = "web_console.rs"]
 mod web_console;
+pub(crate) use web_console::power_hint_at;
 pub(super) use web_console::{
     session_interactive, session_note, short_action, stop_supervised, tool_event, tool_result,
 };
@@ -4591,13 +4882,27 @@ pub fn speedtest(args: &[String]) -> i32 {
     web_speedtest::run(args)
 }
 
+// Resolve missing preferences without a Binder call or a subprocess.
+fn default_ui_language() -> &'static str {
+    let mut locale = crate::speedscan::diagnostic_session::property("persist.sys.locale");
+    if locale.is_empty() {
+        locale = crate::speedscan::diagnostic_session::property("ro.product.locale");
+    }
+    match super::opencc::script_language::selection("", &locale).0 {
+        "CN" => "zh-Hans",
+        "TW" => "zh-Hant",
+        _ => "en",
+    }
+}
+
 fn web_language(save: Option<&str>) -> io::Result<String> {
-    web_preference(
+    let language = web_preference(
         "language",
-        "zh-Hant",
-        |v| matches!(v, "zh-Hant" | "zh-Hans"),
+        "auto",
+        |v| matches!(v, "zh-Hant" | "zh-Hans" | "en" | "auto"),
         save,
-    )
+    )?;
+    Ok(if language == "auto" { default_ui_language().into() } else { language })
 }
 fn valid_appearance(value: &str) -> bool {
     let fields: Vec<_> = value.split('\t').collect();
@@ -4900,7 +5205,7 @@ fn language_request(
                 .is_some_and(|v| v == "text/plain;charset=UTF-8") =>
         {
             (|| -> io::Result<String> {
-                if !matches!(req.body.as_str(), "zh-Hant" | "zh-Hans") {
+                if !matches!(req.body.as_str(), "zh-Hant" | "zh-Hans" | "en" | "auto") {
                     return Err(err("invalid web language"));
                 }
                 if let Some(state) = config {
@@ -4918,7 +5223,14 @@ fn language_request(
                 if let Some(dir) = queue {
                     web_console::queue_language(dir, &req.body)?;
                 }
-                web_language(Some(&req.body))
+                let saved = web_language(Some(&req.body))?;
+                let (code, _, label, _) = super::opencc::script_language::selection(&saved, "");
+                // Standalone editors can run without a daemon. The owner also
+                // reconciles on the next settings load if delivery failed.
+                if let Err(e) = set_dex_locale("", label, code) {
+                    ui_error("preferences", &format!("DEX language update: {e}"));
+                }
+                Ok(saved)
             })()
         }
         _ => Err(err("invalid language request")),
@@ -4940,7 +5252,7 @@ pub fn language_reload(args: &[String]) -> i32 {
     let result = (|| -> io::Result<bool> {
         let output = args.get(2).map(String::as_str);
         if !(2..=3).contains(&args.len())
-            || !matches!(args[1].as_str(), "zh-TW" | "zh-CN")
+            || !matches!(args[1].as_str(), "zh-TW" | "zh-CN" | "en")
             || !matches!(output, None | Some("snapshot" | "language"))
         {
             return Err(err("language-reload arguments"));
@@ -4949,7 +5261,12 @@ pub fn language_reload(args: &[String]) -> i32 {
         let pending = web_console::pending_language()?;
         // Explicit App preference is shared by backup/restore configs, including
         // a different entry directory selected after the original language change.
-        let saved = web_preference("language", "", |v| matches!(v, "zh-Hant" | "zh-Hans"), None)?;
+        let saved = web_preference(
+            "language",
+            "",
+            |v| matches!(v, "zh-Hant" | "zh-Hans" | "en" | "auto"),
+            None,
+        )?;
         let target = pending
             .as_ref()
             .map(|(_, value, _)| value.as_str())
@@ -4999,7 +5316,9 @@ pub fn language_reload(args: &[String]) -> i32 {
         }
         Ok(matches!(
             (target, args[1].as_str()),
-            (Some("0"), "zh-CN") | (Some("1"), "zh-TW")
+            (Some("0"), "zh-CN" | "en")
+                | (Some("1"), "zh-TW" | "en")
+                | (Some("en" | "2"), "zh-TW" | "zh-CN")
         ))
     })();
     match result {
@@ -5088,7 +5407,11 @@ fn preference_rule(key: &str) -> (&'static str, fn(&str) -> bool) {
                     .is_ok_and(|n| n <= 100 && n.to_string() == v)
             })
         }
-        "language" => return ("zh-Hant", |v| matches!(v, "zh-Hant" | "zh-Hans")),
+        "language" => {
+            return ("auto", |v| {
+                matches!(v, "zh-Hant" | "zh-Hans" | "en" | "auto")
+            })
+        }
         "style" => return ("miuix", |v| matches!(v, "miuix" | "material")),
         "material-palette" => {
             return ("TonalSpot", |v| {
@@ -5972,6 +6295,19 @@ mod transport_regression_tests {
         terminal_notice_to(&mut output, "fixture");
         assert_eq!(output, b"fixture\n");
     }
+    #[test]
+    fn response_preserves_utf8_and_exact_length() {
+        for body in ["".to_string(), "測試".to_string(), "a".repeat(4096), "b".repeat(4097)] {
+            let (mut client, mut server) = UiStream::pair().unwrap();
+            respond_inner(&mut server, "200 OK", "text/plain", &body).unwrap();
+            drop(server);
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).unwrap();
+            let (head, got) = raw.split_once("\r\n\r\n").unwrap();
+            assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())));
+            assert_eq!(got, body);
+        }
+    }
     fn parse(bytes: &[u8]) -> (io::Result<Request>, (&'static str, usize, usize)) {
         let (listener, host) = ui_bind().unwrap();
         let mut client = ui_connect(&host).unwrap();
@@ -5985,10 +6321,13 @@ mod transport_regression_tests {
     #[test]
     fn empty_and_truncated_requests_remain_errors_with_byte_evidence() {
         let (r, p) = parse(b"");
+        assert!(empty_disconnect(r.as_ref().err().unwrap(), p));
+        assert!(!empty_disconnect(&io::ErrorKind::TimedOut.into(), p));
         assert_eq!(r.err().unwrap().kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(p, ("headers", 0, 0));
         let (r, p) = parse(b"GET /api/ping");
         assert!(r.is_err());
+        assert!(!empty_disconnect(r.as_ref().err().unwrap(), p));
         assert_eq!(p, ("headers", 13, 0));
         let (r, p) = parse(b"POST /api/close HTTP/1.1\r\nContent-Length: 4\r\n\r\nab");
         assert!(r.is_err());

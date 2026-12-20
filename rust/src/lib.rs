@@ -350,6 +350,32 @@ pub fn pid_alive(pid: i32) -> bool {
     let rc = unsafe { kill(pid, 0) };
     rc == 0 || io::Error::last_os_error().raw_os_error() == Some(1)
 }
+// Neither daemon reads stdin. Pass a kernel-pinned owner across exec without
+// leaving any other inheritable descriptor or requiring a private Android API.
+pub fn daemon_owner_input(owner: &str) -> std::process::Stdio {
+    use std::os::fd::FromRawFd;
+    match owner
+        .parse::<i32>()
+        .ok()
+        .filter(|&id| id > 1)
+        .and_then(|id| pidfd_open(id).ok())
+    {
+        Some(fd) => std::process::Stdio::from(unsafe { std::fs::File::from_raw_fd(fd) }),
+        None => {
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            if let Some(fd) = owner
+                .parse::<i32>()
+                .ok()
+                .filter(|&id| id > 1)
+                .and_then(ExitHint::descriptor)
+            {
+                return std::process::Stdio::from(fd);
+            }
+            std::process::Stdio::null()
+        }
+    }
+}
+
 pub fn pidfd_open(pid: i32) -> io::Result<c_int> {
     if pid <= 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad pid"));
@@ -441,13 +467,27 @@ pub fn wait_pid_identity(pid: i32) -> io::Result<u64> {
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 struct ExitHint {
     fd: File,
-    map: *mut c_void,
+    map: usize,
     size: usize,
 }
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 impl ExitHint {
-    fn open(pid: i32) -> Option<Self> {
+    fn descriptor(pid: i32) -> Option<File> {
         use std::os::fd::FromRawFd;
+        // PERF_ATTR_SIZE_VER0. type=SOFTWARE, config=DUMMY, disabled,
+        // exclude_kernel, exclude_hv. Bind only the specified thread.
+        let mut attr = [0u64; 8];
+        attr[0] = 1 | (64 << 32);
+        attr[1] = 9;
+        attr[5] = 1 | (1 << 5) | (1 << 6);
+        let raw = unsafe { syscall(241, attr.as_ptr(), pid, -1i32, -1i32, 8u64) } as c_int;
+        if raw < 0 {
+            return None;
+        }
+        Some(unsafe { File::from_raw_fd(raw) })
+    }
+    fn open(pid: i32) -> Option<Self> {
+        use std::os::fd::AsRawFd;
         unsafe extern "C" {
             fn getpagesize() -> c_int;
             fn mmap(
@@ -459,25 +499,20 @@ impl ExitHint {
                 offset: i64,
             ) -> *mut c_void;
         }
-        // PERF_ATTR_SIZE_VER0. type=SOFTWARE, config=DUMMY, disabled,
-        // exclude_kernel, exclude_hv. Bind only the specified thread.
-        let mut attr = [0u64; 8];
-        attr[0] = 1 | (64 << 32);
-        attr[1] = 9;
-        attr[5] = 1 | (1 << 5) | (1 << 6);
         let size = usize::try_from(unsafe { getpagesize() })
             .ok()?
             .checked_mul(2)?;
-        let raw = unsafe { syscall(241, attr.as_ptr(), pid, -1i32, -1i32, 8u64) } as c_int;
-        if raw < 0 {
-            return None;
-        }
-        let fd = unsafe { File::from_raw_fd(raw) };
+        let fd = Self::descriptor(pid)?;
+        let raw = fd.as_raw_fd();
         let map = unsafe { mmap(std::ptr::null_mut(), size, 3, 1, raw, 0) };
         if map as isize == -1 {
             return None;
         }
-        Some(Self { fd, map, size })
+        Some(Self {
+            fd,
+            map: map as usize,
+            size,
+        })
     }
 }
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
@@ -487,8 +522,56 @@ impl Drop for ExitHint {
             fn munmap(addr: *mut c_void, len: usize) -> c_int;
         }
         unsafe {
-            munmap(self.map, self.size);
+            munmap(self.map as *mut c_void, self.size);
         }
+    }
+}
+
+/// Read-only lifecycle notification. Never pass this descriptor to pidfd_send_signal.
+/// A perf hangup can also mean leader exit, so callers must recheck process state.
+pub struct ExitEvent(ExitSource);
+enum ExitSource {
+    Native(std::os::fd::OwnedFd),
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    Perf(ExitHint),
+}
+impl std::os::fd::AsRawFd for ExitEvent {
+    fn as_raw_fd(&self) -> i32 {
+        match &self.0 {
+            ExitSource::Native(fd) => fd.as_raw_fd(),
+            #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+            ExitSource::Perf(hint) => hint.fd.as_raw_fd(),
+        }
+    }
+}
+impl ExitEvent {
+    /// Probe exactly the same disabled event and ring as the fallback watcher.
+    pub fn perf_probe() -> bool {
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        {
+            ExitHint::open(std::process::id() as i32).is_some()
+        }
+        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+
+    pub fn native(fd: std::os::fd::OwnedFd) -> Self {
+        Self(ExitSource::Native(fd))
+    }
+    pub fn open(pid: i32) -> Option<Self> {
+        if let Some(fd) = event_condition::exit_fd(pid) {
+            return Some(Self::native(fd));
+        }
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        if pid > 1 {
+            return Some(Self(ExitSource::Perf(ExitHint::open(pid)?)));
+        }
+        None
+    }
+    pub fn is_hint(&self) -> bool {
+        !matches!(self.0, ExitSource::Native(_))
     }
 }
 
@@ -551,6 +634,12 @@ pub fn wait_pid_exit_poll(pid: i32, timeout_ms: i64, tag: &str) -> i32 {
             let d = retry_ms;
             retry_ms = (d * 2).min(1000);
             d
+        } else if hint_fd >= 0 {
+            if timeout_ms > 0 {
+                (timeout_ms - now).clamp(0, i32::MAX as i64)
+            } else {
+                -1
+            }
         } else {
             1000
         };

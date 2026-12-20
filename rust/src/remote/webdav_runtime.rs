@@ -313,6 +313,7 @@ impl<'a> Runtime<'a> {
             cmd,
             process::output(&self.ep.out, false)?,
             process::output(Path::new(&env("SB_DAV_ERR_LOG", "/dev/null")), true)?,
+            self.ep.owner,
         )?;
         let pid = child.id();
         if self.ep.register(pid).is_none() {

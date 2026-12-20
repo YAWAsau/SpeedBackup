@@ -73,7 +73,7 @@ fn reap_active(
     active: &Mutex<Option<u32>>,
     bytes: u64,
 ) -> std::io::Result<std::process::ExitStatus> {
-    let exit = crate::speedscan::command_lifecycle::ExitWait::new(child.id());
+    let exit = crate::speedscan::command_lifecycle::ExitWait::owned(child.id());
     let deadline = Instant::now() + finish_budget(bytes);
     // Serialize reaping and removal with SIGTERM so a recycled PID cannot
     // become a cancellation target. Never hold the mutex while waiting.

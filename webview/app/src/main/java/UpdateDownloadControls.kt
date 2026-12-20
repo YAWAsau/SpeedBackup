@@ -33,6 +33,7 @@ import android.content.IntentFilter
 import android.database.ContentObserver
 import android.os.Build
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 internal data class Transfer(val status:Int,val downloaded:Long=0,val total:Long=-1,val reason:Int=0)
@@ -80,20 +81,36 @@ internal class UpdateDownload(private val context:Context, val release:ApkReleas
         try {
             // DownloadProvider may use another UID. Always query and validate
             // the APK independently, even after a matching broadcast.
-            if(Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver,filter,Context.RECEIVER_EXPORTED)
-            else @Suppress("DEPRECATION") context.registerReceiver(receiver,filter)
-            registered = true
+            try {
+                if(Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver,filter,Context.RECEIVER_EXPORTED)
+                else @Suppress("DEPRECATION") context.registerReceiver(receiver,filter)
+                registered = true
+            } catch (_:SecurityException) {
+                // The provider may still deliver progress and completion changes.
+            }
             try {
                 resolver.registerContentObserver(Uri.parse("content://downloads/my_downloads"),true,observer)
                 observing = true
             } catch (_:SecurityException) {
-                // Restricted providers still deliver ACTION_DOWNLOAD_COMPLETE.
+                // Restricted providers may still deliver ACTION_DOWNLOAD_COMPLETE.
+            } catch (_:IllegalArgumentException) {
+                // Some vendor providers reject descendant observation.
             }
-            changes.trySend(Unit)
-            for(signal in changes) {
+            while(true) {
                 val state = withContext(Dispatchers.IO) { query(id) }
-                if(!consume(state) || state.status !in listOf(DownloadManager.STATUS_PENDING,
-                        DownloadManager.STATUS_RUNNING,DownloadManager.STATUS_PAUSED)) return
+                if(!consume(state)) return
+                when(state.status) {
+                    DownloadManager.STATUS_RUNNING -> {
+                        // A silent provider must not leave progress frozen. Each
+                        // real callback cancels the watchdog and resumes immediately.
+                        withTimeoutOrNull(if(observing) 5_000L else 2_000L) { changes.receive() }
+                    }
+                    DownloadManager.STATUS_PENDING, DownloadManager.STATUS_PAUSED -> {
+                        if(observing && registered) changes.receive()
+                        else withTimeoutOrNull(15_000L) { changes.receive() }
+                    }
+                    else -> return
+                }
             }
         } finally {
             changes.close()

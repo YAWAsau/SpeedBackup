@@ -41,9 +41,9 @@ git = "https://github.com/dtolnay/zmij"
 rev = "35355256734db2c69a19aba4cae98c7fd8e14adf"
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/keepsimple1/mdns-sd?rev=17963990e248884ba8b5f7707f96e46cada59632"]
+[source."git+https://github.com/keepsimple1/mdns-sd?rev=bf4b7b584df06098d8dcffabbe666ed1745b1357"]
 git = "https://github.com/keepsimple1/mdns-sd"
-rev = "17963990e248884ba8b5f7707f96e46cada59632"
+rev = "bf4b7b584df06098d8dcffabbe666ed1745b1357"
 replace-with = "vendored-sources"
 
 [source."git+https://github.com/messense/if-addrs?rev=268d48cb912c9bf62ed7f7cb9e7a91af57dc5c73"]
@@ -56,9 +56,9 @@ git = "https://github.com/pixsper/socket-pktinfo"
 rev = "a9a355af64c84a5d00c7661de442b147d8324e25"
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/rust-lang/libc?rev=50654291e5983661bda8261b57225f06787df6a6"]
+[source."git+https://github.com/rust-lang/libc?rev=898887761a5cc756e40aedf055397feb7a77adce"]
 git = "https://github.com/rust-lang/libc"
-rev = "50654291e5983661bda8261b57225f06787df6a6"
+rev = "898887761a5cc756e40aedf055397feb7a77adce"
 replace-with = "vendored-sources"
 
 [source."git+https://github.com/rust-lang/log?rev=38d4dd42bac93ebca745e1d5e935205275ae8861"]

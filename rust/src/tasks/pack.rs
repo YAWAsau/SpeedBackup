@@ -784,7 +784,7 @@ impl Entry<'_> {
             && !guard::archive_barrier(j, pkg, key, false, owner.is_some_and(|o| o.frozen()))?
         {
             journal.reason("guard_not_quiescent");
-            ui("0", &format!("{}{key}{}", tr("備份"), tr("數據")))?;
+            ui("0", &format!("{} {key} {}", tr("備份"), tr("數據")))?;
             return Ok((74, None));
         }
         let mut metrics = None;
@@ -998,12 +998,12 @@ impl Entry<'_> {
         }
         if self.policy != "apk" || !self.stream {
             let title = match self.policy {
-                "apk" => format!("{}{}{}", tr("備份"), self.apk_count, tr("個Apk")),
+                "apk" => format!("{} {}{}", tr("備份"), self.apk_count, tr("個Apk")),
                 "hma" => tr("備份HMA-OSS配置"),
-                _ => format!("{}{key}{}", tr("備份"), tr("數據")),
+                _ => format!("{} {key} {}", tr("備份"), tr("數據")),
             };
             if rc == 0 {
-                let _ = ui_raw("1", &format!("{title}{}", tr("成功")));
+                let _ = ui_raw("1", &format!("{title} · {}", tr("成功")));
                 let _ = log(&format!("OK: {title}"));
             } else {
                 ui_raw(
@@ -1018,7 +1018,7 @@ impl Entry<'_> {
                     "info",
                     "0",
                     "0",
-                    &format!("{app}: {title}{}", tr("失敗")),
+                    &format!("{app}: {title} · {}", tr("失敗")),
                 );
             }
         }

@@ -173,7 +173,7 @@ fn norm(s: &str) -> String {
         .join("/")
 }
 fn attr(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b"ADNHSR".contains(&b))
+    !s.is_empty() && s.bytes().all(|b| b"ADNHSRn".contains(&b))
 }
 fn safe_rel(s: &str) -> bool {
     !s.is_empty() && !s.contains(['\t', '\r', '\n', '\0']) && !s.split('/').any(|part| part == "..")
@@ -471,6 +471,12 @@ mod selection_migration_tests {
         assert!(stream_directories("webdav", "../base", text).is_err());
     }
     #[test]
+    fn smbclient_extended_file_attributes_are_not_silently_skipped() {
+        let rows=entries("  calls.100.1.1.sbcomm An 4 Thu Dec 17 23:49:57 2026\n  nested Dn 0 Thu Dec 17 23:49:57 2026\n","").unwrap();
+        assert_eq!(rows[0].2, "calls.100.1.1.sbcomm");
+        assert!(rows[1].0.contains('D'));
+    }
+    #[test]
     fn dates_and_pipe_names_are_not_attributes() {
         let rows = entries(
             "  Alpha D 0 Tue Nov 3 20:24:14 2026\n  A|B A 123 Sun Apr 2 10:00:00 2026\n",
@@ -695,10 +701,16 @@ fn size_receipts_are_deduplicated_before_merging() -> io::Result<()> {
     )?;
     assert!(uploaded(&info, &detail, "B", &before).is_err());
     let commits = file("commits");
-    fs::write(&info, "WEBDAV_STREAM_DONE kind=ok rel=B/App/user target=tmp mode=staged sentBytes=123\n")?;
+    fs::write(
+        &info,
+        "WEBDAV_STREAM_DONE kind=ok rel=B/App/user target=tmp mode=staged sentBytes=123\n",
+    )?;
     fs::write(&detail, "")?;
     assert!(uploaded(&info, &detail, "B", &before).is_err());
-    fs::write(&commits, "B/Other app/data\t9\nC/App/user\t1\nB/Other app/data\t11\n")?;
+    fs::write(
+        &commits,
+        "B/Other app/data\t9\nC/App/user\t1\nB/Other app/data\t11\n",
+    )?;
     let map = uploaded_with_commits(&info, &detail, "B", &before, &commits)?;
     assert_eq!(map.tsv, "Other app/data\t11\n");
     fs::remove_dir_all(root)

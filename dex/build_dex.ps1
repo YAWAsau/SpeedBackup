@@ -343,8 +343,8 @@ try {
 $dexBytes = [System.IO.File]::ReadAllBytes($outputDex)
 $dexLatin1 = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString($dexBytes)
 $requiredDexStrings = @(
-    "com/xayah/dex/WebDavDiscoveryUtil",
-    "webdav.lan_discovery.v1",
+    "multicastAcquire",
+    "multicastRelease",
     "webdav.speedbackup_identity.dex.v1",
     "appstate.run_results.v1",
     "appstate.result_files.v1",
@@ -353,7 +353,7 @@ $requiredDexStrings = @(
     "webdav.stream_result.v1",
     "webdav.chunk_write_coalesced.v1",
     "dex.result_contract.v1",
-    "com/xayah/dex/AppStateLocalization",
+    "com/xayah/dex/AppStateLabelBridge",
     "appstate.localization.dex.v1",
     "appstate.localization.raw_plus_cn.v1",
     "webdav.cjk_put_replay_probe.v1",
@@ -371,10 +371,11 @@ $requiredDexStrings = @(
     "optionspreflightrel",
     "dex.process_observer.taskstack_package_guard.v1",
     "PACKAGE_SCOPE_TRIGGER reason=taskstack-top-target",
-    "kill-package-live-rescan-v1",
+    "guard-facts",
+    "observerAction",
     "dex.cgroup_freezer.native_package_kill_live_rescan.v1",
-    "nativeIdentityChecked=true",
-    "numericPidFallback=false",
+    "observerFacts",
+    "observerProbe",
     "dex.display_power.root_daemon.v1"
 )
 foreach ($needle in $requiredDexStrings) {

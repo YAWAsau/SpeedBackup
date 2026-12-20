@@ -254,7 +254,7 @@ public final class AppStateEngine {
                     return capabilities("pretty".equalsIgnoreCase(extra));
                 case "localize":
                 case "localizebatch":
-                    return new EngineResponse(ResultCode.OK, AppStateLocalization.localizeRequest(body));
+                    return new EngineResponse(ResultCode.OK, AppStateLabelBridge.exchange("batch", body));
                 case "snapshot":
                     return snapshot(userId, parsePackageLines(body));
                 case "snapshotfiles":
@@ -284,8 +284,6 @@ public final class AppStateEngine {
                     return frameworkFacts(userId, parsePackageLines(body));
                 case "devicefacts":
                     return new EngineResponse(ResultCode.OK, DeviceFactsUtil.json());
-                case "runresults":
-                    return new EngineResponse(ResultCode.OK, RunResultFiles.reduce(body, extra));
                 case "restore":
                     return processCanonicalBatch("restoreAppStateBatch", userId, body, false, extra);
                 case "verify":
@@ -377,7 +375,7 @@ public final class AppStateEngine {
         addCapability(capabilities, "dex.storage_media_facts.v1", true, false, "storageMediaFacts emits user data/media/emulated path facts; tools still owns restore decisions");
         addCapability(capabilities, "dex.framework_facts.batch.v1", true, false, "frameworkFacts emits compact per-package PM/AppState/AppOps restriction facts for diagnostics; tools still owns plans");
         addCapability(capabilities, "dex.device_facts.v1", true, false, "deviceFacts emits raw Build/SystemProperties facts and ROM hints; tools still owns decisions");
-        addCapability(capabilities, "dex.device_model_name_map.v1", true, false, "Device_List is Dex-builtin only; external tools/Device_List override is intentionally removed");
+        addCapability(capabilities, "dex.device_model_name_map.v1", true, false, "Rust static table resolves deviceFacts without an external Device_List");
         addCapability(capabilities, "dex.build_info.unified_version.v1", true, true, "DexBuildInfo is the single source of truth for public classes.dex version output");
         addCapability(capabilities, "dex.daemon.read_exactly.body_limit.v1", true, true, "daemon framed readExactly rejects negative and oversized bodies above 64 MiB before allocation");
         addCapability(capabilities, "dex.daemon.token_seed_shared.v1", true, true, "shared DaemonBootstrap tokenSeed is used by wake-block, cgroup-freeze, process-observer and uid-net-block token spaces");
@@ -388,8 +386,8 @@ public final class AppStateEngine {
         addCapability(capabilities, "dex.daemon_supervisor.pid_starttime.v1", true, true, "daemon supervisor validates supervised daemon identity by pid plus /proc starttime to avoid pid reuse false-alive");
         addCapability(capabilities, "dex.daemon_supervisor.pid_starttime_cmdline.v1", true, true, "daemon supervisor also verifies /proc cmdline class/mode/socket before treating a pidfile process as the supervised daemon");
         addCapability(capabilities, "dex.cchelper.table_hardening.v1", true, true, "CCHelper uses pinned generated tries, ordered profiles and codepoint-safe fallback; shared APK/Dex conversion");
-        addCapability(capabilities, "dex.device_model_db.entry_count_runtime.v1", true, true, "DeviceModelDb.entryCount returns BY_KEY.size so model count reflects actual normalized map entries");
-        addCapability(capabilities, "dex.device_model_db.entry_count_selfcheck.v1", true, true, "deviceFacts reports expected/runtime DeviceModelDb entry-count equality so generated table shrink/duplication is visible in dex_check");
+        addCapability(capabilities, "dex.device_model_db.entry_count_runtime.v1", true, true, "deviceFacts returns the actual Rust base-table length");
+        addCapability(capabilities, "dex.device_model_db.entry_count_selfcheck.v1", true, true, "Rust compares the base-table length to its expected count for dex_check");
         addCapability(capabilities, "dex.convergence.boundary_100_reviewed.v1", true, true, "records that APK live install stays shell pm/hybrid while Dex/Rust own stable facts, profiles, audits and manifest/planner producers");
         addCapability(capabilities, "appstate.default_home.role_fallback.v1", true, false, "RoleManager HOME holder fallback when resolveActivity returns android/empty");
         addCapability(capabilities, "appstate.default_home.get_home_activities.v1", true, false, "PackageManager getHomeActivities default ComponentName fallback before role/single-candidate fallback");
@@ -412,7 +410,7 @@ public final class AppStateEngine {
         addCapability(capabilities, "dex.root_daemon.ready_before_hiddenapi_init.v1", true, true, "Root daemon publishes READY before hidden-api exemption/bootstrap on Android Canary; HiddenApi initializes lazily per request");
         addCapability(capabilities, "dex.root_daemon.ready_before_hardening.v1", true, true, "Root daemon publishes READY before best-effort daemon hardening on Android Canary; hardening runs after socket bind/READY");
         addCapability(capabilities, "dex.root_daemon.capability_signature.compilefix.v1", true, true, "compilefix: RootDaemon capability rows use the stable addCapability(JsonArray,String,boolean,boolean,String) signature");
-        addCapability(capabilities, "dex.daemon_supervisor.r8_keep.v1", true, true, "keeps DaemonSupervisorUtil in release R8 output so app_process supervisor does not crash with ClassNotFoundException on Android Canary");
+        addCapability(capabilities, "dex.daemon_supervisor.r8_keep.v1", true, true, "native speednative watchdog needs no R8 entry point; retained capability for legacy clients");
         addCapability(capabilities, "appstate.verify.android17_platform_permission_policy.dex.v1", true, true, "Android 17 platform-retained privileged/system permission drift is classified as vendor/platform constrained during verify");
         addCapability(capabilities, "appstate.verify.default_dialer_vendor_classification.dex.v1", true, true, "verify classifies default/system dialer platform-retained WRITE_SECURE_SETTINGS/INTERACT_ACROSS_USERS/full-screen-intent drift as vendor constrained");
         addCapability(capabilities, "appstate.appops_reset.integrated.v1", true, true, "package-scoped");
@@ -487,13 +485,13 @@ public final class AppStateEngine {
         addCapability(capabilities, "dex.process_observer.cgroup_freezer_guard.v1", true, true, "process observer freezes newly awakened high-risk package pids during tar-scope guard and falls back to event-driven force-stop when unavailable");
         addCapability(capabilities, "dex.cgroup_freezer.persistent_restore.v1", true, true, "cgroup freezer persistent state restore/cleanup for unexpected exit or daemon restart");
         addCapability(capabilities, "dex.process_observer.cgroup_freezer_fallback_kill.v1", true, true, "process observer escalates to event-driven force-stop/kill when cgroup freezer is unavailable or verify fails");
-        addCapability(capabilities, "dex.cgroup_freezer.native_helper_optional.v1", true, true, "cgroup freezer lifecycle can use optional native cgfreezer helper for raw /proc and cgroup.freeze hot path, with Java fallback and the same persistent restore semantics");
+        addCapability(capabilities, "dex.cgroup_freezer.native_helper_optional.v1", true, true, "Rust owns raw process and cgroup operations, session decisions and persistent recovery");
         addCapability(capabilities, "dex.process_observer.native_logd_events_optional.v1", true, true, "process observer can use optional native cgfreezer LOG_ID_EVENTS helper as a secondary event source for am_proc_start/am_proc_died, pid cache, and low-overhead new-pid detection");
-        addCapability(capabilities, "dex.cgroup_freezer.native_daemon_optional.v1", true, true, "optional cgfreezerd unix socket daemon provides persistent scan/freeze/thaw/logd event hot path with Dex lifecycle/state fallback");
+        addCapability(capabilities, "dex.cgroup_freezer.native_daemon_optional.v1", true, true, "Rust coordinator owns the persistent cgfreezer connection for scan, freeze, thaw and log events");
         addCapability(capabilities, "dex.cgroup_freezer.batch_daemon_prewarm.v1", true, true, "tools can prewarm/verify native cgfreezerd once at batch start so per-app freeze uses an already-running daemon");
-        addCapability(capabilities, "dex.cgroup_freezer.persistent_batch_session.v1", true, true, "native cgfreezerd stays alive after batch prewarm; each app sends fast SCAN/FREEZE/THAW/KILL commands and resolves uid/pid in C for the current round");
-        addCapability(capabilities, "dex.cgroup_freezer.native_package_atomic.v1", true, true, "native cgfreezerd FREEZE_PKG performs one live C-side package scan and freezes all current package pids in one daemon request while Dex retains token and persistent restore ownership");
-        addCapability(capabilities, "dex.cgroup_freezer.native_package_kill_live_rescan.v1", true, true, "when FREEZE_PKG fails, Dex orders native KILL_PKG live /proc scan+identity-verified SIGKILL, AMS force-stop, then native post-force-stop rescan before legacy Dex escalation");
+        addCapability(capabilities, "dex.cgroup_freezer.persistent_batch_session.v1", true, true, "A run-scoped native daemon serves verified freeze, thaw and kill requests across the batch");
+        addCapability(capabilities, "dex.cgroup_freezer.native_package_atomic.v1", true, true, "Rust FREEZE_SESSION scans and freezes a package in one daemon request and journals the token");
+        addCapability(capabilities, "dex.cgroup_freezer.native_package_kill_live_rescan.v1", true, true, "Rust orders ActivityManager force-stop via Binder before a live identity-checked native rescan");
         addCapability(capabilities, "dex.cgroup_freezer.native_thaw_uid_emergency.v1", true, true, "native THAW_UID is reserved for uncertain native package-freeze cleanup and thaws app-UID cgroup and Binder freezer state");
         addCapability(capabilities, "dex.cgroup_freezer.stop_final_release_thaw_uid.v1", true, true, "cgroupFreezeStop performs a final app-scope THAW_UID release before persistent-state deletion so backup/restore app scopes end thawed even if original Android freezer state was frozen");
         addCapability(capabilities, "dex.cgroup_freezer.process_observer_stop_defer_to_app_scope.v1", true, true, "processObserver cgroup token stop defers thaw/restore while a primary backup/restore app-scope freeze token for the same package is still active; final app-scope THAW_UID performs the release");
@@ -503,8 +501,8 @@ public final class AppStateEngine {
         addCapability(capabilities, "dex.cgroup_freezer.daemon_parent_control.v1", true, true, "cgfreezerd parent handles HELLO/CAPS/PING/STATUS/STOP directly without forking, ensuring complete STOP responses and daemon health counters");
         addCapability(capabilities, "dex.process_observer.dead_event_noop.v1", true, true, "ProcessObserver ignores onProcessDied callbacks when no target process remains alive, avoiding unnecessary cgroup fallback force-stop during restore cleanup");
         addCapability(capabilities, "dex.cgroup_freezer.binder_freeze_optional.v1", true, true, "optional native Binder freezer ioctl barrier before cgroup.freeze, with unsupported/EAGAIN fallback to cgroup freezer");
-        addCapability(capabilities, "dex.cgroup_freezer.v1_fallback_optional.v1", true, true, "optional native cgfreezerd cgroup v1 freezer fallback for older Android/kernel devices when cgroup v2 per-pid freezer is unavailable; Dex lifecycle/state semantics remain unchanged");
-        addCapability(capabilities, "dex.cgroup_freezer.native_scan_package_optional.v1", true, true, "cgroup freezer can use optional native cgfreezer scan-package for low-overhead /proc package pid scanning, with Java fallback");
+        addCapability(capabilities, "dex.cgroup_freezer.v1_fallback_optional.v1", true, true, "The native coordinator supports cgroup v1 devices lacking a v2 per-PID freezer");
+        addCapability(capabilities, "dex.cgroup_freezer.native_scan_package_optional.v1", true, true, "The native coordinator scans live package processes in /proc");
         addCapability(capabilities, "dex.cgroup_freezer.cgroup_first_no_suspend.v1", true, true, "tools starts cgroup freezer before legacy kill/suspend and skips package suspend when freezer token is active");
         addCapability(capabilities, "dex.process_observer.event_pid_freeze_first.v1", true, true, "ProcessObserver attempts cgroup freeze for eventPid even before full /proc scan sees the process");
         addCapability(capabilities, "dex.process_observer.smart_policy.v1", true, true, "tools can choose guard-stop without wake-block for low-risk apps and restricted wake-block for high-risk packages");
@@ -525,7 +523,7 @@ public final class AppStateEngine {
         addCapability(capabilities, "dex.daemon_bootstrap.shared.v1", true, true, "appstate+notify+hiddenapi");
         addCapability(capabilities, "dex.daemon_bootstrap.sequential_guard.v1", true, true, "request-exception-does-not-kill-sequential-daemon");
         addCapability(capabilities, "dex.daemon_hardening.oom_protect.v1", true, true, "daemon best-effort oom_score_adj/renice self-protection");
-        addCapability(capabilities, "dex.daemon_supervisor.watchdog.v1", true, true, "external Dex watchdog can restart killed root-side daemons while owner process is alive");
+        addCapability(capabilities, "dex.daemon_supervisor.watchdog.v1", true, true, "Rust watchdog restarts root-side Dex daemons while the original owner is alive");
         addCapability(capabilities, "dex.http_util.get.v1", true, true, "short-lived HttpUtil get; used by tools Device_List sharded downloader");
         addCapability(capabilities, "dex.device_list.download.v1", false, false, "removed: batch device-list downloader aborted on some Android 16 app_process builds; tools use HttpUtil sharded downloader");
         addCapability(capabilities, "dex.google_package_snapshot.shared.v1", true, true, "install-diagnostics+appstate-verify");
@@ -544,7 +542,7 @@ public final class AppStateEngine {
         addCapability(capabilities, "appstate.runtime_permission_uid_restore.v1", true, true, "clear-package+set-uid-effective-mode");
         addCapability(capabilities, "appstate.permission_flags.stable_mask.v1", true, true, "exclude-os-managed-revoked-compat");
         addCapability(capabilities, "appstate.special_access.deduplicated.v1", true, true, "special-op-owned-by-specialAccess");
-        addCapability(capabilities, "appstate.localization.dex.v1", true, true, "permission+appops+mode+special-cn;raw-fields-preserved");
+        addCapability(capabilities, "appstate.localization.dex.v1", true, true, "Dex compatible batch display labels from Rust for permissions, AppOps, modes and special access");
         addCapability(capabilities, "appstate.localization.raw_plus_cn.v1", true, true, "raw-machine-fields-plus-best-effort-cn-display-fields");
         addCapability(capabilities, "appstate.batch_preflight_validation.v1", true, true, "reject-before-mutation");
         addCapability(capabilities, "appstate.token_sections", false, false, "removed");
@@ -662,12 +660,9 @@ public final class AppStateEngine {
         addCapability(capabilities, "notification.inline_small_icon.v1", true, true, "notifyBatch uses inline SpeedBackup archive-check small icon for pure classes.dex runtime");
         addCapability(capabilities, "notification.brand_color.v1", true, true, "notifyBatch sets SpeedBackup accent color #2F6FED on Notification.Builder");
         addCapability(capabilities, "hiddenapi.lsposed_hiddenapibypass.v1", true, true, "AndroidHiddenApiBypass 6.1 is kept as an optional one-shot helper; failure is reported but does not fail app_process functional gates");
-        addCapability(capabilities, "hiddenapi.daemon.af_unix.v1", true, true, "getPackageUid+getInstallSourceInfo+installSessionCreate+installSessionCommit+forceStopPackageBatch");
+        addCapability(capabilities, "hiddenapi.daemon.af_unix.v1", true, true, "getPackageUid+getInstallSourceInfo+forceStopPackageBatch");
         addCapability(capabilities, "hiddenapi.force_stop_package_batch.daemon.v1", true, true, "single-package-or-batch-force-stop-via-hiddenapi-daemon");
         addCapability(capabilities, "hiddenapi.daemon.response_body.capture.fix.v1", true, true, "ping+forceStopPackageBatch-body-returned-on-socket");
-        addCapability(capabilities, "hiddenapi.install_session.hybrid_write.v1", true, true, "createSession=PlayUID;write=root;commit=PlayUID");
-        addCapability(capabilities, "hiddenapi.install_session.batch", false, false, "removed; use installSessionCreate/installSessionCommit");
-        addCapability(capabilities, "hiddenapi.install_precheck_apks", false, false, "removed; root pm install-write path does not need Play-readable APK precheck");
         addCapability(capabilities, "hiddenapi.hot_cli_removed.v1", true, true, "hot commands are daemon-only");
         addCapability(capabilities, "notification.daemon.af_unix.v1", true, true, "notifyBatch");
         addCapability(capabilities, "notification.hot_cli_removed.v1", true, true, "notifyBatch is daemon-only");
@@ -780,6 +775,7 @@ public final class AppStateEngine {
             }
         }
 
+        AppStateLabelBridge.fill(records);
         final long snapshotCoreEndNs = System.nanoTime();
         final long snapshotCoreMs = TimeUnit.NANOSECONDS.toMillis(snapshotCoreEndNs - batchStartNs);
         final long serializeStartNs = snapshotCoreEndNs;
@@ -1039,7 +1035,7 @@ public final class AppStateEngine {
             Set<String> idleWhitelist, UserHandle user, int userId, String packageName,
             GooglePackageSnapshot playStore, GooglePackageSnapshot playServices) {
         try {
-            return snapshotPackage(realPm, pmHidden, appOps, idleWhitelist, user, userId, packageName, playStore, playServices);
+            return snapshotPackage(realPm, pmHidden, appOps, idleWhitelist, user, userId, packageName, playStore, playServices, null);
         } catch (PackageManager.NameNotFoundException e) {
             return packageErrorRecord("snapshot", userId, packageName, ResultCode.PACKAGE_NOT_FOUND, failureMessage(e));
         } catch (SecurityException e) {
@@ -2502,7 +2498,48 @@ public final class AppStateEngine {
         if (!record.has("batterySettings") || !record.get("batterySettings").isJsonObject()) {
             throw new IllegalArgumentException("batterySettings must be an object");
         }
+        JsonElement policy = record.get(METERED);
+        if (!jsonIsNull(policy) && (!policy.isJsonPrimitive() || !policy.getAsJsonPrimitive().isString()
+                || !Arrays.asList("default", "allow", "reject").contains(policy.getAsString())))
+            throw new IllegalArgumentException("invalid meteredBackgroundPolicy");
+        JsonElement widget = record.get(WIDGET);
+        if (!jsonIsNull(widget) && (!widget.isJsonPrimitive() || !widget.getAsJsonPrimitive().isBoolean()))
+            throw new IllegalArgumentException("invalid bindAppWidget");
         validateScopedOpContract(record);
+    }
+
+    private static final String METERED = "meteredBackgroundPolicy", WIDGET = "bindAppWidget";
+    private static final String[] OPTIONAL_POLICIES = { METERED, WIDGET };
+
+    private static boolean requestsWidget(PackageInfo info) {
+        return info.requestedPermissions != null && Arrays.asList(info.requestedPermissions)
+                .contains("android.permission.BIND_APPWIDGET");
+    }
+
+    private static boolean readWidget(Object service, String pkg, int userId) throws Exception {
+        Object value = HiddenApiReflection.invokeFlexible(service, "hasBindAppWidgetPermission", pkg, userId);
+        if (!(value instanceof Boolean)) throw new IllegalStateException("widget query unavailable");
+        return (Boolean) value;
+    }
+
+    private static String widgetPolicy(String pkg, int userId, Boolean desired,
+            java.util.concurrent.Callable<Boolean> authorized) throws Exception {
+        Object service = HiddenApiServices.interfaceService(Context.APPWIDGET_SERVICE,
+                "com.android.internal.appwidget.IAppWidgetService$Stub");
+        boolean current = readWidget(service, pkg, userId);
+        if (desired == null) return Boolean.toString(current);
+        if (current == desired) return "same";
+        if (!authorized.call() || readWidget(service, pkg, userId) != current)
+            throw new SecurityException("widget target or grant changed");
+        HiddenApiReflection.invokeFlexible(service, "setBindAppWidgetPermission", pkg, userId, desired);
+        if (readWidget(service, pkg, userId) != desired) throw new IllegalStateException("widget readback mismatch");
+        return "restored";
+    }
+
+    private static boolean policyTarget(PackageInfo info, int userId, String pkg) {
+        int uid = info.applicationInfo.uid;
+        return userId >= 0 && uid >= 0 && uid / 100000 == userId && pkg.equals(info.packageName)
+                && uid % 100000 >= 10000 && uid % 100000 <= 19999;
     }
 
     private static final class OperationReport {
@@ -2577,31 +2614,36 @@ public final class AppStateEngine {
         int uid = packageInfo.applicationInfo.uid;
         OperationReport report = new OperationReport();
         JsonObject root = baseRecord("restore", userId, packageName);
-        Set<Integer> expectedOps = collectExpectedOps(desired);
-
-        AppOpsCompat.ResetResult reset = exclusiveAppUid(uid, packageName)
-                ? AppOpsCompat.resetPackageModesSafe(appOps, userId, packageName)
-                : AppOpsCompat.ResetResult.unsupported(null);
-        if (reset.ok) {
-            report.success("appOpsReset", packageName,
-                    "package-scoped resetAllModes signature=" + reset.signature + " cached=" + reset.cached);
-        } else {
-            int resetCount = AppOpsCompat.resetKnownOpsToDefault(appOps, uid, packageName,
-                    expectedOps, AppStateEngine::publicOpName);
-            if (expectedOps.isEmpty() || resetCount == expectedOps.size()) {
-                report.success("appOpsReset", packageName,
-                        "package-scoped reset unavailable; package-only known-op fallback="
-                                + resetCount + "/" + expectedOps.size());
-            } else if (resetCount > 0) {
-                report.note("appOpsReset", packageName, ResultCode.PARTIAL,
-                        "package-only known-op fallback incomplete=" + resetCount
-                                + "/" + expectedOps.size());
-            } else {
-                report.failure("appOpsReset", packageName,
-                        new UnsupportedOperationException("package-scoped AppOps reset unavailable"));
-            }
+        if (!packageName.equals(packageInfo.packageName) || userId < 0 || uid < 0
+                || uid / 100000 != userId || packageInfo.firstInstallTime <= 0) {
+            throw new SecurityException("unverified restore target");
         }
-
+        JsonObject diagnostics = objectMember(desired, "installDiagnostics");
+        JsonElement savedSigner = diagnostics == null ? null : diagnostics.get("signingSha256");
+        if (savedSigner != null && !savedSigner.isJsonNull()
+                && (!savedSigner.isJsonPrimitive() || !savedSigner.getAsJsonPrimitive().isString()))
+            throw new IllegalArgumentException("invalid signing identity");
+        String signer = diagnostics == null ? "" : stringMember(diagnostics, "signingSha256");
+        if (!signer.isEmpty() && !"null".equals(signer) && !matchesSigningIdentity(signer, signingSha256(packageInfo), packageInfo, diagnostics)) {
+            throw new SecurityException("restore signing identity mismatch");
+        }
+        // Runtime grants, SSAID and device-idle exemptions also affect siblings.
+        // Do not replay an incomplete profile as if these were package-only operations.
+        UidScope scope = restoreUidScope(realPm, packageInfo);
+        if (scope != UidScope.EXCLUSIVE) {
+            boolean shared = scope == UidScope.SHARED;
+            String reason = shared ? "shared UID: skipped UID-sensitive AppState"
+                    : "UID membership unavailable: skipped AppState";
+            JsonObject item = operationItem("uidScope", packageName, ResultCode.PARTIAL, reason);
+            item.addProperty("action", shared ? "skipped_shared_uid" : "skipped_uid_unavailable");
+            report.items.add(item);
+            root.add("items", report.items);
+            setResult(root, ResultCode.PARTIAL, reason);
+            return root;
+        }
+        if (packageInfo.sharedUserId == null) UID_SCOPE_CACHE.get().put(uid, true);
+        // Only replay recorded modes. A package-wide reset also clears unknown scopes
+        // and destination-only operations before we can check policy or manifest drift.
         Set<String> requestedPermissions = new HashSet<>();
         if (packageInfo.requestedPermissions != null) {
             requestedPermissions.addAll(Arrays.asList(packageInfo.requestedPermissions));
@@ -2616,7 +2658,8 @@ public final class AppStateEngine {
             if (name.isEmpty()) continue;
             boolean runtime = booleanMember(permission, "runtime", false);
             boolean development = booleanMember(permission, "development", false);
-            int op = savedOp(permission, "appOp");
+            int op = intMember(permission, "appOp", -1) < 0 ? AppOpsManagerHidden.OP_NONE
+                    : savedOp(permission, "appOp");
             boolean specialAccessOp = isSpecialAccessOp(op);
             int[] protection;
             try {
@@ -2647,29 +2690,46 @@ public final class AppStateEngine {
             // flags remain restorable; the permission grant itself is not a failure.
             if ((runtime || development) && changeableGrant && !specialAccessOp) {
                 try {
-                    boolean granted = booleanMember(permission, "granted", false);
+                    if (!recordedBoolean(permission.get("granted"))) {
+                        report.note("permissionGrant", name, ResultCode.PARTIAL, "grant state unavailable");
+                        continue;
+                    }
+                    boolean granted = permission.get("granted").getAsBoolean();
                     int liveFlags = pmHidden.getPermissionFlags(name, packageName, user);
                     boolean liveGranted = permissionGrantedNow(pmHidden, packageName, name, userId);
-                    if (liveGranted != granted && isPolicyFixedPermission(liveFlags)) {
+                    if (isPolicyFixedPermission(liveFlags)) {
+                        if (liveGranted == granted) {
+                            report.success("permissionGrant", name, "platform-fixed grant matched");
+                            continue;
+                        }
                         report.note("permissionGrant", name, ResultCode.PARTIAL,
                                 "platform-fixed grant retained; expected=" + granted + " actual=" + liveGranted + " liveFlags=" + liveFlags);
+                        continue;
+                    } else if (liveGranted == granted) {
+                        report.success("permissionGrant", name, "grant already matched");
                     } else {
                         if (granted) pmHidden.grantRuntimePermission(packageName, name, user);
                         else pmHidden.revokeRuntimePermission(packageName, name, user);
                         boolean actual = permissionGrantedNow(pmHidden, packageName, name, userId);
-                        if (actual != granted) report.note("permissionGrant", name, ResultCode.PARTIAL,
-                                "grant readback mismatch; expected=" + granted + " actual=" + actual);
-                        else report.success("permissionGrant", name, granted ? "granted; readback matched" : "revoked; readback matched");
+                        if (actual != granted) {
+                            report.note("permissionGrant", name, ResultCode.PARTIAL,
+                                    "grant readback mismatch; expected=" + granted + " actual=" + actual);
+                            continue;
+                        }
+                        report.success("permissionGrant", name, granted ? "granted; readback matched" : "revoked; readback matched");
                     }
                 } catch (Throwable e) {
                     report.failure("permissionGrant", name, e);
+                    continue;
                 }
             } else if (runtime || development || specialAccessOp) {
                 report.success("permissionGrant", name, "skipped non-changeable or special-access permission");
             }
             if (permission.has("flags") && !permission.has("flagsError") && !permission.get("flags").isJsonNull() && !specialAccessOp) {
                 try {
-                    int flags = intMember(permission, "flags", 0);
+                    int flags = permission.get("flags").getAsJsonPrimitive().getAsBigDecimal().intValueExact();
+                    if (!permission.get("flags").getAsJsonPrimitive().isNumber() || flags < 0)
+                        throw new IllegalArgumentException("invalid permission flags");
                     if (isNonRestorablePermissionFlags(name, flags & permissionMask)) {
                         report.success("permissionFlags", name,
                                 "skipped non-restorable custom permission flags=" + flags
@@ -2692,6 +2752,12 @@ public final class AppStateEngine {
                 }
             }
             if (op != AppOpsManagerHidden.OP_NONE) {
+                if (!recordedModes(permission, "appOpMode") || isNonRestorableOtherAppOp(op, publicOpName(op))
+                        || isNonRestorablePermissionAppOp(name, op)
+                        || AppOpsManagerHidden.permissionToOpCode(name) != op) {
+                    report.note("permissionAppOp", name, ResultCode.PARTIAL, "unavailable mode or mapping");
+                    continue;
+                }
                 if (changeableGrant && runtime && !specialAccessOp) {
                     // Fine/coarse AppOps also depend on the background-location grant.
                     // Complete all grants/flags before setting and checking these modes.
@@ -2736,6 +2802,15 @@ public final class AppStateEngine {
                 report.note("specialAccess", entry.getKey(), ResultCode.UNSUPPORTED, "AppOp unavailable");
                 continue;
             }
+            boolean requestedHere = false;
+            for (SpecialAccessDescriptor descriptor : SPECIAL_ACCESS) {
+                if (descriptor.key.equals(entry.getKey()) && resolveOp(descriptor.publicName) == op
+                        && isSpecialAccessRequested(descriptor, packageInfo)) requestedHere = true;
+            }
+            if (!requestedHere) {
+                report.skippedUnsupported("specialAccess", entry.getKey());
+                continue;
+            }
             restoreScopedAppOp(appOps, uid, packageName, state, op, "mode",
                     "specialAccess", entry.getKey(), false, report);
         }
@@ -2769,7 +2844,7 @@ public final class AppStateEngine {
                 continue;
             }
             String opName = publicOpName(op);
-            if (isNonRestorableOtherAppOp(op, opName)) {
+            if (isSpecialAccessOp(op) || isNonRestorableOtherAppOp(op, opName)) {
                 report.success("otherAppOp", opName,
                         "skipped non-restorable unknown/private AppOp op=" + op);
                 continue;
@@ -2783,11 +2858,41 @@ public final class AppStateEngine {
         restoreBatteryOp(appOps, uid, packageName, battery, "RUN_ANY_IN_BACKGROUND", report);
         if (battery.has("deviceidleWhitelist") && !battery.get("deviceidleWhitelist").isJsonNull()) {
             try {
+                if (!recordedBoolean(battery.get("deviceidleWhitelist")))
+                    throw new IllegalArgumentException("invalid deviceidle state");
                 boolean enabled = battery.get("deviceidleWhitelist").getAsBoolean();
-                setDeviceIdleWhitelist(packageName, enabled);
-                report.success("battery", "deviceidleWhitelist", String.valueOf(enabled));
+                IdleResult result = setDeviceIdleWhitelist(packageName, enabled);
+                if (result == IdleResult.UNKNOWN)
+                    report.note("battery", "deviceidleWhitelist", ResultCode.PARTIAL, "readback unavailable");
+                else if (result == IdleResult.MISMATCH)
+                    report.mismatch("battery", "deviceidleWhitelist", "whitelist readback mismatch");
+                else report.success("battery", "deviceidleWhitelist", enabled + " " + result);
             } catch (Throwable e) {
                 report.failure("battery", "deviceidleWhitelist", e);
+            }
+        }
+
+        for (String key : OPTIONAL_POLICIES) {
+            JsonElement value = desired.get(key);
+            if (jsonIsNull(value)) continue;
+            try {
+                if (!policyTarget(packageInfo, userId, packageName) || signer.isEmpty() || "null".equals(signer)
+                        || (WIDGET.equals(key) && !requestsWidget(packageInfo)))
+                    throw new SecurityException("policy target unsupported");
+                java.util.concurrent.Callable<Boolean> authorized = () -> {
+                    PackageInfo live = pmHidden.getPackageInfoAsUser(packageName, snapshotPackageFlags(), userId);
+                    return policyTarget(live, userId, packageName) && live.applicationInfo.uid == uid
+                            && live.firstInstallTime == packageInfo.firstInstallTime
+                            && restoreUidScope(realPm, live) == UidScope.EXCLUSIVE
+                            && matchesSigningIdentity(signer, signingSha256(live), live, diagnostics)
+                            && (!WIDGET.equals(key) || requestsWidget(live));
+                };
+                String action = METERED.equals(key)
+                        ? UidNetworkBlockUtil.meteredPolicy(uid, value.getAsString(), authorized)
+                        : widgetPolicy(packageName, userId, value.getAsBoolean(), authorized);
+                report.success("policy", key, action);
+            } catch (Exception | LinkageError unavailable) {
+                report.note("policy", key, ResultCode.PARTIAL, failureMessage(unavailable));
             }
         }
 
@@ -2796,7 +2901,7 @@ public final class AppStateEngine {
             if (!ssaid.isEmpty()) {
                 try {
                     String normalized = SsaidUtil.normalizeSsaidForRestore(ssaid);
-                    SsaidUtil.SsaidWriteResult result = SsaidUtil.writeSsaidValue(userId, packageName, normalized, pmHidden);
+                    SsaidUtil.SsaidWriteResult result = SsaidUtil.writeSsaidValue(userId, packageName, normalized, pmHidden, uid, packageInfo.firstInstallTime);
                     if (result.readbackMatched()) {
                         report.success("ssaid", packageName, "write/readback matched; " + result.compactDetails());
                     } else {
@@ -2809,7 +2914,7 @@ public final class AppStateEngine {
                     item.addProperty("actual", result.readBack);
                 } catch (IllegalArgumentException e) {
                     report.note("ssaid", packageName, ResultCode.BAD_REQUEST,
-                            "skip invalid SSAID; " + failureMessage(e) + " value=" + safe(ssaid));
+                            "skip invalid SSAID; " + failureMessage(e));
                 } catch (Throwable e) {
                     report.failure("ssaid", packageName, e);
                 }
@@ -2822,11 +2927,18 @@ public final class AppStateEngine {
         return root;
     }
 
+    private static int batteryOp(JsonObject state, String key) {
+        int op = resolveOp("android:" + key.toLowerCase(Locale.ROOT));
+        if (!stringMember(state, "publicName").isEmpty() && op != savedOp(state, "op"))
+            return AppOpsManagerHidden.OP_NONE;
+        return op;
+    }
+
     private static void restoreBatteryOp(AppOpsManagerHidden appOps, int uid, String packageName,
                                          JsonObject battery, String key, OperationReport report) {
         JsonObject state = objectMember(battery, key);
         if (state == null || !booleanMember(state, "supported", true)) return;
-        int op = savedOp(state, "op");
+        int op = batteryOp(state, key);
         if (op == AppOpsManagerHidden.OP_NONE) {
             report.skippedUnsupported("battery", key);
             return;
@@ -2965,17 +3077,16 @@ public final class AppStateEngine {
                                                       OperationReport report) {
         try {
             int expectedEffective = runtimePermissionExpectedMode(state, op);
-            boolean exclusiveUid = exclusiveAppUid(uid, packageName);
-            if (exclusiveUid) {
-                AppOpsCompat.setRuntimePermissionUidMode(appOps, op, uid, expectedEffective, AppOpsManagerHidden.MODE_DEFAULT,
-                        packageName, AppStateEngine::publicOpName);
-            } else {
-                AppOpsCompat.setPackageModeIfNeeded(appOps, op, uid, packageName, expectedEffective);
-                report.note(category, key, ResultCode.PARTIAL, "shared UID: preserved other packages' UID mode");
-            }
+            if (!exclusiveAppUid(uid, packageName)) throw new SecurityException("unverified UID");
+            AppOpsCompat.setRuntimePermissionUidMode(appOps, op, uid, expectedEffective, AppOpsManagerHidden.MODE_DEFAULT,
+                    packageName, AppStateEngine::publicOpName);
             Integer observedEffective = tryGetOpMode(appOps, op, uid, packageName);
-            int actualEffective = observedEffective == null ? AppOpsManagerHidden.MODE_DEFAULT : observedEffective;
-            if (exclusiveUid && observedEffective != null && actualEffective == AppOpsManagerHidden.MODE_DEFAULT
+            if (observedEffective == null) {
+                report.note(category, key, ResultCode.PARTIAL, "effective mode readback unavailable");
+                return;
+            }
+            int actualEffective = observedEffective;
+            if (actualEffective == AppOpsManagerHidden.MODE_DEFAULT
                     && expectedEffective == AppOpsManagerHidden.MODE_ALLOWED && booleanMember(state, "granted", false)
                     && ("android.permission.READ_EXTERNAL_STORAGE".equals(key)
                         || "android.permission.WRITE_EXTERNAL_STORAGE".equals(key))
@@ -3007,7 +3118,7 @@ public final class AppStateEngine {
             }
             // Some legacy providers report allow for an absent package row
             // even after a UID denial. Mirror only an explicit denial, never grant.
-            if (exclusiveUid && legacyRevokedOp(key, op, expectedEffective, actualEffective, state)) {
+            if (legacyRevokedOp(key, op, expectedEffective, actualEffective, state)) {
                 AppOpsCompat.setPackageModeIfNeeded(appOps, op, uid, packageName, expectedEffective);
                 actualEffective = getEffectiveOpMode(appOps, op, uid, packageName);
                 Integer storedUid = AppOpsCompat.tryGetUidModeRaw(appOps, op, uid, AppStateEngine::publicOpName);
@@ -3119,6 +3230,10 @@ public final class AppStateEngine {
                                            String category, String key, boolean mirrorUidWhenUnknown,
                                            OperationReport report) {
         try {
+            if (!recordedModes(state, effectiveField)) {
+                report.note(category, key, ResultCode.PARTIAL, "unavailable AppOp mode");
+                return;
+            }
             Integer packageMode = nullableIntMember(state, "packageMode");
             Integer uidMode = nullableIntMember(state, "uidMode");
             int expectedEffective = intMember(state, effectiveField, AppOpsManagerHidden.MODE_DEFAULT);
@@ -3142,7 +3257,11 @@ public final class AppStateEngine {
             Integer actualPackage = AppOpsCompat.tryGetAppStatePackageMode(appOps, op, uid, packageName);
             Integer actualUid = AppOpsCompat.tryGetUidModeRaw(appOps, op, uid, AppStateEngine::publicOpName);
             Integer observedEffective = tryGetOpMode(appOps, op, uid, packageName);
-            int actualEffective = observedEffective == null ? AppOpsManagerHidden.MODE_DEFAULT : observedEffective;
+            if (observedEffective == null) {
+                report.note(category, key, ResultCode.PARTIAL, "effective mode readback unavailable");
+                return;
+            }
+            int actualEffective = observedEffective;
             if (observedEffective != null && actualEffective == AppOpsManagerHidden.MODE_DEFAULT && expectedEffective != actualEffective
                     && "specialAccess".equals(category) && "REQUEST_INSTALL_PACKAGES".equals(key)
                     && installRequestUsesPackageMode(state, op) && packageMode.equals(actualPackage)
@@ -3336,18 +3455,31 @@ public final class AppStateEngine {
                                                  GooglePackageSnapshot playStore,
                                                  GooglePackageSnapshot playServices, Set<String> idleWhitelist) throws Exception {
         PackageInfo packageInfo = pmHidden.getPackageInfoAsUser(packageName, snapshotPackageFlags(), userId);
-        JsonObject current = snapshotPackage(realPm, pmHidden, appOps, idleWhitelist, user, userId,
-                packageName, playStore, playServices);
         JsonObject root = baseRecord("verify", userId, packageName);
+        UidScope verifiedScope = restoreUidScope(realPm, packageInfo);
+        if (verifiedScope != UidScope.EXCLUSIVE) {
+            root.addProperty("uidScope", verifiedScope.name());
+            setResult(root, ResultCode.UNSUPPORTED, verifiedScope == UidScope.SHARED
+                    ? "shared UID: skipped UID-sensitive AppState verification"
+                    : "UID membership unavailable: verification skipped");
+            return root;
+        }
+        JsonObject current = snapshotPackage(realPm, pmHidden, appOps, idleWhitelist, user, userId,
+                packageName, playStore, playServices, desired);
         JsonArray mismatches = new JsonArray();
         JsonArray effectiveConstraints = new JsonArray();
 
-        compareInstallState(desired, current, mismatches);
+        compareInstallState(desired, current, mismatches, packageInfo);
         JsonArray unsupported = new JsonArray();
         comparePermissionState(desired, current, mismatches, effectiveConstraints, unsupported, realPm);
         compareSpecialAccessState(desired, current, mismatches, effectiveConstraints, unsupported);
         compareOtherAppOpsState(desired, current, mismatches, effectiveConstraints, unsupported, appOps, packageInfo.applicationInfo.uid, packageName);
         compareBatteryState(desired, current, mismatches, effectiveConstraints, unsupported);
+        for (String key : OPTIONAL_POLICIES) {
+            if (jsonIsNull(desired.get(key))) continue;
+            if (jsonIsNull(current.get(key))) unsupported.add(key);
+            else compareScalar(mismatches, key, desired, current, key, false);
+        }
         if (unsupported.size() > 0) root.add("skippedUnsupported", unsupported);
         compareSsaidState(desired, current, mismatches);
         if (desired.has("ssaid") && !desired.get("ssaid").isJsonNull()) {
@@ -3517,12 +3649,15 @@ public final class AppStateEngine {
         return value.equals(stringMember(element.getAsJsonObject(), key));
     }
 
-    private static void compareInstallState(JsonObject desired, JsonObject current, JsonArray mismatches) {
+    private static void compareInstallState(JsonObject desired, JsonObject current, JsonArray mismatches, PackageInfo info) {
         JsonObject expected = objectMember(desired, "installDiagnostics");
         JsonObject actual = objectMember(current, "installDiagnostics");
         if (expected == null || actual == null) return;
         compareScalar(mismatches, "installDiagnostics.versionCode", expected, actual, "versionCode", false);
-        compareScalar(mismatches, "installDiagnostics.signingSha256", expected, actual, "signingSha256", false);
+        String signer = stringMember(expected, "signingSha256");
+        String observed = stringMember(actual, "signingSha256");
+        if (!signer.equals(observed) && !matchesSigningIdentity(signer, observed, info, expected))
+            compareScalar(mismatches, "installDiagnostics.signingSha256", expected, actual, "signingSha256", false);
         compareScalar(mismatches, "installDiagnostics.splitCount", expected, actual, "splitCount", false);
     }
 
@@ -3539,7 +3674,7 @@ public final class AppStateEngine {
         for (Map.Entry<String, JsonObject> entry : expected.entrySet()) {
             String name = entry.getKey();
             JsonObject e = entry.getValue();
-            int op = savedOp(e, "appOp");
+            int op = intMember(e, "appOp", -1) < 0 ? AppOpsManagerHidden.OP_NONE : savedOp(e, "appOp");
             boolean runtime = booleanMember(e, "runtime", false);
             boolean development = booleanMember(e, "development", false);
             boolean legacySpecialOrNonSnapshot = isSpecialAccessOp(op)
@@ -3574,7 +3709,8 @@ public final class AppStateEngine {
             }
             if (!legacySpecialOrNonSnapshot) {
                 int grantMismatchStart = mismatches.size();
-                compareScalar(mismatches, "permissions." + name + ".granted", e, a, "granted", false);
+                if (recordedBoolean(e.get("granted")))
+                    compareScalar(mismatches, "permissions." + name + ".granted", e, a, "granted", false);
                 // Only evidence from the fresh target snapshot may classify a
                 // mismatch as policy constrained. Never trust backup flags.
                 if (mismatches.size() > grantMismatchStart && !a.has("flagsError")
@@ -3589,7 +3725,7 @@ public final class AppStateEngine {
                     if (ef != af) addMismatch(mismatches, "permissions." + name + ".flags", ef, af, "restorable flag mask mismatch");
                 }
             }
-            if (op != AppOpsManagerHidden.OP_NONE
+            if (op != AppOpsManagerHidden.OP_NONE && recordedModes(e, "appOpMode")
                     && !isSpecialAccessOp(op)
                     && !isNonRestorablePermissionAppOp(name, op)) {
                 if (runtime && !legacySpecialOrNonSnapshot) {
@@ -3778,7 +3914,7 @@ public final class AppStateEngine {
         for (String key : Arrays.asList("RUN_IN_BACKGROUND", "RUN_ANY_IN_BACKGROUND")) {
             JsonObject e = objectMember(expected, key);
             if (e == null || !booleanMember(e, "supported", true)) continue;
-            if (savedOp(e, "op") == AppOpsManagerHidden.OP_NONE) {
+            if (batteryOp(e, key) == AppOpsManagerHidden.OP_NONE) {
                 unsupported.add("batterySettings." + key);
                 continue;
             }
@@ -3791,9 +3927,12 @@ public final class AppStateEngine {
         }
         // An unreadable whitelist is unknown, not false. Snapshot PARTIAL below
         // still prevents verification from claiming success for unavailable data.
-        if (expected != null && expected.has("deviceidleWhitelist") && !expected.get("deviceidleWhitelist").isJsonNull()
-                && actual != null && actual.has("deviceidleWhitelist")
-                && !actual.get("deviceidleWhitelist").isJsonNull()) {
+        if (expected != null && expected.has("deviceidleWhitelist") && !expected.get("deviceidleWhitelist").isJsonNull()) {
+            if (actual == null || !recordedBoolean(actual.get("deviceidleWhitelist"))) {
+                addMismatch(mismatches, "batterySettings.deviceidleWhitelist",
+                        expected.get("deviceidleWhitelist"), JsonNull.INSTANCE, "whitelist unavailable");
+                return;
+            }
             compareScalar(mismatches, "batterySettings.deviceidleWhitelist", expected, actual,
                     "deviceidleWhitelist", false);
         }
@@ -3997,49 +4136,6 @@ public final class AppStateEngine {
         return out;
     }
 
-    private static Set<Integer> collectExpectedOps(JsonObject desired) {
-        Set<Integer> out = new LinkedHashSet<>();
-        JsonArray permissions = desired.getAsJsonArray("permissions");
-        if (permissions != null) {
-            for (JsonElement element : permissions) {
-                if (!element.isJsonObject()) continue;
-                addExpectedOp(out, savedOp(element.getAsJsonObject(), "appOp"));
-            }
-        }
-        JsonObject special = desired.getAsJsonObject("specialAccess");
-        if (special != null) {
-            for (Map.Entry<String, JsonElement> entry : special.entrySet()) {
-                if (entry.getValue().isJsonObject()) {
-                    JsonObject state = entry.getValue().getAsJsonObject();
-                    if (booleanMember(state, "supported", true)
-                            && booleanMember(state, "requested", false)) {
-                        addExpectedOp(out, savedOp(state, "op"));
-                    }
-                }
-            }
-        }
-        JsonArray other = desired.getAsJsonArray("otherAppOps");
-        if (other != null) {
-            for (JsonElement element : other) {
-                if (!element.isJsonObject()) continue;
-                int op = savedOtherOp(element.getAsJsonObject());
-                if (!isNonRestorableOtherAppOp(op, publicOpName(op))) addExpectedOp(out, op);
-            }
-        }
-        JsonObject battery = desired.getAsJsonObject("batterySettings");
-        if (battery != null) {
-            for (String key : Arrays.asList("RUN_IN_BACKGROUND", "RUN_ANY_IN_BACKGROUND")) {
-                JsonObject state = objectMember(battery, key);
-                if (state != null) addExpectedOp(out, savedOp(state, "op"));
-            }
-        }
-        return out;
-    }
-
-    private static void addExpectedOp(Set<Integer> out, int op) {
-        if (op != AppOpsManagerHidden.OP_NONE && op >= 0) out.add(op);
-    }
-
     private static boolean modeEquivalent(int expected, int actual) {
         return expected == actual || equivalentAllowedMode(actual, expected);
     }
@@ -4109,36 +4205,55 @@ public final class AppStateEngine {
         return mask;
     }
 
-    private static void setDeviceIdleWhitelist(String packageName, boolean enabled) throws Exception {
+    private static boolean recordedBoolean(JsonElement e) {
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isBoolean();
+    }
+
+    private static boolean recordedModes(JsonObject row, String field) {
+        return validMode(row.get(field)) && optionalMode(row.get("packageMode"))
+                && optionalMode(row.get("uidMode")) && optionalMode(row.get("appOpRestoreMode"))
+                && optionalMode(row.get("appOpStoredMode"));
+    }
+
+    private static boolean optionalMode(JsonElement e) {
+        return e == null || e.isJsonNull() || validMode(e);
+    }
+
+    private static boolean validMode(JsonElement e) {
+        if (e == null || !e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber()) return false;
+        String n = e.getAsString();
+        return n.length() == 1 && n.charAt(0) >= '0' && n.charAt(0) <= '4';
+    }
+
+    enum IdleResult { SAME, MATCHED, UNKNOWN, MISMATCH }
+
+    private static IdleResult setDeviceIdleWhitelist(String packageName, boolean enabled) throws Exception {
+        if (!validIdlePackage(packageName)) throw new IllegalArgumentException("invalid deviceidle package");
         Set<String> current = getDeviceIdleWhitelist();
         if (current == null) throw new UnsupportedOperationException("deviceidle whitelist unavailable");
-        if (current.contains(packageName) == enabled) return;
-        Throwable serviceFailure = null;
+        if (current.contains(packageName) == enabled) return IdleResult.SAME;
+        Object reply;
         try {
-            Object service = HiddenApiServices.deviceIdle();
-            if (enabled) {
-                HiddenApiReflection.callRequired(service,
-                        new HiddenApiReflection.Call("addPowerSaveWhitelistApp", packageName));
-            } else {
-                HiddenApiReflection.callRequired(service,
-                        new HiddenApiReflection.Call("removePowerSaveWhitelistApp", packageName));
-            }
-            return;
-        } catch (Throwable e) {
-            serviceFailure = e;
+            reply = HiddenApiReflection.callRequired(HiddenApiServices.deviceIdle(),
+                    new HiddenApiReflection.Call(enabled ? "addPowerSaveWhitelistApp"
+                            : "removePowerSaveWhitelistApp", packageName));
+        } catch (java.lang.reflect.InvocationTargetException uncertain) {
+            // A dispatched mutation may already have taken effect. Never replay it.
+            if (uncertain.getCause() instanceof SecurityException)
+                throw (SecurityException) uncertain.getCause();
+            reply = null;
+        } catch (Exception unavailable) {
+            String arg = (enabled ? "+" : "-") + packageName;
+            int rc = runShellCommand("/system/bin/cmd", "deviceidle", "whitelist", arg);
+            if (rc == 124 || rc == 125) return IdleResult.UNKNOWN;
+            if (rc != 0 && runShellCommand("/system/bin/dumpsys", "deviceidle", "whitelist", arg) != 0)
+                throw new IllegalStateException("deviceidle whitelist update failed", unavailable);
+            reply = null;
         }
-        String safePackage = packageName == null ? "" : packageName.replaceAll("[^A-Za-z0-9._-]", "");
-        if (safePackage.isEmpty()) throw new IllegalArgumentException("invalid package for deviceidle whitelist");
-        String prefix = enabled ? "+" : "-";
-        int rc = runShellCommand("/system/bin/cmd", "deviceidle", "whitelist", prefix + safePackage);
-        if (rc != 0) {
-            int fallbackRc = runShellCommand("/system/bin/dumpsys", "deviceidle", "whitelist", prefix + safePackage);
-            if (fallbackRc != 0) {
-                if (serviceFailure instanceof Exception) throw (Exception) serviceFailure;
-                throw new IllegalStateException("deviceidle whitelist update failed rc=" + rc + "/" + fallbackRc,
-                        serviceFailure);
-            }
-        }
+        if (Boolean.FALSE.equals(reply)) throw new IllegalStateException("deviceidle update rejected");
+        Set<String> actual = getDeviceIdleWhitelist();
+        if (actual == null) return IdleResult.UNKNOWN;
+        return actual.contains(packageName) == enabled ? IdleResult.MATCHED : IdleResult.MISMATCH;
     }
 
     private static int runShellCommand(String... command) throws Exception {
@@ -4162,7 +4277,7 @@ public final class AppStateEngine {
                                               AppOpsManagerHidden appOps, Set<String> idleWhitelist,
                                               UserHandle user, int userId, String packageName,
                                               GooglePackageSnapshot playStore,
-                                              GooglePackageSnapshot playServices) throws Exception {
+                                              GooglePackageSnapshot playServices, JsonObject verifyExpected) throws Exception {
         PackageInfo packageInfo = pmHidden.getPackageInfoAsUser(
                 packageName, snapshotPackageFlags(), userId);
         JsonObject root = baseRecord("snapshot", userId, packageName);
@@ -4194,6 +4309,26 @@ public final class AppStateEngine {
             code = ResultCode.PARTIAL;
         }
 
+        UidScope scope = null;
+        for (String key : OPTIONAL_POLICIES) {
+            if (verifyExpected != null && jsonIsNull(verifyExpected.get(key))) continue;
+            addJsonNull(root, key);
+            boolean widget = WIDGET.equals(key);
+            if (verifyExpected == null && (widget && !requestsWidget(packageInfo)
+                    || !policyTarget(packageInfo, userId, packageName))) continue;
+            try {
+                if (scope == null) scope = restoreUidScope(realPm, packageInfo);
+                if (scope != UidScope.EXCLUSIVE || !policyTarget(packageInfo, userId, packageName)
+                        || (widget && !requestsWidget(packageInfo)))
+                    throw new SecurityException("policy target unsupported");
+                if (widget) root.addProperty(key, Boolean.parseBoolean(widgetPolicy(packageName, userId, null, null)));
+                else root.addProperty(key, UidNetworkBlockUtil.meteredPolicy(packageInfo.applicationInfo.uid, null, null));
+            } catch (Exception | LinkageError unavailable) {
+                errors.add(errorObject(key, ResultCode.UNSUPPORTED, failureMessage(unavailable)));
+                code = ResultCode.PARTIAL;
+            }
+        }
+
         Map<Integer, Integer> rawOps;
         try {
             rawOps = readPackageOps(appOps, packageInfo.applicationInfo.uid, packageName);
@@ -4209,7 +4344,9 @@ public final class AppStateEngine {
             root.add("permissions", collectPermissions(realPm, pmHidden, appOps, user, packageInfo,
                     rawOps, handledOps, specialManagedOps));
             for (com.google.gson.JsonElement permission : root.getAsJsonArray("permissions")) {
-                if (permission.getAsJsonObject().has("flagsError")) {
+                JsonObject row = permission.getAsJsonObject();
+                if (row.has("flagsError") || !recordedBoolean(row.get("granted"))
+                        || (row.has("appOpMode") && row.get("appOpMode").isJsonNull())) {
                     code = ResultCode.PARTIAL;
                     break;
                 }
@@ -4224,6 +4361,11 @@ public final class AppStateEngine {
         try {
             specialAccess = collectSpecialAccess(appOps, packageInfo);
             root.add("specialAccess", specialAccess);
+            for (Map.Entry<String, JsonElement> entry : specialAccess.entrySet()) {
+                JsonObject row = entry.getValue().getAsJsonObject();
+                if (booleanMember(row, "requested", false) && row.get("mode").isJsonNull())
+                    code = ResultCode.PARTIAL;
+            }
             for (SpecialAccessDescriptor descriptor : SPECIAL_ACCESS) {
                 int op = resolveOp(descriptor.publicName);
                 if (op != AppOpsManagerHidden.OP_NONE) handledOps.add(op);
@@ -4235,7 +4377,11 @@ public final class AppStateEngine {
         }
 
         try {
-            root.add("batterySettings", collectBatterySettings(appOps, packageInfo, idleWhitelist));
+            JsonObject battery = collectBatterySettings(appOps, packageInfo, idleWhitelist);
+            root.add("batterySettings", battery);
+            if (battery.getAsJsonObject("RUN_IN_BACKGROUND").get("mode").isJsonNull()
+                    || battery.getAsJsonObject("RUN_ANY_IN_BACKGROUND").get("mode").isJsonNull())
+                code = ResultCode.PARTIAL;
             if (idleWhitelist == null) {
                 errors.add(errorObject("batterySettings.deviceidleWhitelist", ResultCode.UNSUPPORTED,
                         "deviceidle whitelist unavailable; battery AppOps retained"));
@@ -4257,7 +4403,14 @@ public final class AppStateEngine {
             code = ResultCode.PARTIAL;
         }
 
-        root.add("otherAppOps", collectOtherAppOps(appOps, packageInfo, rawOps, handledOps));
+        JsonArray others = collectOtherAppOps(appOps, packageInfo, rawOps, handledOps);
+        for (int i = others.size() - 1; i >= 0; i--) {
+            if (others.get(i).getAsJsonObject().get("mode").isJsonNull()) {
+                others.remove(i);
+                code = ResultCode.PARTIAL;
+            }
+        }
+        root.add("otherAppOps", others);
 
         try {
             String ssaid = SsaidUtil.readSsaidValue(userId, packageName, pmHidden);
@@ -4295,10 +4448,11 @@ public final class AppStateEngine {
             String permissionName = requested[i];
             JsonObject item = new JsonObject();
             item.addProperty("name", permissionName);
-            item.addProperty("nameCn", AppStateLocalization.permissionCn(permissionName));
+            item.addProperty("nameCn", java.util.Objects.toString(permissionName, ""));
             boolean granted = requestedFlags != null && i < requestedFlags.length
                     && (requestedFlags[i] & PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0;
-            item.addProperty("granted", granted);
+            if (requestedFlags != null && i < requestedFlags.length) item.addProperty("granted", granted);
+            else addJsonNull(item, "granted");
             try {
                 item.addProperty("flags", pmHidden.getPermissionFlags(permissionName, packageInfo.packageName, user));
             } catch (Throwable e) {
@@ -4327,7 +4481,7 @@ public final class AppStateEngine {
             if (!managedBySpecialAccess && op != AppOpsManagerHidden.OP_NONE) {
                 String appOpPublicName = publicOpName(op);
                 item.addProperty("appOpName", appOpPublicName);
-                item.addProperty("appOpNameCn", AppStateLocalization.permissionCn(appOpPublicName));
+                item.addProperty("appOpNameCn", java.util.Objects.toString(appOpPublicName, ""));
             }
             if (managedBySpecialAccess) {
                 item.addProperty("appOpManagedBy", "specialAccess");
@@ -4412,35 +4566,21 @@ public final class AppStateEngine {
             int op = resolveOp(descriptor.publicName);
             boolean supported = op != AppOpsManagerHidden.OP_NONE;
             boolean requested = isSpecialAccessRequested(descriptor, packageInfo);
-            item.addProperty("keyCn", AppStateLocalization.specialCn(descriptor.key));
+            item.addProperty("keyCn", java.util.Objects.toString(descriptor.key, ""));
             item.addProperty("publicName", descriptor.publicName);
-            item.addProperty("publicNameCn", AppStateLocalization.permissionCn(descriptor.publicName));
+            item.addProperty("publicNameCn", java.util.Objects.toString(descriptor.publicName, ""));
             if (descriptor.manifestPermission == null) addJsonNull(item, "manifestPermission");
             else {
                 item.addProperty("manifestPermission", descriptor.manifestPermission);
-                item.addProperty("manifestPermissionCn", AppStateLocalization.permissionCn(descriptor.manifestPermission));
+                item.addProperty("manifestPermissionCn", java.util.Objects.toString(descriptor.manifestPermission, ""));
             }
             item.addProperty("requested", requested);
             item.addProperty("supported", supported);
             item.addProperty("op", op);
             item.addProperty("source", "appop");
             if (supported) {
-                int uid = packageInfo.applicationInfo.uid;
-                Integer packageMode = AppOpsCompat.tryGetAppStatePackageMode(appOps, op, uid, packageInfo.packageName);
-                Integer uidMode = AppOpsCompat.tryGetUidModeRaw(appOps, op, uid, AppStateEngine::publicOpName);
-                int mode = getEffectiveOpMode(appOps, op, uid, packageInfo.packageName);
-                if (packageMode == null) addJsonNull(item, "packageMode");
-                else item.addProperty("packageMode", packageMode);
-                if (uidMode == null) addJsonNull(item, "uidMode");
-                else item.addProperty("uidMode", uidMode);
-                String scope = packageMode == null || uidMode == null ? "unknown" : "default";
-                if (packageMode != null && packageMode != AppOpsManagerHidden.MODE_DEFAULT) scope = "package";
-                else if (uidMode != null && uidMode != AppOpsManagerHidden.MODE_DEFAULT) scope = "uid";
-                item.addProperty("scope", scope);
-                item.addProperty("mode", mode);
-                item.addProperty("modeName", modeName(mode));
-                item.addProperty("modeCn", AppStateLocalization.modeCn(mode));
-                item.addProperty("allowed", allowedMode(mode));
+                addScopedOpState(item, appOps, op, packageInfo.applicationInfo.uid,
+                        packageInfo.packageName, "mode");
             } else {
                 addJsonNull(item, "packageMode");
                 addJsonNull(item, "uidMode");
@@ -4466,7 +4606,7 @@ public final class AppStateEngine {
             item.addProperty("op", entry.getKey());
             String opPublicName = publicOpName(entry.getKey());
             item.addProperty("publicName", opPublicName);
-            item.addProperty("publicNameCn", AppStateLocalization.permissionCn(opPublicName));
+            item.addProperty("publicNameCn", java.util.Objects.toString(opPublicName, ""));
             addScopedOpState(item, appOps, entry.getKey(), packageInfo.applicationInfo.uid,
                     packageInfo.packageName, "mode");
             out.add(item);
@@ -4488,6 +4628,7 @@ public final class AppStateEngine {
             copyJsonMember(install, compact, "versionCode");
             copyJsonMember(install, compact, "versionName");
             copyJsonMember(install, compact, "signingSha256");
+            copyJsonMember(install, compact, "multipleSigners");
             copyJsonMember(install, compact, "splitCount");
             root.add("installDiagnostics", compact);
         }
@@ -4567,7 +4708,7 @@ public final class AppStateEngine {
         if (op != AppOpsManagerHidden.OP_NONE) {
             String opPublicName = publicOpName(op);
             item.addProperty("publicName", opPublicName);
-            item.addProperty("publicNameCn", AppStateLocalization.permissionCn(opPublicName));
+            item.addProperty("publicNameCn", java.util.Objects.toString(opPublicName, ""));
         }
         item.addProperty("supported", op != AppOpsManagerHidden.OP_NONE);
         if (op == AppOpsManagerHidden.OP_NONE) {
@@ -4589,7 +4730,7 @@ public final class AppStateEngine {
                                          int uid, String packageName, String modeField) {
         Integer packageMode = AppOpsCompat.tryGetAppStatePackageMode(appOps, op, uid, packageName);
         Integer uidMode = AppOpsCompat.tryGetUidModeRaw(appOps, op, uid, AppStateEngine::publicOpName);
-        int mode = getEffectiveOpMode(appOps, op, uid, packageName);
+        Integer mode = tryGetOpMode(appOps, op, uid, packageName);
         if (packageMode == null) addJsonNull(item, "packageMode");
         else item.addProperty("packageMode", packageMode);
         if (uidMode == null) addJsonNull(item, "uidMode");
@@ -4598,9 +4739,13 @@ public final class AppStateEngine {
         if (packageMode != null && packageMode != AppOpsManagerHidden.MODE_DEFAULT) scope = "package";
         else if (uidMode != null && uidMode != AppOpsManagerHidden.MODE_DEFAULT) scope = "uid";
         item.addProperty("scope", scope);
+        if (mode == null) {
+            addJsonNull(item, modeField);
+            return;
+        }
         item.addProperty(modeField, mode);
         item.addProperty(modeField + "Name", modeName(mode));
-        item.addProperty(modeField + "Cn", AppStateLocalization.modeCn(mode));
+        item.addProperty(modeField + "Cn", Integer.toString(mode));
         item.addProperty("allowed", allowedMode(mode));
         if (isLocationPermission(stringMember(item, "name"), op)) {
             Integer stored = AppOpModePolicy.storedMode(packageMode, uidMode, AppOpsCompat.tryGetDefaultMode(op));
@@ -4743,7 +4888,8 @@ public final class AppStateEngine {
         // unsafeCheckOpRawNoThrow/checkOpNoThrow are suitable for the effective result only.
         // Stored package and uid scopes are captured separately by AppOpsCompat.
         Integer mode = tryGetOpMode(appOps, op, uid, packageName);
-        return mode == null ? AppOpsManagerHidden.MODE_DEFAULT : mode;
+        if (mode == null) throw new IllegalStateException("effective AppOp unavailable");
+        return mode;
     }
 
     private static boolean isCanonicalMiuiOp(JsonObject state, String name) {
@@ -4780,6 +4926,30 @@ public final class AppStateEngine {
             if (numeric >= 0 && name.equals(publicOpName(numeric))) return numeric;
         } catch (Throwable ignored) { }
         return AppOpsManagerHidden.OP_NONE;
+    }
+
+    private enum UidScope { EXCLUSIVE, SHARED, UNKNOWN }
+
+    private static UidScope classifyUid(String pkg, String[] packages) {
+        if (packages == null || packages.length == 0) return UidScope.UNKNOWN;
+        boolean found = false, sibling = false;
+        for (String name : packages) {
+            if (name == null || name.isEmpty()) return UidScope.UNKNOWN;
+            if (pkg.equals(name)) found = true;
+            else sibling = true;
+        }
+        if (!found) return UidScope.UNKNOWN;
+        return sibling ? UidScope.SHARED : UidScope.EXCLUSIVE;
+    }
+
+    private static UidScope restoreUidScope(PackageManager pm, PackageInfo info) {
+        // A legacy sharedUserId declaration alone does not identify a live peer.
+        if (info == null || info.applicationInfo == null) return UidScope.UNKNOWN;
+        try {
+            return classifyUid(info.packageName, pm.getPackagesForUid(info.applicationInfo.uid));
+        } catch (RuntimeException | LinkageError unavailable) {
+            return UidScope.UNKNOWN;
+        }
     }
 
     private static final ThreadLocal<Map<Integer,Boolean>> UID_SCOPE_CACHE = ThreadLocal.withInitial(HashMap::new);
@@ -4880,28 +5050,54 @@ public final class AppStateEngine {
         return value;
     }
 
-    private static Set<String> getDeviceIdleWhitelist() {
-        Set<String> result = new HashSet<>();
-        try {
-            Object service = HiddenApiServices.deviceIdle();
-            Object names = HiddenApiReflection.callFirst(service,
-                    new HiddenApiReflection.Call("getFullPowerWhitelist"),
-                    new HiddenApiReflection.Call("getFullPowerWhitelistExceptIdle"));
-            if (names instanceof String[]) {
-                result.addAll(Arrays.asList((String[]) names));
-                result.remove(null);
-                result.remove("");
-                return result;
-            }
-        } catch (Throwable ignored) {
+    private static final java.util.regex.Pattern IDLE_PACKAGE =
+            java.util.regex.Pattern.compile("[a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z][a-zA-Z0-9_]*)*");
+
+    private static boolean validIdlePackage(String pkg) {
+        return pkg != null && IDLE_PACKAGE.matcher(pkg).matches();
+    }
+
+    // AOSP reports an appId. Some dumps may contain a full multi-user UID.
+    private static boolean validIdleId(String value) {
+        if (value.isEmpty() || value.length() > 10) return false;
+        long id = 0;
+        for (int i = 0; i < value.length(); i++) {
+            int digit = value.charAt(i) - '0';
+            if (digit < 0 || digit > 9) return false;
+            id = id * 10 + digit;
         }
+        return id < Integer.MAX_VALUE;
+    }
+
+    static Set<String> parseDeviceIdleWhitelist(String output) {
+        if (output == null || !output.endsWith("\n")) return null;
+        Set<String> result = new HashSet<>();
+        boolean seen = false;
+        for (String line : output.split("\n")) {
+            String row = line.trim();
+            if (row.isEmpty()) continue;
+            String[] fields = row.split(",", -1);
+            if (fields.length != 3 || !validIdlePackage(fields[1]) || !validIdleId(fields[2]))
+                return null;
+            if ("system".equals(fields[0]) || "user".equals(fields[0])) result.add(fields[1]);
+            else if (!"system-excidle".equals(fields[0])) return null;
+            seen = true;
+        }
+        return seen ? result : null;
+    }
+
+    private static Set<String> getDeviceIdleWhitelist() {
+        try {
+            Object names = HiddenApiReflection.callFirst(HiddenApiServices.deviceIdle(),
+                    new HiddenApiReflection.Call("getFullPowerWhitelist"));
+            if (names instanceof String[]) {
+                Set<String> result = new HashSet<>(Arrays.asList((String[]) names));
+                if (!result.contains(null) && !result.contains("")) return result;
+            }
+        } catch (Throwable ignored) {}
         try {
             BoundedShell.Result shell = BoundedShell.run(5000, "/system/bin/dumpsys", "deviceidle", "whitelist");
-            if (shell.code != 0) return null;
-            for (String token : shell.output.split("[,\\s]+")) {
-                if (token.contains(".") && token.matches("[A-Za-z0-9._-]+")) result.add(token);
-            }
-            return result;
+            return shell.code == 0 ? parseDeviceIdleWhitelist(shell.output) : null;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception ignored) {}
@@ -4965,6 +5161,8 @@ public final class AppStateEngine {
         out.addProperty("versionCode", versionCode);
         out.addProperty("versionName", packageInfo.versionName == null ? "" : packageInfo.versionName);
         out.addProperty("signingSha256", signingSha256);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && packageInfo.signingInfo != null)
+            out.addProperty("multipleSigners", packageInfo.signingInfo.hasMultipleSigners());
         out.addProperty("splitCount", splitCount);
         addNullable(out, "sourceDir", packageInfo.applicationInfo == null ? null : packageInfo.applicationInfo.sourceDir);
         addGooglePackageDiagnostics(out, "playStore", playStore);
@@ -5060,6 +5258,95 @@ public final class AppStateEngine {
         }
         String name = map.get(source);
         return name == null ? "UNKNOWN_" + source : name;
+    }
+
+    // Android 9-12 can expose only the original v3 signer of a v3.1 APK.
+    // Never trust a backup-provided ancestor alone. Verify installed code, including
+    // all splits, and require the exact ordered lineage with both signatures.
+    private static boolean verifiedRotation(JsonObject diagnostics, String saved, String current, PackageInfo info) {
+        if (Build.VERSION.SDK_INT < 28 || Build.VERSION.SDK_INT >= 33 || info == null
+                || info.signingInfo == null || info.signingInfo.hasMultipleSigners()
+                || current == null || !current.matches("[0-9a-f]{64}") || saved == null
+                || !(saved.startsWith(current + ",") || saved.matches("[0-9a-f]{64}")) || saved.length() > 1039
+                || diagnostics == null || (diagnostics.has("multipleSigners")
+                && !new com.google.gson.JsonPrimitive(false).equals(diagnostics.get("multipleSigners")))) return false;
+        try {
+            ApplicationInfo app = info.applicationInfo;
+            if (app == null || app.uid < 0 || info.firstInstallTime <= 0 || info.lastUpdateTime <= 0) return false;
+            List<String> paths = new ArrayList<>();
+            paths.add(app.sourceDir);
+            if (app.splitSourceDirs != null) Collections.addAll(paths, app.splitSourceDirs);
+            if (paths.size() > 128 || new HashSet<>(paths).size() != paths.size()) return false;
+            for (String path : paths) {
+                if (!verifiedApk(new File(path), current, saved)) return false;
+            }
+            PackageInfo live = runtimeServices().packageManagerHidden.getPackageInfoAsUser(
+                    info.packageName, snapshotPackageFlags(), app.uid / 100000);
+            boolean ok = live != null && live.applicationInfo != null && info.packageName.equals(live.packageName)
+                    && app.uid == live.applicationInfo.uid && info.firstInstallTime == live.firstInstallTime
+                    && info.lastUpdateTime == live.lastUpdateTime && info.getLongVersionCode() == live.getLongVersionCode()
+                    && app.sourceDir.equals(live.applicationInfo.sourceDir)
+                    && Arrays.equals(app.splitSourceDirs, live.applicationInfo.splitSourceDirs)
+                    && current.equals(signingSha256(live));
+            if (ok) DiagnosticInfo.write("APK_ROTATION_VERIFIED files=" + paths.size());
+            return ok;
+        } catch (Exception | LinkageError e) {
+            DiagnosticInfo.write("APK_ROTATION_UNAVAILABLE " + e.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private static boolean verifiedApk(File apk, String current, String saved) throws Exception {
+        com.android.apksig.ApkVerifier.Result result = new com.android.apksig.ApkVerifier.Builder(apk)
+                .setMinCheckedPlatformVersion(Build.VERSION.SDK_INT)
+                .build().verify();
+        if (!result.isVerified() || !result.isVerifiedUsingV3Scheme() || !result.isVerifiedUsingV31Scheme()
+                || result.getV3SchemeSigners().size() != 1 || result.getV31SchemeSigners().size() != 1
+                || result.getSigningCertificateLineage() == null) return false;
+        java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+        List<String> chain = new ArrayList<>();
+        for (java.security.cert.X509Certificate cert : result.getSigningCertificateLineage().getCertificatesInLineage())
+            chain.add(bytesToHex(digest.digest(cert.getEncoded())));
+        String original = bytesToHex(digest.digest(result.getV3SchemeSigners().get(0).getCertificate().getEncoded()));
+        String rotated = bytesToHex(digest.digest(result.getV31SchemeSigners().get(0).getCertificate().getEncoded()));
+        return rotationProofMatches(chain, original, rotated, current, saved);
+    }
+
+    private static boolean rotationProofMatches(List<String> chain, String original, String rotated,
+                                                String current, String saved) {
+        // Some backups record the active signer alone. Only the verified v3.1
+        // endpoint may stand in for a missing history, never a common ancestor.
+        return chain.size() >= 2 && new HashSet<>(chain).size() == chain.size()
+                && original.equals(current) && original.equals(chain.get(0))
+                && rotated.equals(chain.get(chain.size() - 1))
+                && (saved.equals(rotated) || saved.equals(String.join(",", chain)));
+    }
+
+    private static boolean matchesSigningIdentity(String saved, String current, PackageInfo info, JsonObject diagnostics) {
+        if ("null".equals(current)) return false;
+        if (current.equals(saved)) return true;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || info.signingInfo == null) return false;
+        return signingHistoryMatches(saved, current, info.signingInfo.hasMultipleSigners())
+                || verifiedRotation(diagnostics, saved, current, info);
+    }
+
+    // Only the destination's platform-verified lineage establishes rotation.
+    // Concurrent signers are an unordered set, never a list of alternatives.
+    private static boolean signingHistoryMatches(String saved, String current, boolean multiple) {
+        if (saved == null || saved.isEmpty() || saved.length() > current.length()) return false;
+        String[] source = saved.split(",", -1);
+        String[] target = current.split(",", -1);
+        for (String hash : source) if (!hash.matches("[0-9a-f]{64}")) return false;
+        for (String hash : target) if (!hash.matches("[0-9a-f]{64}")) return false;
+        if (multiple) {
+            Set<String> signers = new HashSet<>(Arrays.asList(source));
+            return signers.size() == source.length && source.length == target.length
+                    && signers.equals(new HashSet<>(Arrays.asList(target)));
+        }
+        if (source.length == 1) return Arrays.asList(target).contains(saved);
+        // A truncated lineage cannot prove the entire saved history. Fail closed
+        // instead of treating a common ancestor as proof of forward rotation.
+        return current.equals(saved) || current.startsWith(saved + ",");
     }
 
     private static String signingSha256(PackageInfo packageInfo) {
@@ -5335,7 +5622,6 @@ public final class AppStateEngine {
             case "defaultlauncher":
             case "homeactivity":
             case "launcherhome": return "defaulthome";
-            case "appstaterunresults": return "runresults";
             case "restoreappstatebatch": return "restore";
             case "verifyappstatebatch": return "verify";
             default: return value;

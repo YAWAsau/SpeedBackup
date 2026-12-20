@@ -1,15 +1,16 @@
 [package]
 name = "speedbackup-native-rs"
-version = "1629.0.0"
+version = "1683.0.0"
 edition = "2021"
 autobins = false
 license = "GPL-3.0-only"
 
 # Dependencies are locked and vendored for offline Android builds.
 [dependencies]
+libc = "=0.2.192"
 serde = "=1.0.230"
 if-addrs = "=0.16.0"
-mdns-sd = { version = "=0.23.0", default-features = false }
+mdns-sd = { version = "=0.23.1", default-features = false }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
 
 [profile.release]
@@ -38,9 +39,9 @@ zmij = { git = "https://github.com/dtolnay/zmij", rev = "35355256734db2c69a19aba
 fastrand = { git = "https://github.com/smol-rs/fastrand", rev = "3ec0158cfee9bba43dccd3132fa07f1388f6b6cd" }
 flume = { git = "https://github.com/zesterer/flume", rev = "aa0e9dc3ee0134799fb2ad4b5ca60a34d2660359" }
 if-addrs = { git = "https://github.com/messense/if-addrs", rev = "268d48cb912c9bf62ed7f7cb9e7a91af57dc5c73" }
-libc = { git = "https://github.com/rust-lang/libc", rev = "50654291e5983661bda8261b57225f06787df6a6" }
+libc = { git = "https://github.com/rust-lang/libc", rev = "898887761a5cc756e40aedf055397feb7a77adce" }
 log = { git = "https://github.com/rust-lang/log", rev = "38d4dd42bac93ebca745e1d5e935205275ae8861" }
-mdns-sd = { git = "https://github.com/keepsimple1/mdns-sd", rev = "17963990e248884ba8b5f7707f96e46cada59632" }
+mdns-sd = { git = "https://github.com/keepsimple1/mdns-sd", rev = "bf4b7b584df06098d8dcffabbe666ed1745b1357" }
 mio = { git = "https://github.com/tokio-rs/mio", rev = "b6b7167781c1e6627d68896793782ed19d4064fe" }
 scopeguard = { git = "https://github.com/bluss/scopeguard", rev = "bb988222848d39b0b9037b29da3a3a1eb05ebf4b" }
 socket-pktinfo = { git = "https://github.com/pixsper/socket-pktinfo", rev = "a9a355af64c84a5d00c7661de442b147d8324e25" }

@@ -691,7 +691,7 @@ impl<'a> ExternalPool<'a> {
         }
         let exe = std::env::current_exe()?;
         {
-            let mut child = std::process::Command::new(&exe)
+            let mut child = crate::multicall::native_command(&exe)
                 .arg("speedscan")
                 .arg("selinux-external-stream")
                 .arg(self.root)

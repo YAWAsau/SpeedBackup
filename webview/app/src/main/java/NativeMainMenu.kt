@@ -495,10 +495,11 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                 val isDark=data.optBoolean("controlDark",controlInk.luminance()>.5f)
                 val primaryNet=networkRows.firstOrNull()?.optString("caption").orEmpty()
                 val extraNet=if(networkRows.size>1) networkRows.drop(1).filterNot{
-                    val l=it.optString("label").removePrefix("Wi-Fi ").trim()
-                    l=="頻率"||l=="频率"
+                    val l=it.optString("sourceLabel",it.optString("label")).removePrefix("Wi-Fi ").trim()
+                    l=="頻率"||l=="频率"||l.equals("Frequency",ignoreCase=true)
                 } else emptyList()
-                val isWifiNet=primaryNet.contains("Wi-Fi",ignoreCase=true)||primaryNet.contains("WiFi",ignoreCase=true)||primaryNet.contains("乙太",ignoreCase=true)||primaryNet.contains("以太",ignoreCase=true)||primaryNet.contains("有線",ignoreCase=true)||primaryNet.contains("有线",ignoreCase=true)||primaryNet.contains("USB",ignoreCase=true)
+                val sourceNet=networkRows.firstOrNull()?.optString("sourceCaption",primaryNet)?:primaryNet
+                val isWifiNet=sourceNet.contains("Wi-Fi",ignoreCase=true)||sourceNet.contains("WiFi",ignoreCase=true)||sourceNet.contains("乙太",ignoreCase=true)||sourceNet.contains("以太",ignoreCase=true)||sourceNet.contains("有線",ignoreCase=true)||sourceNet.contains("有线",ignoreCase=true)||sourceNet.contains("USB",ignoreCase=true)
                 val pillFg=if(isWifiNet) (if(isDark)Color(0xFF34D399) else Color(0xFF059669)) else (if(isDark)Color(0xFFFBBF24) else Color(0xFFD97706))
                 val pillBg=pillFg.copy(alpha=if(isDark)0.16f else 0.12f)
                 NativeComponentCard(if(material)"material" else "miuix",cardColor,controlInk,materialContainer=materialContainer,miuixRadius=top.yukonga.miuix.kmp.basic.CardDefaults.CornerRadius){
@@ -545,10 +546,11 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                         for(row in pair){
                                             val lbl=row.getString("label").removePrefix("Wi-Fi ")
                                             val cap=row.getString("caption")
+                                            val signal=row.optString("sourceCaption",cap)
                                             val capColor=when{
-                                                cap.contains("非常好")||cap.contains("很好")||cap.contains("良好")||cap.contains("極佳")||cap.contains("极佳") -> if(isDark)Color(0xFF34D399) else Color(0xFF059669)
-                                                cap.contains("一般")||cap.contains("普通") -> if(isDark)Color(0xFFFBBF24) else Color(0xFFD97706)
-                                                cap.contains("弱")||cap.contains("差") -> if(isDark)Color(0xFFF87171) else Color(0xFFDC2626)
+                                                signal.contains("非常好")||signal.contains("很好")||signal.contains("良好")||signal.contains("極佳")||signal.contains("极佳") -> if(isDark)Color(0xFF34D399) else Color(0xFF059669)
+                                                signal.contains("一般")||signal.contains("普通") -> if(isDark)Color(0xFFFBBF24) else Color(0xFFD97706)
+                                                signal.contains("弱")||signal.contains("差") -> if(isDark)Color(0xFFF87171) else Color(0xFFDC2626)
                                                 else -> controlInk
                                             }
                                             Row(Modifier.weight(1f),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){
@@ -580,11 +582,12 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                     }
                     val headerInset=nativeHeaderInset(material)
                     if(submenuBack!=null){
+                        val groupLabel=menu.optJSONObject("actionGroup")?.optString("sourceGroup")?.takeIf{it.isNotBlank()}?:pageTitle
                         val groupSub=when{
-                            pageTitle.contains("備份")||pageTitle.contains("备份") -> NativeLanguage.text(feedbackContext,"應用、資料與媒體完整封存")
-                            pageTitle.contains("恢復")||pageTitle.contains("恢复") -> NativeLanguage.text(feedbackContext,"從本地或遠端還原應用與設定")
-                            pageTitle.contains("網路")||pageTitle.contains("网络")||pageTitle.contains("連線")||pageTitle.contains("连接") -> NativeLanguage.text(feedbackContext,"管理 SMB 與 WebDAV 遠端連線")
-                            pageTitle.contains("工具") -> NativeLanguage.text(feedbackContext,"壓縮檔完整性檢查與維護功能")
+                            groupLabel.contains("備份")||groupLabel.contains("backup",ignoreCase=true)||groupLabel.contains("备份") -> NativeLanguage.text(feedbackContext,"應用、資料與媒體完整封存")
+                            groupLabel.contains("恢復")||groupLabel.contains("restore",ignoreCase=true)||groupLabel.contains("恢复") -> NativeLanguage.text(feedbackContext,"從本地或遠端還原應用與設定")
+                            groupLabel.contains("網路")||groupLabel.contains("network",ignoreCase=true)||groupLabel.contains("网络")||groupLabel.contains("連線")||groupLabel.contains("connection",ignoreCase=true)||groupLabel.contains("连接") -> NativeLanguage.text(feedbackContext,"管理 SMB 與 WebDAV 遠端連線")
+                            groupLabel.contains("工具")||groupLabel.contains("tools",ignoreCase=true) -> NativeLanguage.text(feedbackContext,"壓縮檔完整性檢查與維護功能")
                             else -> ""
                         }
                         Column(Modifier.fillMaxWidth().padding(horizontal=headerInset),verticalArrangement=Arrangement.spacedBy(2.dp)){
@@ -736,7 +739,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                     Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(10.dp)){
                                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Bottom,horizontalArrangement=Arrangement.SpaceBetween){
                                             BasicText(formatBytesShort(totalBytes),style=style(22,true).copy(color=controlInk,fontFeatureSettings="tnum"))
-                                            BasicText(NativeLanguage.text(feedbackContext,"共 $totalItems 項備份")+stateSuffix,style=style(12).copy(color=secondaryInk,fontFeatureSettings="tnum"))
+                                            BasicText(NativeLanguage.text(feedbackContext,"共 %s 項備份").format(totalItems)+stateSuffix,style=style(12).copy(color=secondaryInk,fontFeatureSettings="tnum"))
                                         }
                                         val denom=(appBytes+customBytes).coerceAtLeast(1L).toFloat()
                                         val appFrac=if(appBytes+customBytes>0L)(appBytes.toFloat()/denom).coerceIn(0f,1f) else 0f
@@ -839,11 +842,11 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                             choiceLabel.contains("串流恢復")||choiceLabel.contains("串流恢复") -> "remote_stream"
                             choiceLabel=="本地恢復"||choiceLabel=="本地恢复" -> "Output_path"
                             choiceLabel.contains("已更新") -> "update"
+                            choiceLabel.contains("重生") -> "reset"
                             choiceLabel.contains("ssaid",ignoreCase=true) && choiceLabel.contains("不含") -> "selinux"
                             choiceLabel.contains("ssaid",ignoreCase=true) -> "android"
                             choiceLabel.contains("統計")||choiceLabel.contains("统计") -> "storage"
                             choiceLabel.contains("JSON結構")||choiceLabel.contains("JSON结构") -> "script-version"
-                            choiceLabel.contains("重生") -> "reset"
                             choiceLabel.contains("轉換")||choiceLabel.contains("转换") -> "Backup_suffix"
                             choiceLabel.contains("停止執行")||choiceLabel.contains("停止执行")||choiceLabel.contains("殺死")||choiceLabel.contains("杀死") -> "pc_auto_shutdown"
                             choiceLabel.contains("資料夾")||choiceLabel.contains("文件夹")||choiceLabel.contains("媒體")||choiceLabel.contains("媒体") -> "backup_media"
@@ -860,40 +863,50 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                         }
                     }
                     fun resolveSubtitle(choiceId:String,choiceLabel:String):String = when{
-                        topLevel && (choiceId=="group:id:backup" || choiceLabel=="備份" || choiceLabel=="备份") -> NativeLanguage.text(feedbackContext,"應用、資料與媒體完整封存")
-                        topLevel && (choiceId=="group:id:restore" || choiceLabel=="恢復" || choiceLabel=="恢复") -> NativeLanguage.text(feedbackContext,"從本地或遠端還原應用與設定")
-                        topLevel && (choiceId=="group:id:tools" || choiceLabel=="工具") -> NativeLanguage.text(feedbackContext,"壓縮檔完整性檢查與維護功能")
-                        topLevel && (choiceId=="group:id:network" || choiceLabel.contains("網路")||choiceLabel.contains("网络")||choiceLabel.contains("連線")||choiceLabel.contains("连接")) -> NativeLanguage.text(feedbackContext,"管理 SMB 與 WebDAV 遠端連線")
-                        choiceLabel=="備份應用"||choiceLabel=="备份应用" -> NativeLanguage.text(feedbackContext,"依清單完整封存 APK 與應用資料")
-                        choiceLabel.contains("已更新") -> NativeLanguage.text(feedbackContext,"僅封存版本變更的應用，快速省時")
-                        choiceLabel.contains("備份")&&choiceLabel.contains("資料夾") || choiceLabel.contains("备份")&&choiceLabel.contains("文件夹") -> NativeLanguage.text(feedbackContext,"封存媒體、相簿與指定外部目錄")
-                        choiceLabel.contains("備份")&&choiceLabel.contains("WiFi",ignoreCase=true) || choiceLabel.contains("备份")&&choiceLabel.contains("WiFi",ignoreCase=true) -> NativeLanguage.text(feedbackContext,"匯出並保存目前已儲存的無線網路設定")
-                        choiceLabel.contains("上傳")||choiceLabel.contains("上传") -> NativeLanguage.text(feedbackContext,"不重新打包，直接將本地備份推送至遠端")
-                        choiceLabel.contains("串流恢復")&&!choiceLabel.contains("非串流") || choiceLabel.contains("串流恢复")&&!choiceLabel.contains("非串流") -> NativeLanguage.text(feedbackContext,"邊下載邊解壓還原，不佔用本機儲存空間")
-                        choiceLabel.contains("非串流恢復")||choiceLabel.contains("非串流恢复")||choiceLabel.contains("先下載")||choiceLabel.contains("先下载") -> NativeLanguage.text(feedbackContext,"先完整下載封存檔至本機，校驗後再還原")
-                        choiceLabel=="本地恢復"||choiceLabel=="本地恢复" -> NativeLanguage.text(feedbackContext,"從本機備份目錄選擇備份集進行還原")
-                        choiceLabel=="恢復備份"||choiceLabel=="恢复备份" -> NativeLanguage.text(feedbackContext,"依恢復清單完整還原應用與資料")
-                        choiceLabel.contains("ssaid",ignoreCase=true)&&choiceLabel.contains("不含") -> NativeLanguage.text(feedbackContext,"僅還原含 SSAID 應用的安裝與權限狀態")
+                        topLevel && (choiceId=="group:id:backup" || choiceLabel=="備份" || choiceLabel=="备份" || choiceLabel.equals("Backup",true)) -> NativeLanguage.text(feedbackContext,"應用、資料與媒體完整封存")
+                        topLevel && (choiceId=="group:id:restore" || choiceLabel=="恢復" || choiceLabel=="恢复" || choiceLabel.equals("Restore",true)) -> NativeLanguage.text(feedbackContext,"從本地或遠端還原應用與設定")
+                        topLevel && (choiceId=="group:id:tools" || choiceLabel=="工具" || choiceLabel.equals("Tools",true)) -> NativeLanguage.text(feedbackContext,"壓縮檔完整性檢查與維護功能")
+                        topLevel && (choiceId=="group:id:network" || choiceLabel.contains("網路")||choiceLabel.contains("网络")||choiceLabel.contains("連線")||choiceLabel.contains("连接")||choiceLabel.contains("Network",true)||choiceLabel.contains("Remote",true)) -> NativeLanguage.text(feedbackContext,"管理 SMB 與 WebDAV 遠端連線")
+                        choiceLabel=="備份應用"||choiceLabel=="备份应用"||choiceLabel.equals("Back up apps",true)||choiceLabel.equals("Backup apps",true) -> NativeLanguage.text(feedbackContext,"依清單完整封存 APK 與應用資料")
+                        choiceLabel.contains("已更新")||choiceLabel.contains("Updated",true) -> NativeLanguage.text(feedbackContext,"僅封存版本變更的應用，快速省時")
+                        choiceLabel.contains("備份")&&choiceLabel.contains("資料夾") || choiceLabel.contains("备份")&&choiceLabel.contains("文件夹") || (choiceLabel.contains("Back",true)&&choiceLabel.contains("folder",true)) -> NativeLanguage.text(feedbackContext,"封存媒體、相簿與指定外部目錄")
+                        choiceLabel.contains("備份")&&choiceLabel.contains("WiFi",ignoreCase=true) || choiceLabel.contains("备份")&&choiceLabel.contains("WiFi",ignoreCase=true) || (choiceLabel.contains("Back",true)&&(choiceLabel.contains("Wi-Fi",true)||choiceLabel.contains("WiFi",true))) -> NativeLanguage.text(feedbackContext,"匯出並保存目前已儲存的無線網路設定")
+                        choiceLabel.contains("上傳")||choiceLabel.contains("上传")||choiceLabel.contains("Upload",true) -> NativeLanguage.text(feedbackContext,"不重新打包，直接將本地備份推送至遠端")
+                        choiceLabel.contains("串流恢復")&&!choiceLabel.contains("非串流") || choiceLabel.contains("串流恢复")&&!choiceLabel.contains("非串流") || (choiceLabel.contains("Stream",true)&&choiceLabel.contains("restore",true)&&!choiceLabel.contains("Non-stream",true)) -> NativeLanguage.text(feedbackContext,"邊下載邊解壓還原，不佔用本機儲存空間")
+                        choiceLabel.contains("非串流恢復")||choiceLabel.contains("非串流恢复")||choiceLabel.contains("先下載")||choiceLabel.contains("先下载")||choiceLabel.contains("Non-stream",true) -> NativeLanguage.text(feedbackContext,"先完整下載封存檔至本機，校驗後再還原")
+                        choiceLabel=="本地恢復"||choiceLabel=="本地恢复"||choiceLabel.equals("Local restore",true) -> NativeLanguage.text(feedbackContext,"從本機備份目錄選擇備份集進行還原")
+                        choiceLabel=="恢復備份"||choiceLabel=="恢复备份"||choiceLabel.equals("Restore backup",true) -> NativeLanguage.text(feedbackContext,"依恢復清單完整還原應用與資料")
+                        choiceLabel.contains("重生")||choiceLabel.contains("Rebuild",true) -> NativeLanguage.text(feedbackContext,"保留體積、版本、時間與 SSAID 重建索引")
+                        choiceLabel.contains("ssaid",ignoreCase=true)&&(choiceLabel.contains("不含")||choiceLabel.contains("without",true)) -> NativeLanguage.text(feedbackContext,"僅還原含 SSAID 應用的安裝與權限狀態")
                         choiceLabel.contains("ssaid",ignoreCase=true) -> NativeLanguage.text(feedbackContext,"針對含 SSAID 的應用完整還原套件與數據")
-                        choiceLabel.contains("恢復")&&choiceLabel.contains("資料夾") || choiceLabel.contains("恢复")&&choiceLabel.contains("文件夹") -> NativeLanguage.text(feedbackContext,"還原先前封存的自訂資料夾與媒體檔案")
-                        choiceLabel.contains("恢復")&&choiceLabel.contains("wifi",ignoreCase=true) || choiceLabel.contains("恢复")&&choiceLabel.contains("wifi",ignoreCase=true) -> NativeLanguage.text(feedbackContext,"還原封存檔內的 Wi-Fi 無線網路連線設定")
-                        choiceLabel.contains("進階網路")||choiceLabel.contains("进阶网络") -> NativeLanguage.text(feedbackContext,"遠端串流上下行測速、自訂網段與埠掃描")
-                        choiceLabel.contains("編輯遠端")||choiceLabel.contains("编辑远端") -> NativeLanguage.text(feedbackContext,"多選刪除遠端備份項目或重新整理圖示")
-                        choiceLabel.contains("刪除遠端")||choiceLabel.contains("删除远端") -> NativeLanguage.text(feedbackContext,"比對本機已移除應用，一鍵清理遠端舊備份")
-                        choiceLabel.contains("統計")||choiceLabel.contains("统计") -> NativeLanguage.text(feedbackContext,"檢視應用與自訂目錄的封存數量與體積")
-                        choiceLabel.contains("完整性") -> NativeLanguage.text(feedbackContext,"逐一驗證 tar / zst 封存檔結構是否完好")
-                        choiceLabel.contains("JSON結構")||choiceLabel.contains("JSON结构") -> NativeLanguage.text(feedbackContext,"檢查備份索引與設定 JSON 欄位合法性")
-                        choiceLabel.contains("重生") -> NativeLanguage.text(feedbackContext,"保留體積、版本、時間與 SSAID 重建索引")
-                        choiceLabel.contains("轉換")||choiceLabel.contains("转换") -> NativeLanguage.text(feedbackContext,"切換包名與應用名稱備份資料夾命名格式")
-                        choiceLabel.contains("停止執行")||choiceLabel.contains("停止执行")||choiceLabel.contains("殺死")||choiceLabel.contains("杀死") -> NativeLanguage.text(feedbackContext,"安全中止背景執行中的工作並釋放鎖定")
-                        choiceLabel.contains("排程") -> NativeLanguage.text(feedbackContext,"每日定時自動背景備份，不需手動操作")
-                        choiceLabel=="工具" -> NativeLanguage.text(feedbackContext,"壓縮檔完整性檢查與維護功能")
+                        choiceLabel.contains("恢復")&&choiceLabel.contains("資料夾") || choiceLabel.contains("恢复")&&choiceLabel.contains("文件夹") || (choiceLabel.contains("Restore",true)&&choiceLabel.contains("folder",true)) -> NativeLanguage.text(feedbackContext,"還原先前封存的自訂資料夾與媒體檔案")
+                        choiceLabel.contains("恢復")&&choiceLabel.contains("wifi",ignoreCase=true) || choiceLabel.contains("恢复")&&choiceLabel.contains("wifi",ignoreCase=true) || (choiceLabel.contains("Restore",true)&&(choiceLabel.contains("Wi-Fi",true)||choiceLabel.contains("WiFi",true))) -> NativeLanguage.text(feedbackContext,"還原封存檔內的 Wi-Fi 無線網路連線設定")
+                        choiceLabel.contains("進階網路")||choiceLabel.contains("进阶网络")||choiceLabel.contains("Advanced network",true) -> NativeLanguage.text(feedbackContext,"遠端串流上下行測速、自訂網段與埠掃描")
+                        choiceLabel.contains("編輯遠端")||choiceLabel.contains("编辑远端")||choiceLabel.contains("Edit remote",true) -> NativeLanguage.text(feedbackContext,"多選刪除遠端備份項目或重新整理圖示")
+                        choiceLabel.contains("刪除遠端")||choiceLabel.contains("删除远端")||choiceLabel.contains("Delete remote",true)||choiceLabel.contains("Clean remote",true) -> NativeLanguage.text(feedbackContext,"比對本機已移除應用，一鍵清理遠端舊備份")
+                        choiceLabel.contains("統計")||choiceLabel.contains("统计")||choiceLabel.contains("Stats",true)||choiceLabel.contains("Statistics",true) -> NativeLanguage.text(feedbackContext,"檢視應用與自訂目錄的封存數量與體積")
+                        choiceLabel.contains("JSON結構")||choiceLabel.contains("JSON结构")||choiceLabel.contains("JSON",true) -> NativeLanguage.text(feedbackContext,"檢查備份索引與設定 JSON 欄位合法性")
+                        choiceLabel.contains("完整性")||choiceLabel.contains("Integrity",true) -> NativeLanguage.text(feedbackContext,"逐一驗證 tar / zst 封存檔結構是否完好")
+                        choiceLabel.contains("轉換")||choiceLabel.contains("转换")||choiceLabel.contains("Convert",true) -> NativeLanguage.text(feedbackContext,"切換包名與應用名稱備份資料夾命名格式")
+                        choiceLabel.contains("停止執行")||choiceLabel.contains("停止执行")||choiceLabel.contains("殺死")||choiceLabel.contains("杀死")||choiceLabel.contains("Stop running",true) -> NativeLanguage.text(feedbackContext,"安全中止背景執行中的工作並釋放鎖定")
+                        choiceLabel.contains("排程")||choiceLabel.contains("定时")||choiceLabel.contains("Scheduled",true) -> NativeLanguage.text(feedbackContext,"每日定時自動背景備份，不需手動操作")
+                        choiceLabel=="工具"||choiceLabel.equals("Tools",true) -> NativeLanguage.text(feedbackContext,"壓縮檔完整性檢查與維護功能")
                         else -> ""
                     }
+                    fun actionLabel(row:JSONObject,label:String):String {
+                        val source=row.optString("sourceLabel",label)
+                        return when {
+                            source.contains("流式恢复") -> source.replace("流式恢复","串流恢复")
+                            source=="Stream from remote" -> "串流恢復"
+                            source=="Download, then restore" -> "非串流恢復"
+                            source=="Rebuild backup JSON" -> "重生"
+                            else -> source
+                        }
+                    }
                     fun rowSubtitle(row:JSONObject,choiceId:String,choiceLabel:String):String =
-                        row.optString("subtitle").ifEmpty{resolveSubtitle(choiceId,choiceLabel)}
+                        row.optString("subtitle").ifEmpty{resolveSubtitle(choiceId,actionLabel(row,choiceLabel))}
                     fun submenuPriority(r:JSONObject):Int {
-                        val l=r.getString("label")
+                        val l=actionLabel(r,r.getString("label"))
                         return when{
                             // Backup heroes
                             l=="備份應用"||l=="备份应用" -> 1
@@ -930,7 +943,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                         val manageItems=forwardRaw.filter{it.optBoolean("usesBackupSource")}
                         val otherItems=forwardRaw.filterNot{it.optBoolean("usesBackupSource")}
                         if(manageItems.isEmpty()) forwardRaw else {
-                            val toolsIdx=otherItems.indexOfFirst{it.optString("id")=="group:id:tools" || it.optString("label")=="工具"}
+                            val toolsIdx=otherItems.indexOfFirst{it.optString("id")=="group:id:tools" || it.optString("sourceLabel",it.optString("label"))=="工具"}
                             if(toolsIdx>=0) otherItems.subList(0,toolsIdx)+manageItems+otherItems.subList(toolsIdx,otherItems.size)
                             else otherItems+manageItems
                         }
@@ -948,7 +961,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                             for(r in heroChoices){
                                 val choiceId=r.getString("id")
                                 val choiceLabel=r.getString("label")
-                                val iconKey=resolveIconKey(choiceId,choiceLabel,r.optString("iconKey"))
+                                val iconKey=resolveIconKey(choiceId,actionLabel(r,choiceLabel),r.optString("iconKey"))
                                 val sub=rowSubtitle(r,choiceId,choiceLabel)
                                 val enabled=!r.optBoolean("disabled")
                                 val hAccent=heroAccentFor(iconKey,isDark)
@@ -1003,7 +1016,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                             for(r in secondaryBento){
                                 val choiceId=r.getString("id")
                                 val choiceLabel=r.getString("label")
-                                val iconKey=resolveIconKey(choiceId,choiceLabel,r.optString("iconKey"))
+                                val iconKey=resolveIconKey(choiceId,actionLabel(r,choiceLabel),r.optString("iconKey"))
                                 val sub=rowSubtitle(r,choiceId,choiceLabel)
                                 val enabled=!r.optBoolean("disabled")
                                 NativeComponentCard(if(material)"material" else "miuix",cardColor,controlText,modifier=Modifier.weight(1f).fillMaxHeight(),backdrop=backdrop,miuixRadius=20.dp){
@@ -1021,7 +1034,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                                 choiceLabel,
                                                 Modifier.weight(1f),
                                                 style=style(14,true).copy(fontWeight=FontWeight.Bold,color=controlText.copy(alpha=if(enabled)1f else .4f)),
-                                                maxLines=1,
+                                                maxLines=2,
                                                 overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis
                                             )
                                         }
@@ -1058,7 +1071,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                 listChoices.forEachIndexed{i,r->
                                     val choiceId=r.getString("id")
                                     val choiceLabel=r.getString("label")
-                                    val iconKey=resolveIconKey(choiceId,choiceLabel,r.optString("iconKey"))
+                                    val iconKey=resolveIconKey(choiceId,actionLabel(r,choiceLabel),r.optString("iconKey"))
                                     val subtitle=rowSubtitle(r,choiceId,choiceLabel)
                                     key(choiceId){
                                         if(!material && i>0)Box(Modifier.fillMaxWidth().height(1.dp).background(controlText.copy(alpha=.06f)))
@@ -1088,7 +1101,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                 if(col.luminance()>.35f)androidx.compose.ui.graphics.lerp(col,Color(0xFF141824),.52f) else col
                             }
                         }
-                        val previewBackdropVisible=(NativeUserWallpaper.enabled&&NativeUserWallpaper.rendered!=null)||
+                        val previewBackdropVisible=(LocalWallpaperVisible.current)||
                             data.optBoolean("nativeSky")||data.optBoolean("nativeNightSky")||data.optString("theme")=="crimson"
                         Box(Modifier.fillMaxWidth().then(if(previewBackdropVisible)Modifier else Modifier.background(background)).padding(bottom=6.dp)){
                         Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(if(material)16.dp else 24.dp))){
@@ -1127,7 +1140,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(2.dp)){
                                             BasicText(NativeLanguage.text(feedbackContext,"液態玻璃範例"),style=style(15,true).copy(color=Color.White))
                                             val blurPct=if(glassControls.blurStrength>0f&&data.optBoolean("glassBlur",true))glassControls.blurStrength.roundToInt() else 0
-                                            BasicText(NativeLanguage.text(feedbackContext,"模糊 ${blurPct}% · 折射 ${glassControls.refraction.roundToInt()}% · 透明 ${glassControls.transparency.roundToInt()}%"),
+                                            BasicText(NativeLanguage.text(feedbackContext,"模糊 %s%% · 折射 %s%% · 透明 %s%%").format(blurPct,glassControls.refraction.roundToInt(),glassControls.transparency.roundToInt()),
                                                 style=style(12).copy(color=Color.White.copy(alpha=.85f)),maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                         }
                                         Box(Modifier.clip(RoundedCornerShape(999.dp)).background(Color.White.copy(alpha=.24f)).padding(horizontal=10.dp,vertical=4.dp)){
@@ -1173,7 +1186,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                 }
             }
         }
-        val hasWallpaper=NativeUserWallpaper.enabled&&NativeUserWallpaper.rendered!=null
+        val hasWallpaper=LocalWallpaperVisible.current
         if(tabs.size==4&&throughContent&&!hasWallpaper){
             Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(navigationInset+28.dp)
                 .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent,background.copy(alpha=.94f),background))))
@@ -1309,6 +1322,37 @@ internal fun validateNativeMenu(menu:JSONObject?) {
             }
         }
         ApkReleaseDialog(apkRelease,showApkUpdateDialog,{showApkUpdateDialog=false},data.optString("uiLanguage",NativeLanguage.get()),data.optString("uiStyle"),background)
+        val manualGuide = menu.optBoolean("onboardingOpen")
+        val idleMain = menu.optBoolean("idleMain")
+        var autoOnboarding by remember(epoch) { mutableStateOf(false) }
+        var dismissedGuide by remember(epoch, manualGuide) { mutableStateOf(false) }
+        LaunchedEffect(epoch, idleMain, manualGuide) {
+            if (idleMain && !manualGuide && !dismissedGuide) {
+                autoOnboarding = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    NativeOnboarding.shouldShow(feedbackContext)
+                }
+            }
+        }
+        if (!dismissedGuide && (manualGuide || (idleMain && autoOnboarding))) {
+            if (!manualGuide) LaunchedEffect(Unit) { NativeOnboarding.markShown(feedbackContext) }
+            NativeOnboardingDialog(
+                data = data,
+                reply = menu.optJSONObject("guideState") ?: JSONObject(),
+                request = { dispatch.invoke("guide-settings:$it", epoch) },
+                onFinish = { changeLocation ->
+                    dismissedGuide = true
+                    NativeOnboarding.markDone(feedbackContext)
+                    autoOnboarding = false
+                    dispatch.invoke(if(changeLocation) "onboarding:location" else "onboarding:close", epoch)
+                },
+                onDismiss = {
+                    dismissedGuide = true
+                    NativeOnboarding.markDone(feedbackContext)
+                    autoOnboarding = false
+                    dispatch.invoke("onboarding:close", epoch)
+                },
+            )
+        }
     }
 
 }

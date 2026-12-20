@@ -2,7 +2,7 @@ use speedbackup_native_rs::*;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -16,7 +16,7 @@ pub(crate) mod stream_state;
 #[path = "../remote/stream_wait.rs"]
 pub(crate) mod stream_wait;
 #[path = "../storage/tar_progress.rs"]
-mod tar_progress;
+pub(crate) mod tar_progress;
 #[path = "../ui/tty_relay.rs"]
 mod tty_relay;
 #[path = "../ui/tty_session.rs"]
@@ -165,12 +165,12 @@ fn wait_pid_or_file(pid: i32, fatal_file: &str, timeout_ms: i64, tag: &str) -> i
     let start_id = wait_pid_identity(pid).ok();
     let mut watched = [PipelinePid::new(pid)];
     let mut pollfds = Vec::new();
-    let mut gone = || {
-        wait_pipeline_exit(&mut watched, &mut pollfds, 0);
+    let mut gone = |watched: &mut [PipelinePid]| {
+        wait_pipeline_exit(watched, &mut pollfds, 0);
         !watched[0].alive()
             || start_id.is_some_and(|id| wait_pid_identity(pid).is_ok_and(|now| now != id))
     };
-    if gone() {
+    if gone(&mut watched) {
         println!("done\t0\t{}\tpid-exit", tag);
         return 0;
     }
@@ -235,7 +235,7 @@ fn wait_pid_or_file(pid: i32, fatal_file: &str, timeout_ms: i64, tag: &str) -> i
             println!("fatal\t126\t{}\tfatal-file", tag);
             return 126;
         }
-        if gone() {
+        if gone(&mut watched) {
             finish(ifd);
             println!("done\t0\t{}\tpid-exit", tag);
             return 0;
@@ -250,13 +250,24 @@ fn wait_pid_or_file(pid: i32, fatal_file: &str, timeout_ms: i64, tag: &str) -> i
                 wait_ms = timeout_ms - now;
             }
         }
-        if ifd >= 0 {
-            let mut pfd = PollFd {
-                fd: ifd,
+        let exit = watched[0].exit_fd.as_ref().map(AsRawFd::as_raw_fd);
+        if ifd >= 0 || exit.is_some() {
+            let mut fds = [ifd, exit.unwrap_or(-1)].map(|fd| PollFd {
+                fd,
                 events: POLLIN,
                 revents: 0,
+            });
+            let ms = if exit.is_some() && !has_fatal {
+                if timeout_ms > 0 {
+                    (timeout_ms - now).min(i32::MAX as i64) as i32
+                } else {
+                    -1
+                }
+            } else {
+                wait_ms.max(0) as i32
             };
-            let prc = unsafe { poll(&mut pfd as *mut PollFd, 1, wait_ms.max(0) as i32) };
+            let prc = unsafe { poll(fds.as_mut_ptr(), 2, ms) };
+            let pfd = &fds[0];
             if prc < 0 {
                 let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if e == 4 {
@@ -493,7 +504,8 @@ fn wait_fifo_event(
 
 struct PipelinePid {
     pid: i32,
-    exit_fd: Option<File>,
+    exit_fd: Option<ExitEvent>,
+    birth: Option<String>,
     exited: bool,
 }
 
@@ -501,12 +513,15 @@ impl PipelinePid {
     fn new(pid: i32) -> Self {
         // Open once per discovered process. Unsupported kernels/denied opens
         // retain the bounded liveness polling path; no repeated failed syscalls.
-        let exit_fd = pidfd_open(pid)
-            .ok()
-            .map(|fd| unsafe { File::from_raw_fd(fd) });
+        let exit_fd = ExitEvent::open(pid);
+        let birth = exit_fd
+            .as_ref()
+            .filter(|f| f.is_hint())
+            .and_then(|_| event_condition::identity(pid));
         Self {
             pid,
             exit_fd,
+            birth,
             exited: false,
         }
     }
@@ -542,6 +557,16 @@ fn wait_pipeline_exit(pids: &mut [PipelinePid], pollfds: &mut Vec<PollFd>, wait_
             .zip(pollfds.iter())
         {
             if fd.revents & (POLLIN | POLLHUP) != 0 {
+                if p.exit_fd.as_ref().is_some_and(ExitEvent::is_hint) {
+                    p.exit_fd = None;
+                    // The leader may have exited without terminating the whole group.
+                    p.exited = !pid_alive(p.pid)
+                        || p.birth
+                            .as_ref()
+                            .zip(event_condition::identity(p.pid))
+                            .is_some_and(|(old, now)| old != &now);
+                    continue;
+                }
                 // A signalled pidfd is final even if its PID is subsequently reused
                 // or the exited process remains a zombie awaiting its parent's wait.
                 p.exited = true;
@@ -1028,7 +1053,7 @@ struct PipelineRateWatchArgs<'a> {
 
 fn pipeline_rate_watch(args: PipelineRateWatchArgs<'_>) -> i32 {
     let mut pids = load_pid_file(args.pid_file);
-    watch_rate(args, &mut pids, None, emit_pipeline_event)
+    watch_rate(args, &mut pids, None, emit_pipeline_event, None)
 }
 
 fn watch_rate(
@@ -1036,6 +1061,7 @@ fn watch_rate(
     pids: &mut Vec<PipelinePid>,
     job: Option<(u64, bool)>,
     emit_pipeline_event: fn(EmitPipelineEventArgs<'_>),
+    owned_extract: Option<&mut crate::speedscan::command_lifecycle::OwnedChild>,
 ) -> i32 {
     let PipelineRateWatchArgs {
         pid_file: _,
@@ -1066,6 +1092,13 @@ fn watch_rate(
         return 2;
     }
     let mut exit_pollfds = Vec::with_capacity(160);
+    // Arm before the first marker check. Only a direct child with no
+    // progress/rate sampling can sleep until exit, marker or deadline.
+    let mut extract = owned_extract.map(|child| {
+        let marker = fatal_enabled.then(|| Path::new(fatal_file));
+        let wake = speedbackup_native_rs::event_condition::PathWake::new(marker.as_slice());
+        (child, wake)
+    });
     if fatal_enabled && file_nonempty(Path::new(fatal_file)) {
         emit_pipeline_event(EmitPipelineEventArgs {
             event: "fatal",
@@ -1124,7 +1157,11 @@ fn watch_rate(
             if let Err(rc) = stream_wait::refresh(&mut pids[0], stamp) {
                 return rc;
             }
-            wait_ms = 100;
+            wait_ms = if extract.is_some() {
+                i32::MAX as i64
+            } else {
+                100
+            };
             if upload {
                 discover_children_once(pids);
             }
@@ -1253,6 +1290,22 @@ fn watch_rate(
             if remain > 0 && remain < wait_ms {
                 wait_ms = remain;
             }
+        }
+        if let Some((child, wake)) = extract.as_mut() {
+            // The waitid observer uses WNOWAIT. Never pass its notification
+            // socket to pidfd_send_signal or treat readiness as exit proof.
+            let fd = pids[0]
+                .exit_fd
+                .as_ref()
+                .map(AsRawFd::as_raw_fd)
+                .or_else(|| child.exit_event().fd());
+            let left = Duration::from_millis(wait_ms.max(0) as u64);
+            if wake.wait(fd, left, fd.is_none()).is_ok() {
+                continue;
+            }
+            // A broken notification source must not disable the watchdog.
+            extract = None;
+            wait_ms = wait_ms.min(100);
         }
         wait_pipeline_exit(
             pids,

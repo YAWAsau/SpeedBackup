@@ -675,7 +675,7 @@ fn root_request_header(
         return Err(2);
     }
     match (namespace, appstate) {
-        ("hiddenapi" | "notify" | "notification", None) => {
+        ("hiddenapi" | "guard-facts" | "notify" | "notification", None) => {
             Ok(format!("{}\n{}\n1\n{}\n", namespace, command, size).into_bytes())
         }
         ("appstate", Some((user, extra)))
@@ -1272,6 +1272,13 @@ fn bounded_root_until(
     reply: fn(UnixStream, std::time::Instant) -> Result<(i32, Vec<u8>), i32>,
     deadline: std::time::Instant,
 ) -> Result<(i32, Vec<u8>), i32> {
+    if command=="cgroupFreezeIntegrity" {
+        if std::time::Instant::now()>=deadline{return Err(74)}
+        let value=crate::cgfreezer::coordinator::call_until(path,command,args,deadline).map_err(|_|74)?;
+        if std::time::Instant::now() >= deadline { return Err(74) }
+        let code = if value=="CGROUP_INTEGRITY_FAILED\n" {74} else {0};
+        return validate_integrity(code,value.into_bytes());
+    }
     let request = root_args_request("hiddenapi", command, args)?;
     if request.len() > 2200 {
         return Err(2);
@@ -1320,6 +1327,9 @@ fn guard_integrity_reply(
         |code, name| matches!((code, name), (0, "OK") | (74, "FAIL")),
         2048,
     )?;
+    validate_integrity(code,body)
+}
+fn validate_integrity(code:i32,body:Vec<u8>)->Result<(i32,Vec<u8>),i32>{
     if code == 74 && body == b"CGROUP_INTEGRITY_FAILED\n" {
         return Ok((code, body));
     }
@@ -1390,6 +1400,8 @@ fn install_facts(path: &str, args: &[String]) -> i32 {
     }
 }
 
+#[path = "../guard/scope_client.rs"]
+pub(crate) mod scope_client;
 #[path = "../android/root_daemon_client.rs"]
 pub(crate) mod root_daemon_client;
 #[path = "../remote/webdav_lifecycle.rs"]

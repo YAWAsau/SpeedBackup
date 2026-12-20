@@ -163,7 +163,19 @@ internal class NativeSession(private val context:Context,address:String,private 
     private val closing=AtomicBoolean()
     private val diagnostics=java.util.concurrent.ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,java.util.concurrent.ArrayBlockingQueue<Runnable>(16),{r->Thread(r,"native-diagnostic").apply{isDaemon=true}},java.util.concurrent.ThreadPoolExecutor.DiscardPolicy())
     init{api.diagnostic=java.util.function.Consumer{event->diagnostic(event)}}
-    fun diagnostic(event:String){if(closing.get())return;if(event.startsWith("native-transport:")){listener.diagnostic(event);return};diagnostics.execute{listener.diagnostic(event);try{api.post("diagnostic",event)}catch(_:Exception){android.util.Log.w("SpeedBackupNative","socket diagnostic unavailable; Binder attempted")}}}
+    fun diagnostic(event:String) {
+        if(closing.get())return
+        if(event.startsWith("native-transport:")){listener.diagnostic(event);return}
+        diagnostics.execute {
+            listener.diagnostic(event)
+            val frame=NativeApi.diagnosticFrame(event) ?: return@execute
+            if(closing.get())return@execute
+            // A page transition may cancel the UI client while a diagnostic
+            // reply is in flight. Give only that bounded request its own client.
+            try { api.fork().use { it.post("diagnostic",frame) } }
+            catch(_:Exception){android.util.Log.w("SpeedBackupNative","socket diagnostic unavailable; Binder attempted")}
+        }
+    }
     @Volatile private var page:NativePage?=null
     private var loadFailed=false
     private var dataLoaded=false
@@ -272,8 +284,6 @@ internal class NativeSession(private val context:Context,address:String,private 
         if(page!=null&&!loadFailed)try{emit()}catch(_:Exception){listener.terminal(status)}else listener.terminal(status)
     }
     fun dispatch(id:String,eventEpoch:String){if(eventEpoch!=epoch||closed.get())return;execute{
-        // Notice expiry is presentation housekeeping, not a new user selection.
-        if(!id.startsWith("address-change:dismiss:"))(page as? NativeMenuPage)?.cancelBackupTap()
         if(id.startsWith("diagnostic-export:")){
             if(exportRequest.isEmpty())return@execute
             exportRequest=""
@@ -391,7 +401,7 @@ internal class NativeSession(private val context:Context,address:String,private 
         val model=appearance.apply(obj("epoch" to epoch,"seq" to ++sequence,"resumeSession" to api.identity,"body" to JSONArray(),"buttons" to JSONArray(),"tabs" to false,"selected" to -1,"bottom" to 20,"hint" to listOf(status,
             NativeLanguage.text(monitorContext,monitorMessage)
         ).filter{it.isNotEmpty()}.joinToString("\n")))
-        val language=appearance.values["language"]?:"zh-Hant"
+        val language=NativeLanguage.normalize(appearance.values["language"])
         NativeLanguage.set(language)
         page?.render(model)?:return
         // A managed main menu is handing ownership to the next host document.

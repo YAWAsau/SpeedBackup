@@ -80,7 +80,7 @@ fn retry_block_marker() {
     }
 }
 pub(super) fn owner_gone() -> bool {
-    context().is_some_and(|c| !same_process(c.owner, c.owner_start))
+    context().is_some_and(|c| !mutator_alive(c.owner, c.owner_start))
 }
 
 pub(super) fn owner_loss_requires_taint(active_mutators: bool) -> bool {
@@ -418,8 +418,7 @@ fn reconcile_removal(c: &Context, r: &Record) -> io::Result<bool> {
     let mut control = deletion_watch(path);
     let mut group = path.parent().and_then(deletion_watch);
     let mut process = if same_process(r.pid, r.start) {
-        let fd = unsafe { syscall(SYS_PIDFD_OPEN, r.pid as c_ulong, 0u64) };
-        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as c_int) })
+        speedbackup_native_rs::ExitEvent::open(r.pid)
     } else {
         None
     };
@@ -434,8 +433,13 @@ fn reconcile_removal(c: &Context, r: &Record) -> io::Result<bool> {
             return Ok(true);
         }
         let ms = limit.saturating_sub(start.elapsed()).as_millis() as i32;
-        let mut fds = [&control, &group, &process].map(|f| DaemonPollFd {
-            fd: f.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+        let mut fds = [
+            control.as_ref().map(AsRawFd::as_raw_fd),
+            group.as_ref().map(AsRawFd::as_raw_fd),
+            process.as_ref().map(AsRawFd::as_raw_fd),
+        ]
+        .map(|f| DaemonPollFd {
+            fd: f.unwrap_or(-1),
             events: 1,
             revents: 0,
         });
@@ -552,7 +556,7 @@ pub(super) fn enabled() -> bool {
 fn context() -> Option<Context> {
     CONTEXT.with(|c| c.borrow().clone())
 }
-fn private_dir(p: &Path) -> io::Result<()> {
+pub(super) fn private_dir(p: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
     if !m.is_dir()
         || m.uid() != 0
@@ -748,11 +752,49 @@ fn retire_absent(c: &Context, r: &Record) -> io::Result<bool> {
     Ok(true)
 }
 
+// Linux exposes each task at /proc/<tid>. A fresh task and its kernel
+// start time distinguish successive mutations, including after a crash.
+fn worker_id()->i32{
+    unsafe extern "C" {fn gettid()->i32;}
+    unsafe{gettid()}
+}
+pub(super) fn operation<T:Send>(f:impl FnOnce()->T+Send)->io::Result<(i32,u64,T)>{
+    let ctx=context().ok_or_else(invalid)?;
+    backup_scope::scoped_task(move||{
+        CONTEXT.with(|c| c.replace(Some(ctx)));
+        let tid=worker_id();
+        let birth=read_proc_start_time(tid).filter(|t|*t>0).ok_or_else(invalid)?;
+        Ok((tid,birth,f()))
+    })?
+}
+#[test]
+fn worker_identity_is_live_for_entire_ledger_borrow() -> io::Result<()> {
+    let owner = std::process::id() as i32;
+    let stamp = read_proc_start_time(owner).ok_or_else(invalid)?;
+    let prior = CONTEXT.with(|c| c.replace(Some(Context {
+        root:std::env::temp_dir(), owner, owner_start:stamp,daemon:owner,daemon_start:stamp,
+    })));
+    let (tid,birth,(prepare,commit))=operation(||{
+        let prepare=worker_id();
+        assert!(context().is_some());
+        assert_ne!(prepare,owner);
+        assert!(read_proc_start_time(prepare).is_some());
+        (prepare,worker_id())
+    })?;
+    CONTEXT.with(|c|c.replace(prior));
+    assert_eq!((prepare,commit),(tid,tid));
+    assert!(birth>0);
+    Ok(())
+}
+
 pub(super) fn configure(socket: &str) -> io::Result<()> {
     let Ok(raw) = std::env::var("SPEEDBACKUP_FREEZER_OWNER_PID") else {
         return Ok(());
     };
     let owner = raw.parse::<i32>().map_err(|_| invalid())?;
+    configure_owned(socket,owner)
+}
+pub(super) fn configure_owned(socket:&str,owner:i32)->io::Result<()> {
     let owner_start = read_proc_start_time(owner).ok_or_else(invalid)?;
     let root = Path::new(socket)
         .parent()
@@ -836,7 +878,7 @@ pub(super) fn prepare(pid: i32, uid: i32, path: &Path, pinned: &fs::Metadata) ->
         return Err(invalid());
     }
     let m = fs::metadata(path)?;
-    let worker = std::process::id() as i32;
+    let worker = worker_id();
     let r = Record {
         pid,
         uid,
@@ -939,7 +981,7 @@ pub(super) fn same_intent(
         && r.owner_start == c.owner_start
         && r.daemon == c.daemon
         && r.daemon_start == c.daemon_start
-        && r.worker == std::process::id() as i32
+        && r.worker == worker_id()
         && same_process(r.worker, r.worker_start))
 }
 
@@ -954,7 +996,7 @@ pub(super) fn rollback_attempt(
 ) -> io::Result<bool> {
     let Some(c) = context() else { return Ok(false) };
     let dir = c.root.join(".cgroup_leases");
-    let worker = std::process::id() as i32;
+    let worker = worker_id();
     let worker_start = read_proc_start_time(worker).ok_or_else(invalid)?;
     let prefix = format!("{pid}-{birth}-");
     let mut found = None;
@@ -1608,7 +1650,7 @@ fn finish_release(pid: i32, path: &str, remove_own: bool, disarm_group: bool) ->
         }
         if disarm_group && !r.stopping {
             r.stopping = true;
-            r.worker = std::process::id() as i32;
+            r.worker = worker_id();
             r.worker_start = read_proc_start_time(r.worker).ok_or_else(invalid)?;
             persist_record(&dir, &r)?;
         }

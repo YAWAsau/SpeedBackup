@@ -23,7 +23,10 @@ class NativeFileDiagnostics(unittest.TestCase):
         write = run.index('System.err.write(r.body);System.err.flush();', failure)
         throw = run.index('throw new OperationFailure(r.rc);', write)
         diagnostic = run.index('DiagnosticLog.write("root_daemon_diagnostic.log"', throw)
-        catch = run.index('} catch(Exception e)', diagnostic)
+        respawn = run.index('} catch(ClearedThenLive live)', diagnostic)
+        catch = run.index('} catch(Exception e)', respawn)
+        self.assertIn('throw live;', run[respawn:catch])
+        self.assertNotIn('return true;', run[respawn:catch])
         self.assertLess(deferred, failure)
         self.assertLess(failure, write)
         self.assertLess(write, throw)
@@ -33,7 +36,7 @@ class NativeFileDiagnostics(unittest.TestCase):
         self.assertIn('System.err.println(line)', run[throw:diagnostic])
         self.assertIn('diagnostics', run[diagnostic:catch])
         self.assertIn('FILE_RPC_OK command=', run[diagnostic:catch])
-        self.assertNotIn('System.err', run[diagnostic:catch])
+        self.assertNotIn('System.err', run[diagnostic:respawn])
         self.assertNotIn('System.out', run)
         # Transport failures and unsafe outcomes must still be visible and thrown.
         self.assertIn('((TransportFailure)e).written)uncertain=true', run[catch:])
@@ -67,6 +70,29 @@ class ReceiptTest {
 }"""
         with tempfile.TemporaryDirectory() as temp:
             java = Path(temp) / 'ReceiptTest.java'
+            java.write_text(code, encoding='utf-8')
+            subprocess.run(['java', str(java)], check=True, capture_output=True)
+
+    @unittest.skipUnless(shutil.which('java'), 'JDK required for receipt predicate')
+    def test_post_clear_is_a_separate_verified_event(self):
+        source = (ROOT / 'dex/app/src/main/java/com/xayah/dex/NativeFileClient.java').read_text(encoding='utf-8')
+        predicate = source[source.index('    static boolean confirmedRespawn'):source.index('    static final class OperationFailure')]
+        code = "class PostClear {\n" + predicate + r"""
+    public static void main(String[] ignored) {
+        String[] args={"internal-tree-clear-if-gone","target","10001","user","test.app","watch-respawn"};
+        String body="INTERNAL_TREE_CLEAR_OK checked=3\nINTERNAL_CLEAR_COMPLETE_THEN_LIVE\nINTERNAL_QUIET_DONE rc=76 beforeMs=122 clearMs=3 afterMs=40 stableMs=120\n";
+        if (!confirmedRespawn("done",76,args,body)) throw new AssertionError();
+        for(int rc:new int[]{0,1,75,124,125}) if(confirmedRespawn("done",rc,args,body)) throw new AssertionError();
+        for(String bad:new String[]{"",body.substring(0,body.length()-1),body.replace("CLEAR_OK","FAILED"),
+                body.replace("THEN_LIVE","THEN_LIVE_extra"),body.replace("rc=76","rc=0")})
+            if(confirmedRespawn("done",76,args,bad)) throw new AssertionError();
+        if(confirmedRespawn("unknown",76,args,body)) throw new AssertionError();
+        args[3]="user_de";
+        if(confirmedRespawn("done",76,args,body)) throw new AssertionError();
+    }
+}"""
+        with tempfile.TemporaryDirectory() as temp:
+            java = Path(temp) / 'PostClear.java'
             java.write_text(code, encoding='utf-8')
             subprocess.run(['java', str(java)], check=True, capture_output=True)
 

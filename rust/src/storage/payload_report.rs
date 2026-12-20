@@ -174,6 +174,10 @@ impl Estimate {
         result
     }
 }
+// Match catalog templates with real newlines before escaping the one-line UI frame.
+fn report_block(level: &str, body: &str) -> Result {
+    emit_display(level, &tr(body).replace('\n', "\\n"), true)
+}
 pub(super) fn preview(
     j: &Session,
     args: &[String],
@@ -236,6 +240,8 @@ pub(super) fn preview(
     } else {
         ""
     };
+    let desc = tr(desc);
+    let note = tr(note);
     let [a, d, e, m, c, t, r, v, l] = [
         apk,
         appdata,
@@ -248,7 +254,7 @@ pub(super) fn preview(
         local_skip,
     ]
     .map(|n| human(n.into()));
-    ui("3",&format!("本輪備份預掃完成\\n App：{app_count} 個\\n APK：{a}\\n App 資料：{d}\\n 外部資料 / OBB：{e}\\n 媒體 / 自訂資料夾：{m}{note}\\n 排除快取：{c}\\n 壓縮前總量：{t}\\n 遠端可跳過：{r}\\n {desc}：{v}"))?;
+    report_block("3",&format!("本輪備份預掃完成\n App：{app_count} 個\n APK：{a}\n App 資料：{d}\n 外部資料 / OBB：{e}\n 媒體 / 自訂資料夾：{m}{note}\n 排除快取：{c}\n 壓縮前總量：{t}\n 遠端可跳過：{r}\n {desc}：{v}"))?;
     if local_skip != 0 {
         ui("2", &format!("本地無變化可跳過：{l}"))?
     }
@@ -316,8 +322,8 @@ fn final_report(j: &Session, args: &[String]) -> Result {
     }
     let origin = human(t.actual);
     if partial {
-        let known = if t.input_unknown > 0 { "已知" } else { "" };
-        ui("2",&format!("本輪實際處理統計\\n 成功 archive：{rows} 個\\n {known}實際封裝 / 壓縮輸入：{origin}\\n 統計未完整：{} 個 archive（原始大小未知 {}、final bytes 未知 {}）\\n 未計算整體壓縮率",t.pending_bytes,t.input_unknown,t.output_unknown))?;
+        let known = if t.input_unknown > 0 { format!("{} ", tr("已知")) } else { String::new() };
+        report_block("2",&format!("本輪實際處理統計\n 成功 archive：{rows} 個\n {known}實際封裝 / 壓縮輸入：{origin}\n 統計未完整：{} 個 archive（原始大小未知 {}、final bytes 未知 {}）\n 未計算整體壓縮率",t.pending_bytes,t.input_unknown,t.output_unknown))?;
         return if failed != 0 || incomplete != 0 {
             Err(error("incomplete backup entries"))
         } else {
@@ -329,7 +335,8 @@ fn final_report(j: &Session, args: &[String]) -> Result {
     } else {
         "節省空間"
     };
-    ui("3",&format!("本輪實際處理統計\\n 成功 archive：{rows} 個\\n 實際封裝 / 壓縮輸入：{origin}\\n 壓縮後實際保存 / 傳輸：{}\\n {label}：{}\\n 整體壓縮率：{}%\\n 壓縮比：{}:1",human(t.output),human(t.actual.abs_diff(t.output)),report.rate,report.ratio))?;
+    let label = tr(label);
+    report_block("3",&format!("本輪實際處理統計\n 成功 archive：{rows} 個\n 實際封裝 / 壓縮輸入：{origin}\n 壓縮後實際保存 / 傳輸：{}\n {label}：{}\n 整體壓縮率：{}%\n 壓縮比：{}:1",human(t.output),human(t.actual.abs_diff(t.output)),report.rate,report.ratio))?;
     if report.expected != 0 {
         let (title, when, matching) = if exact == "-" {
             ("預掃預計處理", "實際", "與實際一致")
@@ -337,18 +344,18 @@ fn final_report(j: &Session, args: &[String]) -> Result {
             ("預掃實際處理", "封裝時", "與實際封裝一致")
         };
         let change = if report.expected == t.actual {
-            matching.to_owned()
+            tr(matching)
         } else {
             let sign = if t.actual > report.expected {
                 "多"
             } else {
                 "少"
             };
-            format!("{when}{sign} {}", human(report.expected.abs_diff(t.actual)))
+            tr(&format!("{when}{sign} {}", human(report.expected.abs_diff(t.actual))))
         };
-        ui(
+        ui_raw(
             "2",
-            &format!("{title}：{}（{change}）", human(report.expected)),
+            &format!("{}: {} ({change})", tr(title), human(report.expected)),
         )?;
     }
     Ok(())
@@ -701,7 +708,12 @@ pub(super) fn estimate(
     .map(str::to_owned);
     let mut measured = std::collections::BTreeMap::new();
     for pass in 0..2 {
-        match capacity_rows(&input, selection, Some(&measured))? {
+        match capacity_rows(
+            &input,
+            selection,
+            Some(&measured),
+            j.restore_docs.rescue.get(),
+        )? {
             Space::Missing(keys) if pass == 0 => {
                 for key in keys {
                     let (rel, scope) = key.split_once('\t').unwrap_or((&key, "@apk"));

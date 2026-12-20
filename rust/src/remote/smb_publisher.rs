@@ -168,6 +168,43 @@ impl State {
         )
     }
 }
+// Caller holds the same exclusive flock used for publisher requests.
+pub(crate) fn check_idle(dir: &Path) -> io::Result<Option<u32>> {
+    match fs::symlink_metadata(dir.join("busy")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        _ => return Err(bad("pending SMB publication")),
+    }
+    match fs::symlink_metadata(dir.join("state")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(meta) if meta.is_file() => {
+            let state = State::load(dir)?;
+            if state.pid <= 1 || !registered_pid(dir, state.pid) || !alive(&state) {
+                return Err(bad("publisher identity changed"));
+            }
+            let registry = dir.parent().ok_or_else(|| bad("publisher scope"))?
+                .join(format!(".smbclient_pids_{}", std::process::id()));
+            if !registry.symlink_metadata()?.is_dir() {
+                return Err(bad("publisher registry"));
+            }
+            let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+            let data = read(&registry.join(state.pid.to_string()))?;
+            let prefix = format!("identity={}:{}
+pid={}
+tag=smbclient_publisher
+time=",
+                boot.trim(), state.start, state.pid);
+            if boot.trim().is_empty() || !data.strip_prefix(prefix.as_bytes())
+                .and_then(|v| v.strip_suffix(b"
+"))
+                .is_some_and(|v| !v.is_empty() && v.iter().all(u8::is_ascii_digit)) {
+                return Err(bad("publisher registration mismatch"));
+            }
+            Ok(Some(state.pid))
+        },
+        _ => Err(bad("invalid publisher state")),
+    }
+}
+
 fn safe(s: &str) -> bool {
     !s.bytes().any(|b| b == 0 || b";!\"`|<>\n\r".contains(&b))
 }
@@ -321,6 +358,30 @@ fn fingerprint(p: &str, auth: bool) -> io::Result<String> {
     }
     crate::speedscan::sha256_file_hex(path)
 }
+fn scoped_auth(publisher: &Path, auth: &Path) -> bool {
+    let Some(root) = publisher.parent() else { return false };
+    let Ok(path) = auth.strip_prefix(root) else { return false };
+    let Some(rel) = path.to_str() else { return false };
+    let Some(dir) = rel.strip_suffix("/smb.auth") else { return false };
+    let Some(rest) = dir.strip_prefix(".remote-operation-") else { return false };
+    let (pid, child) = rest.split_once('/').map_or((rest, None), |(p,c)| (p, Some(c)));
+    pid.parse::<u32>().is_ok_and(|v| v > 1) && child.is_none_or(|c| {
+        c.rsplit_once('-').is_some_and(|(kind, id)| {
+            id == pid && matches!(kind, ".entry" | ".finish-backup" | ".remote-icons" | ".manage")
+        })
+    })
+}
+#[test]
+fn publisher_scopes_are_run_local() {
+    let p = Path::new("/tmp/run/.smb-publisher");
+    for scope in ["", ".entry-123/", ".finish-backup-123/"] {
+        assert!(scoped_auth(p, Path::new(&format!("/tmp/run/.remote-operation-123/{scope}smb.auth"))));
+    }
+    for path in ["/tmp/other/.remote-operation-123/smb.auth", "/tmp/run/.remote-operation-123/../smb.auth",
+        "/tmp/run/.remote-operation-123/.entry-999/smb.auth", "-", "/tmp/run/smb.auth"] {
+        assert!(!scoped_auth(p, Path::new(path)));
+    }
+}
 // common arguments: private directory, executable, share, authfile|- (guest), conf, port, owner PID
 fn context(a: &[String]) -> io::Result<(Vec<u8>, u32, String)> {
     if a.len() != 7 || a.iter().any(|x| x.contains(['\0', '\n', '\r'])) {
@@ -336,7 +397,14 @@ fn context(a: &[String]) -> io::Result<(Vec<u8>, u32, String)> {
     if port == 0 || !a[2].starts_with("//") {
         return Err(bad("target"));
     }
-    let mut b = a.join("\0").into_bytes();
+    // Per-operation and per-entry scopes own distinct ephemeral copies of
+    // the same credentials. Keep the run, target, owner, binary and both
+    // content fingerprints in the identity, never the temporary scope PID.
+    let mut fields: Vec<&str> = a.iter().map(String::as_str).collect();
+    if scoped_auth(Path::new(&a[0]), Path::new(&a[3])) {
+        fields[3] = "scoped:smb.auth";
+    }
+    let mut b = fields.join("\0").into_bytes();
     for v in [
         identity.clone(),
         fingerprint(&a[3], true)?,

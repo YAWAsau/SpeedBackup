@@ -577,6 +577,20 @@ pub fn index(args: &[OsString]) -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn media_index_stat_requires_exact_size_and_regular_final_name() {
+        for (protocol, file, dir, temp) in [
+            ("webdav", "/Backup/Media/app_details.json\t42\tF", "/Backup/Media/app_details.json\t42\tD", "/Backup/Media/app_details.json.part\t42\tF"),
+            ("smb", "  app_details.json    A  42  Fri", "  app_details.json  D  42  Fri", "  app_details.json.part  A  42  Fri"),
+        ] {
+            let name = if protocol == "smb" { "app_details.json" } else { "Backup/Media/app_details.json" };
+            assert!(remote_bundle_stat(protocol, name, "42", file));
+            assert!(!remote_bundle_stat(protocol, name, "41", file));
+            for bad in [dir, temp, ""] {
+                assert!(!remote_bundle_stat(protocol, name, "42", bad));
+            }
+        }
+    }
+    #[test]
     fn fresh_remote_stat_requires_final_regular_positive_file() {
         let name = "app_details_bundle.tar.zst";
         assert!(remote_bundle_stat(

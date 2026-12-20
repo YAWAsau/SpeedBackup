@@ -10,6 +10,7 @@ mod installer;
 use crate::speedscan::restore_report::Trace;
 #[derive(Default)]
 pub(super) struct Run {
+    pub(super) rescue: std::cell::OnceCell<serde_json::Value>,
     pub(super) plan: std::cell::OnceCell<Projection>,
     cache: restore_metadata::Cache,
     failures: RefCell<Failures>,
@@ -209,10 +210,7 @@ fn progress_line(current: &str, total: &str, compact: bool) -> Result<String> {
         if compact { "compact" } else { "full" },
     );
     let (pct, bar) = row.split_once('|').ok_or_else(invalid)?;
-    Ok(format!(
-        "完成{pct}%{}{bar}",
-        if bar.is_empty() { "" } else { " " }
-    ))
+    Ok(backup::display::progress_text(tr("完成{0}% {1}"), pct, bar))
 }
 #[test]
 fn restore_app_progress_uses_existing_percent_and_bar() -> Result {
@@ -233,7 +231,7 @@ fn summary(
         "2",
         &backup::display::elapsed(
             &format!(
-                "{label}{}",
+                "{label} {}",
                 if !failed {
                     tr("恢復")
                 } else {
@@ -251,18 +249,11 @@ fn summary(
             !crate::native_ui::env("SPEEDBACKUP_CONSOLE_DIR").is_empty(),
         )?,
     )?;
-    {
-        ui_raw(
-            "1",
-            &format!(
-                "_________________{}___________________",
-                backup::display::elapsed(
-                    &tr("已經"),
-                    crate::native_ui::operation_seconds(Some(started))
-                )
-            ),
-        )?;
-    }
+    let elapsed = backup::display::elapsed(
+        "已經",
+        crate::native_ui::operation_seconds(Some(started)),
+    );
+    ui("1", &format!("_________________{elapsed}___________________"))?;
     Ok(())
 }
 fn status(code: u8) -> Result {
@@ -1096,13 +1087,26 @@ fn payload(
     let private = matches!(entry, "user" | "user_de") && !custom;
     let external = matches!(entry, "data" | "obb") && !custom;
     let gated = private || external || entry == "media" && !custom;
-    let [mut size, keystore, raw, bytes] = job
-        .restore_docs
-        .cache
-        .read(src.parent().ok_or_else(invalid)?)?
-        .map(|doc| doc.restore_payload(entry))
-        .transpose()?
-        .unwrap_or_default();
+    let [mut size, keystore, raw, bytes] =
+        if let Some(doc) = job.restore_docs.rescue.get().filter(|_| custom) {
+            let size = doc[entry]["Size"].as_str().ok_or_else(invalid)?;
+            if !network && src.symlink_metadata()?.len().to_string() != size {
+                return Err(invalid());
+            }
+            [
+                size.into(),
+                String::new(),
+                doc[entry]["path"].as_str().ok_or_else(invalid)?.into(),
+                String::new(),
+            ]
+        } else {
+            job.restore_docs
+                .cache
+                .read(src.parent().ok_or_else(invalid)?)?
+                .map(|doc| doc.restore_payload(entry))
+                .transpose()?
+                .unwrap_or_default()
+        };
     trace.mark("details_read");
     let raw_size = if network && (custom || filename.ends_with(".tar")) {
         listed_size(remote)?
@@ -1196,7 +1200,7 @@ fn payload(
     };
     ui_raw(
         "3",
-        &format!("{}{entry}{}{amount}", tr("恢復"), tr("數據 釋放")),
+        &format!("{} {entry} · {}: {amount}", tr("恢復"), tr("大小")),
     )?;
     if network
         && crate::speedscan::workflow::stream_query(
@@ -1454,7 +1458,7 @@ fn payload(
         let state = if rc == 0 { tr("成功") } else { tr("失敗") };
         ui_raw(
             if rc == 0 { "1" } else { "0" },
-            &format!("{}{filename}{state}", tr("解壓縮")),
+            &format!("{} {filename} · {state}", tr("解壓縮")),
         )?;
     }
     if rc == 126 && network {
@@ -2500,7 +2504,7 @@ impl RestoreApps<'_> {
         if resumed_app(job, self.user, &pkg, &label, &dir.join("app_details.json"))? {
             return Ok("0");
         }
-        ui_raw("2", &format!("{}{label}", tr("恢復")))?;
+        ui_raw("2", &format!("{} {label}", tr("恢復")))?;
         overlay(index, total, &pkg, &label, &dir.join("app_details.json"));
         trace.mark("background_check");
         let protect = backup::switch(&crate::native_ui::env("Background_apps_ignore"), false)?;
@@ -2954,6 +2958,15 @@ fn custom_media(job: &Session, args: &[String]) -> Result {
     if !confirm("繼續恢復自定義資料夾?", "恢復自定義資料夾", "取消還原")? {
         return Ok(());
     }
+    if mode == "0" && !configured.is_empty() {
+        if let Some(doc) = applist_web::rescue_media::load(job.tmp, Path::new(configured))? {
+            let items = applist_web::rescue_media::local(&Path::new(base).join("Media"))?;
+            applist_web::rescue_media::verify(&doc, &items, &read(Path::new(configured))?)?;
+            job.restore_docs.rescue.set(doc).map_err(|_| invalid())?;
+        } else {
+            return Err(invalid());
+        }
+    }
     let root = if mode == "1" {
         if media_prepare(job, &[base.clone(), configured.clone(), subdir.clone()]).is_err() {
             return fail("串流 Media metadata 準備失敗，無法恢復自定義資料夾");
@@ -2968,7 +2981,11 @@ fn custom_media(job: &Session, args: &[String]) -> Result {
             base.clone(),
             text(&root.join("Media"))?.into(),
             mode.clone(),
-            text(&root.join("mediaList.txt"))?.into(),
+            if mode == "0" {
+                configured.clone()
+            } else {
+                text(&root.join("mediaList.txt"))?.into()
+            },
             "108".into(),
         ],
         &mut MediaRun::default(),
@@ -3045,7 +3062,8 @@ fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
         return status(2);
     }
     let json = Path::new(base).join("mediaList.json");
-    let file = if stream {
+    let manual = standalone && job.restore_docs.rescue.get().is_some();
+    let file = if stream || manual {
         PathBuf::from(list)
     } else if json.is_file() {
         json
@@ -3056,7 +3074,7 @@ fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
         ui("0", "媒體清單遺失，請返回 SpeedBackup 選擇要恢復的資料夾")?;
         return status(2);
     }
-    if standalone && !stream {
+    if standalone && !stream && !manual {
         let rc = job.edit_restore_list(&file, "media")?;
         if rc != 0 {
             return status(rc);
@@ -3082,7 +3100,11 @@ fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
             crate::native_ui::env("recovery_mode"),
             startup::user()?,
             "true".into(),
-            if stream { list.clone() } else { String::new() },
+            if stream || manual {
+                list.clone()
+            } else {
+                String::new()
+            },
             u8::from(stream).to_string(),
             "0".into(),
         ];
@@ -3096,9 +3118,7 @@ fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
         }
     }
     use crate::native_ui::{env, session_notify};
-    let _screen = standalone.then(|| {
-        backup::runtime::Screen::start(job.tmp, env("setDisplayPowerMode") == "true", false)
-    });
+    let _screen = standalone.then(|| backup::runtime::Screen::start(job.tmp, false, "restore"));
     let start = Instant::now();
     let media_start = crate::native_ui::boot_ms();
     run.total = rows.len();
@@ -3148,7 +3168,7 @@ fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
         let line = progress_line(&index, &total, !env("SPEEDBACKUP_CONSOLE_DIR").is_empty())?;
         ui_raw(
             "2",
-            &backup::display::elapsed(&format!("{name}{}", tr("恢復")), timer.elapsed().as_secs()),
+            &backup::display::elapsed(&format!("{name} {}", tr("恢復")), timer.elapsed().as_secs()),
         )?;
         ui("3", &line)?;
         session_notify(
@@ -3246,16 +3266,23 @@ pub(super) fn media_prepare(job: &Session, args: &[String]) -> Result {
     {
         return Err(invalid());
     }
-    job.list(&format!("{remote}/Media"), &raw)?;
+    if let Some(doc) = job.restore_docs.rescue.get() {
+        let items = job.media_catalog(remote, &raw)?;
+        applist_web::rescue_media::verify(doc, &items, &selection)?;
+        serde_json::to_writer(fs::File::create_new(&json)?, doc)?;
+    } else {
+        job.list(&format!("{remote}/Media"), &raw)?;
+    }
     if job.failed_transfer()? {
         return Err(invalid());
     }
     if !present(&raw) {
         return Err(error("empty remote media inventory"));
     }
-    if job
-        .download_file(&format!("{remote}/Media/app_details.json"), &json)
-        .is_err()
+    if job.restore_docs.rescue.get().is_none()
+        && job
+            .download_file(&format!("{remote}/Media/app_details.json"), &json)
+            .is_err()
     {
         return fail("Media/app_details.json 下載失敗，跳過串流 Media 恢復");
     }

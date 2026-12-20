@@ -27,6 +27,10 @@ macro_rules! eprintln {
 mod android_settings;
 #[path = "ui/applist.rs"]
 mod applist;
+#[path = "android/appstate_labels.rs"]
+mod appstate_labels;
+#[path = "guard/guard_policy.rs"]
+mod guard_policy;
 #[path = "bin/cgfreezer.rs"]
 mod cgfreezer;
 #[path = "android/dex_client.rs"]
@@ -39,6 +43,8 @@ mod file_rpc;
 mod filewatch;
 #[path = "android/install_facts.rs"]
 mod install_facts;
+#[path = "runtime/cpu_affinity.rs"]
+mod cpu_affinity;
 #[path = "runtime/io_trace.rs"]
 mod io_trace;
 #[path = "runtime/multicall.rs"]

@@ -177,7 +177,40 @@ fn send(s: &mut UnixStream, id: &str, state: &str, rc: i32, body: &[u8]) -> io::
     s.write_all(body)?;
     s.flush()
 }
+// The broker serializes requests and reaps the mutation worker before
+// reading another frame. This barrier never resubmits an operation.
+pub(crate) fn idle(socket: &str) -> io::Result<()> {
+    let timeout = Some(Duration::from_secs(1));
+    let mut peer = crate::unixsock::connect_unix_socket_timeout(socket, timeout)?;
+    if !root_peer(&peer) {
+        return Err(bad());
+    }
+    peer.set_read_timeout(timeout)?;
+    peer.set_write_timeout(timeout)?;
+    let id = "00000000000000000000000000000000";
+    let mut frame = vec![0u8; 4];
+    for field in ["SBFILE1", id, "IDLE"] {
+        frame.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        frame.extend_from_slice(field.as_bytes());
+    }
+    let len = (frame.len() - 4) as u32;
+    frame[..4].copy_from_slice(&len.to_be_bytes());
+    peer.write_all(&frame)?;
+    let expected = format!("SBFILE1 {id} idle 0 0\n");
+    let mut reply = vec![0; expected.len()];
+    peer.read_exact(&mut reply)?;
+    if reply != expected.as_bytes() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 fn permitted(args: &[String]) -> bool {
+    if let [op, _, _, kind, _, flag] = args {
+        if op == "internal-tree-clear-if-gone" && kind == "user" && flag == "watch-respawn" {
+            return true;
+        }
+    }
     let count = match args.first().map(String::as_str) {
         Some("internal-tree-clear")
         | Some("internal-tree-clear-quiet")
@@ -328,7 +361,7 @@ fn run_worker(
             }
             // Execute this inode, even if an update replaced/unlinked its path.
             // Resolving current_exe() to a pathname could mix runtime versions.
-            let _ = std::process::Command::new("/proc/self/exe")
+            let _ = crate::multicall::native_command("/proc/self/exe")
                 .arg("speedscan")
                 .arg("file-rpc-fresh-worker")
                 .arg(parent.to_string())
@@ -624,6 +657,17 @@ fn serve(socket: &Path, owner: i32, owner_start: &str) -> io::Result<()> {
         let id = &fields[1];
         if fields.len() == 3 && fields[2] == "HELLO" {
             let _ = send(&mut s, id, "hello", 0, FILE_CONTRACT);
+            continue;
+        }
+        if fields.len() == 3 && fields[2] == "IDLE" {
+            // Retain the anti-replay ledger. Rotate via normal shutdown well
+            // before reaching the per-broker request limit.
+            if !STOP.load(Ordering::Relaxed) && accepted < MAX_RECEIPTS / 2
+                && starttime(owner).ok().as_deref() == Some(owner_start)
+            {
+                policy_cache = super::speedscan::FileContextCache::default();
+                let _ = send(&mut s, id, "idle", 0, &[]);
+            }
             continue;
         }
         let receipt = receipts.join(id);

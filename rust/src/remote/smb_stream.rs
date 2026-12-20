@@ -62,16 +62,14 @@ fn mkdir_status(result: &Outcome) -> i32 {
     }
 }
 fn mkdir_error(line: &str) -> bool {
-    let s = line.to_ascii_lowercase();
-    ![
-        "nt_status_object_name_collision",
-        "nt_status_object_name_exists",
-        "already exists",
-        "file exists",
-    ]
-    .iter()
-    .any(|v| s.contains(v))
-        && crate::smb_publisher::failed(s.as_bytes())
+    let s = line.trim_start().to_ascii_lowercase();
+    // A pathname may itself contain "file exists" or a collision code.
+    // Only the status token can excuse an NT error.
+    let status = s.split_ascii_whitespace().next().unwrap_or_default();
+    if status.starts_with("nt_status_") {
+        return !matches!(status, "nt_status_object_name_collision" | "nt_status_object_name_exists");
+    }
+    crate::smb_publisher::failed(s.as_bytes())
 }
 struct PidNote {
     path: PathBuf,
@@ -711,6 +709,11 @@ mod tests {
             "NT_STATUS_OBJECT_NAME_COLLISION creating directory"
         ));
         assert!(mkdir_error("NT_STATUS_ACCESS_DENIED"));
+        assert!(!mkdir_error("mkdir: cannot create directory: File exists"));
+        assert!(!mkdir_error("directory already exists"));
+        assert!(mkdir_error(r"NT_STATUS_ACCESS_DENIED making remote directory \File exists"));
+        assert!(mkdir_error(r"NT_STATUS_OBJECT_PATH_NOT_FOUND making remote directory \NT_STATUS_OBJECT_NAME_EXISTS"));
+        assert!(!mkdir_error(r"  NT_STATUS_OBJECT_NAME_EXISTS making remote directory \中文 A"));
         assert!(transient("NT_STATUS_CONNECTION_RESET"));
         assert!(!transient("NT_STATUS_DISK_FULL Broken pipe"));
     }
@@ -885,7 +888,8 @@ pub(super) fn classify_log(mode: &str) -> io::Result<i32> {
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let line = line?;
-        bad |= mkdir_error(&line);
+        let error = mkdir_error(&line);
+        bad |= error;
         if mode == "filter"
             && ![
                 "Try \"help\"",
@@ -896,14 +900,15 @@ pub(super) fn classify_log(mode: &str) -> io::Result<i32> {
             ]
             .iter()
             .any(|prefix| line.starts_with(prefix))
-            && ![
-                "NT_STATUS_OBJECT_NAME_COLLISION",
-                "NT_STATUS_OBJECT_NAME_EXISTS",
-                "already exists",
-                "File exists",
-            ]
-            .iter()
-            .any(|p| line.contains(p))
+            && (error
+                || ![
+                    "NT_STATUS_OBJECT_NAME_COLLISION",
+                    "NT_STATUS_OBJECT_NAME_EXISTS",
+                    "already exists",
+                    "File exists",
+                ]
+                .iter()
+                .any(|p| line.contains(p)))
         {
             writeln!(out, "{}", redacted(&line))?;
         }
@@ -925,7 +930,7 @@ pub(crate) fn inventory_into(
         return Err(invalid());
     };
     let pool = Path::new(tmp);
-    if matches!(mode.as_str(), "list" | "delete-list") {
+    if matches!(mode.as_str(), "list" | "delete-list" | "media-catalog") {
         clear_inventory(&pool.join(".remote_smb_last_list_ok"))?;
     } else if mode != "size" {
         return Err(invalid());
@@ -969,11 +974,12 @@ pub(crate) fn inventory_into(
         port,
         "-m",
         "SMB3",
+        // smbclient continues after a failed inline cd. -D instead exits
+        // before ls, so an absent backup never walks the share root.
+        "-D",
+        &prefix.replace('/', "\\"),
         "-c",
-        &format!(
-            "recurse ON; prompt OFF; cd \"{}\"; ls",
-            prefix.replace('/', "\\")
-        ),
+        "recurse ON; prompt OFF; ls",
     ])
     .env_remove("SB_SMB_PASS")
     .stdin(Stdio::null())

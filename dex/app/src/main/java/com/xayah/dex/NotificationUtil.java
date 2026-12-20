@@ -721,6 +721,47 @@ public class NotificationUtil extends BaseUtil {
     }
 
     // Root-owned silent notification for scheduled backup when host app is stopped/restricted.
+    private static long hintGeneration;
+    static synchronized void powerKeyHint(Context ctx, int user, String task) throws Exception {
+        if (user < 0) throw new IllegalArgumentException();
+        String liveLanguage = hostNotificationLanguage();
+        String text;
+        switch (task) {
+            case "backup": text = "自動息屏備份中，請使用音量上／下鍵開關螢幕"; break;
+            case "restore": text = "自動息屏恢復中，請使用音量上／下鍵開關螢幕"; break;
+            case "generic": text = "自動息屏執行中，請使用音量上／下鍵開關螢幕"; break;
+            default: throw new IllegalArgumentException();
+        }
+        Context target = notificationUser(ctx, user);
+        String channel = "speedbackup_power_hint";
+        String title = notificationText("自動息屏", liveLanguage);
+        NotificationChannel ch = new NotificationChannel(channel, title, NotificationManager.IMPORTANCE_HIGH);
+        ch.setSound(null, null);
+        ch.enableVibration(false);
+        ensureRootNotificationChannel(target, ch);
+        NotificationManager manager = (NotificationManager) target.getSystemService(Context.NOTIFICATION_SERVICE);
+        String message = notificationText(text, liveLanguage);
+        Notification.Builder b = new Notification.Builder(target, channel)
+                .setContentTitle(title).setContentText(message).setShowWhen(false)
+                .setStyle(new Notification.BigTextStyle().bigText(message))
+                .setCategory(Notification.CATEGORY_STATUS).setTimeoutAfter(3000);
+        applySpeedBackupNotificationIcon(b);
+        manager.notify(channel, 2025, b.build());
+        // System timeout also survives a daemon exit. Never cancel a newer hint.
+        long generation = ++hintGeneration;
+        java.util.Timer timer = new java.util.Timer("power-hint-cancel", true);
+        timer.schedule(new java.util.TimerTask() {
+            @Override public void run() {
+                try {
+                    synchronized (NotificationUtil.class) {
+                        if (generation == hintGeneration) manager.cancel(channel, 2025);
+                    }
+                } catch (RuntimeException ignored) {
+                } finally { timer.cancel(); }
+            }
+        }, 3000);
+    }
+
     static void scheduleFallback(Context ctx, int user, String message) throws Exception {
         String pkg = ctx.getPackageName();
         String channel = "speedbackup_schedule_silent";
@@ -733,7 +774,8 @@ public class NotificationUtil extends BaseUtil {
         Context notifyCtx = new FakeContext(ctx, true, user, false);
         Notification.Builder builder = new Notification.Builder(notifyCtx, channel)
                 .setContentTitle(notificationText("排程備份", liveLanguage))
-                .setContentText(notificationText(message, liveLanguage))
+                .setContentText(io.github.yawasau.speedbackup.notifications.ScheduleText.format(
+                        message, liveLanguage, key -> notificationText(key, liveLanguage)))
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(true)
@@ -827,9 +869,9 @@ public class NotificationUtil extends BaseUtil {
         java.net.HttpURLConnection connection=null;
         try {
             String source=System.getenv("SPEEDBACKUP_CONSOLE_URL");
-            if(source==null)return System.getenv("SPEEDBACKUP_UI_LANGUAGE");
+            if(source==null)return AppLocale.language();
             android.net.Uri uri=android.net.Uri.parse(source);
-            if(!"unix".equals(uri.getScheme())||uri.getHost()==null||!uri.getHost().matches("sb-ui-[0-9a-f]{64}")||uri.getPort()!=-1||uri.getUserInfo()!=null||!"/".equals(uri.getPath())||uri.getQuery()!=null||uri.getFragment()==null||!uri.getFragment().matches("[0-9a-f]{64}"))return System.getenv("SPEEDBACKUP_UI_LANGUAGE");
+            if(!"unix".equals(uri.getScheme())||uri.getHost()==null||!uri.getHost().matches("sb-ui-[0-9a-f]{64}")||uri.getPort()!=-1||uri.getUserInfo()!=null||!"/".equals(uri.getPath())||uri.getQuery()!=null||uri.getFragment()==null||!uri.getFragment().matches("[0-9a-f]{64}"))return AppLocale.language();
             connection=new UnixHttpConnection("unix://"+uri.getHost()+"/api/language");
             connection.setConnectTimeout(1000);connection.setReadTimeout(1000);connection.setInstanceFollowRedirects(false);
             connection.setRequestProperty("X-SpeedBackup-Token",uri.getFragment());
@@ -837,30 +879,22 @@ public class NotificationUtil extends BaseUtil {
                 byte[] bytes=new byte[17];int count=0,n;
                 while(count<bytes.length&&(n=in.read(bytes,count,bytes.length-count))!=-1)count+=n;
                 String language=new String(bytes,0,count,java.nio.charset.StandardCharsets.US_ASCII).trim();
-                if("zh-Hans".equals(language)||"zh-Hant".equals(language))return language;
+                if("zh-Hans".equals(language)||"zh-Hant".equals(language)||"en".equals(language))return language;
             }
         }catch(Exception ignored){}finally{if(connection!=null)connection.disconnect();}
-        return System.getenv("SPEEDBACKUP_UI_LANGUAGE");
+        return AppLocale.language();
     }
 
     static String notificationText(String value) {
-        return notificationText(value,System.getenv("SPEEDBACKUP_UI_LANGUAGE"));
+        return notificationText(value,AppLocale.language());
     }
     private static String notificationText(String value,String language) {
         if(value==null)return null;
+        if ("en".equalsIgnoreCase(language) || (language == null && "EN".equalsIgnoreCase(System.getenv("SCRIPT_LANG"))))
+            return NotificationStrings.english(value);
         boolean simplified=language!=null ? ("zh-Hans".equals(language) || "CN".equalsIgnoreCase(language)) : "CN".equalsIgnoreCase(System.getenv("SCRIPT_LANG"));
         if(!simplified)return value;
-        return value
-                .replace("SpeedBackup 工作仍在進行", "SpeedBackup 工作仍在进行")
-                .replace("我的進程鼠掉了，點此接回目前工作", "我的进程鼠掉了，点此接回当前工作")
-                .replace("SpeedBackup 進度", "SpeedBackup 进度")
-                .replace("SpeedBackup 結果", "SpeedBackup 结果")
-                .replace("SpeedBackup 錯誤", "SpeedBackup 错误")
-                .replace("SpeedBackup 結束提示", "SpeedBackup 结束提示")
-                .replace("SpeedBackup 執行中", "SpeedBackup 执行中")
-                .replace("排程備份", "定时备份")
-                .replace("已略過，條件未達成", "已跳过，条件未达成")
-                .replace("無法啟動，請檢查是否有工作正在執行", "无法启动，请检查是否有工作正在执行");
+        return NotificationStrings.simplified(value);
     }
 
     private static NotificationChannel makeChannel(String id, int importance) {
@@ -1200,7 +1234,7 @@ public class NotificationUtil extends BaseUtil {
 
         String display(String value) {
             if (value == null) return null;
-            return notificationText(value, language != null && !language.isEmpty() ? language : System.getenv("SPEEDBACKUP_UI_LANGUAGE"));
+            return notificationText(value, language != null && !language.isEmpty() ? language : AppLocale.language());
         }
 
         boolean hasContent() {

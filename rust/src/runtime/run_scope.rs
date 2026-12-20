@@ -127,7 +127,7 @@ pub(super) fn schedule_socket() -> Option<PathBuf> {
         Some(socket)
     })
 }
-fn owner(run: &Path, value: &str) -> io::Result<()> {
+pub(super) fn owner(run: &Path, value: &str) -> io::Result<()> {
     run_dir(run)?;
     require(
         read(&run.join("owner.pid"))? == value

@@ -239,8 +239,7 @@ final class SsaidUtil {
         String compactDetails() {
             StringBuilder out = new StringBuilder();
             out.append(accessInfo.compact());
-            out.append(" expected=").append(expected);
-            out.append(" actual=").append(safe(readBack));
+            out.append(" diskMatched=").append(readbackMatched());
             out.append(" metadataOwnerModeSame=").append(beforeMeta.ownerModeSame(afterMeta));
             out.append(" metadataContextSame=").append(beforeMeta.contextSame(afterMeta));
             out.append(" metadataChangedByWrite=").append(!beforeMeta.ownerModeSame(afterWriteMeta));
@@ -599,6 +598,11 @@ final class SsaidUtil {
                     restoreFileMetadata(stage, meta, FileMetadata.capture(stage));
                     FileMetadata ready = FileMetadata.capture(stage);
                     if (!meta.ownerModeSame(ready) || !meta.contextSame(ready)) return false;
+                    for (Map.Entry<String,Claim> row : patch.entrySet()) {
+                        Claim c = row.getValue();
+                        if (!sameInstall(pm.getPackageInfoAsUser(c.pkg, 0, user), c.pkg,
+                                Integer.parseInt(row.getKey()), c.installed)) return false;
+                    }
                     if (!stable(file, stamp)) {
                         event(user, "phase=retry reason=concurrent_publish pending=" + changed);
                         return false;
@@ -675,8 +679,18 @@ final class SsaidUtil {
 
     private static boolean sameInstall(PackageInfo info, String pkg, int uid, long installed) {
         return info != null && info.applicationInfo != null && pkg.equals(info.packageName)
-                && info.applicationInfo.uid == uid && info.sharedUserId == null
-                && installed > 0 && info.firstInstallTime == installed;
+                && info.applicationInfo.uid == uid && installed > 0 && info.firstInstallTime == installed
+                && (info.sharedUserId == null || soleOwner(uid, pkg));
+    }
+
+    private static boolean soleOwner(int uid, String pkg) {
+        try {
+            String[] peers = PackageManagerUtil.getPackageManager(HiddenApiHelper.getContext())
+                    .packageManager().getPackagesForUid(uid);
+            return peers != null && peers.length == 1 && pkg.equals(peers[0]);
+        } catch (Exception | LinkageError unavailable) {
+            return false;
+        }
     }
 
     static synchronized void stopWatches() {
@@ -764,14 +778,14 @@ final class SsaidUtil {
         org.json.JSONObject previous = data.optJSONObject(uid);
         if (previous != null && info.packageName.equals(previous.optString("pkg"))
                 && installed == previous.optLong("installed")) {
-            if (expected.equals(before) && expected.equals(previous.optString("expected"))) {
+            if (previous.has("before") && expected.equals(before) && expected.equals(previous.optString("expected"))) {
                 // Preserve the real rollback value and avoid rewriting the
                 // batch, restarting the worker or resetting its retry budget.
                 resumeWatches();
                 event(info.userId, "phase=retained uid=" + uid + " source=matched");
                 return;
             }
-            before = previous.has("before") ? previous.getString("before") : null;
+            before = previous.has("before") ? previous.getString("before") : expected;
         }
         data.put(uid, new org.json.JSONObject().put("pkg", info.packageName).put("installed", installed)
                 .put("before", before).put("expected", expected));
@@ -1118,6 +1132,14 @@ final class SsaidUtil {
         }
     }
 
+    // A fresh installation can have no row until SettingsProvider flushes
+    // its first generated ID. Use the existing matched-claim encoding so
+    // even an earlier worker in this boot requires matchesAndroidDefault
+    // before repairing a non-null value. Never accept an arbitrary change.
+    private static String rollbackBaseline(String before, String expected) {
+        return before == null ? expected : before;
+    }
+
     private static void remember(SsaidAccessInfo info, PackageManagerHidden pm, String userKey,
                                  String before, String expected, long installed, boolean shared) {
         if (info.uid % 100000 < 10000 || info.uid % 100000 > 19999
@@ -1126,6 +1148,7 @@ final class SsaidUtil {
             event(info.userId, "phase=skip package=" + info.packageName + " reason=identity");
             return;
         }
+        before = rollbackBaseline(before, expected);
         userKey = keyDigest(userKey);
         if (shared) {
             try {
@@ -1138,7 +1161,7 @@ final class SsaidUtil {
         Watch watch = start(info.userId, userKey, pm);
         Claim old = watch.claims.get(info.uid);
         if (old != null && old.pkg.equals(info.packageName) && old.installed == installed)
-            before = old.before;
+            before = rollbackBaseline(old.before, expected);
         watch.claims.put(info.uid, new Claim(info.packageName, before, expected, installed));
         watch.verified = null;
         watch.retries = 0;
@@ -1148,39 +1171,51 @@ final class SsaidUtil {
     }
 
     static synchronized SsaidWriteResult writeSsaidValue(int userId, String packageName, String ssaid,
-                                            PackageManagerHidden pmHidden) throws Exception {
+                                            PackageManagerHidden pmHidden, int uid, long installed) throws Exception {
         File dir;
         try {
             dir = directory();
         } catch (Exception e) {
             event(userId, "phase=local_only type=" + e.getClass().getSimpleName());
-            return writeLocked(userId, packageName, ssaid, pmHidden, false);
+            return writeLocked(userId, packageName, ssaid, pmHidden, uid, installed, false);
         }
         try (java.io.RandomAccessFile f = mutex(dir, "write");
              java.nio.channels.FileLock lock = f.getChannel().lock()) {
             pruneStages(ssaidFile(userId).getParentFile());
-            return writeLocked(userId, packageName, ssaid, pmHidden, true);
+            return writeLocked(userId, packageName, ssaid, pmHidden, uid, installed, true);
         }
     }
 
     private static SsaidWriteResult writeLocked(int userId, String packageName, String ssaid,
-                                                PackageManagerHidden pmHidden, boolean shared) throws Exception {
+                                                PackageManagerHidden pmHidden, int uid, long installed, boolean shared) throws Exception {
         String normalized = normalizeSsaidForRestore(ssaid);
-        shutdownStateCache("reload-before-write");
+        File file = ssaidFile(userId);
+        String generation = diskStamp(file);
         PackageInfo info = pmHidden.getPackageInfoAsUser(packageName, 0, userId);
-        int uid = info.applicationInfo.uid;
+        if (userId < 0 || uid / 100000 != userId || uid % 100000 < 10000 || uid % 100000 > 19999
+                || SettingsState.SYSTEM_PACKAGE_NAME.equals(packageName)
+                || !sameInstall(info, packageName, uid, installed))
+            throw new SecurityException("SSAID target changed or shared");
+        FileMetadata beforeMeta = FileMetadata.capture(file);
+        if (!stable(file, generation) || !beforeMeta.contextOk
+                || !android.system.OsConstants.S_ISREG(Os.lstat(file.getPath()).st_mode)
+                || !validMetadata(beforeMeta) && !looksLikeRootOwnedPublicSettingsFile(beforeMeta))
+            throw new SecurityException("unsafe or unstable SSAID file");
         SsaidAccessInfo accessInfo = new SsaidAccessInfo(userId, packageName, uid,
-                getName(packageName, uid), ssaidFile(userId).getAbsolutePath());
-        long installed = sameInstall(info, packageName, uid, info.firstInstallTime) ? info.firstInstallTime : -1;
-        String userKey, original;
+                String.valueOf(uid), file.getAbsolutePath());
+        String userKey, original, readBack, published;
+        Map<String, String> snapshot;
+        FileMetadata afterWriteMeta;
+        MetadataRestoreResult restore;
         SsaidStateHolder holder = getSettingsStateHolder(userId);
-        FileMetadata beforeMeta = FileMetadata.capture(holder.file);
-        String readBack;
         synchronized (holder.lock) {
             SettingsState.Setting previous = holder.state.getSettingLocked(accessInfo.keyName);
             String current = previous == null ? null : previous.getValue();
             original = current;
             userKey = value(holder.state, SSAID_USER_KEY);
+            if (userKey == null || userKey.isEmpty() || !stable(file, generation)
+                    || !generation.equals(holder.stamp))
+                throw new IllegalStateException("SSAID source changed or incomplete");
             if (normalized.equals(normalizeSsaidOrNull(current))) {
                 // No XML write. A repeated restore must still arm this boot's
                 // guard, even if the daemon has never seen this installation.
@@ -1188,27 +1223,52 @@ final class SsaidUtil {
                 return new SsaidWriteResult(accessInfo, normalized, current, beforeMeta, beforeMeta,
                         MetadataRestoreResult.skipped("already-matches"), beforeMeta, false);
             }
+            // Never share SettingsProvider's AtomicFile sidecars. Discard the dirty
+            // state on every exit and publish only a synced, correctly labelled file.
+            File stage = File.createTempFile(".sb-ssaid-", ".tmp", file.getParentFile());
             try {
-                holder.state.insertSettingLocked(
-                        accessInfo.keyName, normalized, null, true, packageName);
-                holder.state.persistSyncLocked();
-            } catch (RuntimeException | Error failure) {
-                // Never serve values which failed to reach disk, or retry a
-                // failed restore implicitly during cache shutdown.
+                holder.state.deferUntilExplicitPersistLocked();
+                holder.state.insertSettingLocked(accessInfo.keyName, normalized, null, true, packageName);
+                snapshot = holder.state.valuesLocked();
+                Os.chmod(stage.getPath(), SSAID_FILE_MODE);
+                holder.state.stageLocked(stage);
+                afterWriteMeta = FileMetadata.capture(stage);
+                restore = restoreFileMetadata(stage, beforeMeta, afterWriteMeta);
+                FileMetadata ready = FileMetadata.capture(stage);
+                published = diskStamp(stage);
+                if (published == null || !validMetadata(ready) || !beforeMeta.contextSame(ready)
+                        || !sameInstall(pmHidden.getPackageInfoAsUser(packageName, 0, userId),
+                                packageName, uid, installed)
+                        || !stable(file, generation))
+                    throw new IllegalStateException("SSAID publish conflict");
+                Os.rename(stage.getPath(), file.getPath());
+            } finally {
                 STATE_CACHE.remove(userId);
                 holder.thread.quit();
-                throw failure;
+                if (stage.exists() && !stage.delete()) event(userId, "phase=stage_cleanup_failed");
             }
-            SettingsState.Setting setting = holder.state.getSettingLocked(accessInfo.keyName);
-            readBack = setting == null ? null : setting.getValue();
         }
-        FileMetadata afterWriteMeta = FileMetadata.capture(holder.file);
-        MetadataRestoreResult restore = restoreFileMetadata(holder.file, beforeMeta, afterWriteMeta);
-        FileMetadata afterMeta = FileMetadata.capture(holder.file);
-        if (normalized.equals(readBack)) {
-            rememberSafely(accessInfo, pmHidden, userKey, original, normalized, installed, shared);
+        if (!stable(file, published)) throw new IllegalStateException("SSAID generation changed");
+        SsaidStateHolder disk = getSettingsStateHolder(userId);
+        FileMetadata afterMeta = FileMetadata.capture(file);
+        synchronized (disk.lock) {
+            readBack = value(disk.state, accessInfo.keyName);
+            if (!validMetadata(afterMeta) || !beforeMeta.contextSame(afterMeta)
+                    || !userKey.equals(value(disk.state, SSAID_USER_KEY))
+                    || !snapshot.equals(disk.state.valuesLocked()) || !normalized.equals(readBack)
+                    || !stable(file, published)) {
+                STATE_CACHE.remove(userId);
+                disk.thread.quit();
+                throw new IllegalStateException("SSAID disk verification failed");
+            }
         }
+        rememberSafely(accessInfo, pmHidden, userKey, original, normalized, installed, shared);
         return new SsaidWriteResult(accessInfo, normalized, readBack, beforeMeta, afterWriteMeta, restore, afterMeta, true);
+    }
+
+    private static boolean validMetadata(FileMetadata meta) {
+        return meta.statOk && meta.uid == SYSTEM_UID && meta.gid == SYSTEM_GID
+                && meta.unixModeOnly() == SSAID_FILE_MODE && meta.contextOk;
     }
 
     private static MetadataRestoreResult restoreFileMetadata(File file, FileMetadata before, FileMetadata afterWrite) {

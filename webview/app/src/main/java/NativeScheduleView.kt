@@ -73,6 +73,8 @@ internal fun NativeScheduleView(
     data: JSONObject,
     backdrop: Backdrop,
     dispatch: NativeChrome.Action,
+    reader: NativeChrome.HistoryReader,
+    active: Boolean,
 ) {
     val ctx = LocalContext.current
     val epoch = data.optString("epoch", "")
@@ -105,15 +107,21 @@ internal fun NativeScheduleView(
     val serverTime = sched.optString("time", "03:00").ifBlank { "03:00" }
     val serverCharge = sched.optBoolean("charge", true)
     val serverMin = sched.optInt("minimum", 30).coerceIn(0, 99)
+    val serverLiveUpdates = sched.optBoolean("liveUpdates", true)
+    val serverCatchUp = sched.optBoolean("catchUp", false)
     val serverDeferActive = sched.optBoolean("deferActive", false)
     val extras = sched.optString("extras", "0000")
     val appCount = sched.optInt("appCount", 0)
     val hasList = sched.optBoolean("hasList", false)
     val hasMainList = sched.optBoolean("hasMainList", false)
     val mainListCount = sched.optInt("mainListCount", 0)
-    val lastResult = t(sched.optString("result", "").replace(
-        "已略過，條件未達成（75）", "已略過，舊版未記錄具體原因（75）"
-    ))
+    val result = sched.optString("result", "")
+    val legacySkip = "已略過，條件未達成（75）"
+    val lastResult = if (result.endsWith(legacySkip)) {
+        result.removeSuffix(legacySkip) + t("已略過，舊版未記錄具體原因（75）")
+    } else {
+        io.github.yawasau.speedbackup.notifications.ScheduleText.format(result, NativeLanguage.get(), ::t)
+    }
     val daemonRunning = sched.optBoolean("daemonRunning", false)
     val saving = sched.optBoolean("saving", false)
     val errorMsg = sched.optString("error", "")
@@ -124,6 +132,8 @@ internal fun NativeScheduleView(
     var time by remember(rev) { mutableStateOf(serverTime) }
     var chargeOnly by remember(rev) { mutableStateOf(serverCharge) }
     var minBattery by remember(rev) { mutableIntStateOf(serverMin) }
+    var liveUpdates by remember(rev) { mutableStateOf(serverLiveUpdates) }
+    var catchUp by remember(rev) { mutableStateOf(serverCatchUp) }
     var deferActive by remember(rev) { mutableStateOf(serverDeferActive) }
     var showClockDialog by remember { mutableStateOf(false) }
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
@@ -133,7 +143,7 @@ internal fun NativeScheduleView(
         time != serverTime ||
         chargeOnly != serverCharge ||
         minBattery != serverMin ||
-        deferActive != serverDeferActive
+        liveUpdates != serverLiveUpdates || deferActive != serverDeferActive || catchUp != serverCatchUp
 
     fun formPayload(): String = JSONObject()
         .put("enabled", enabled)
@@ -141,8 +151,15 @@ internal fun NativeScheduleView(
         .put("charge", chargeOnly)
         .put("minimum", minBattery)
         .put("deferActive", deferActive)
+        .put("liveUpdates", liveUpdates)
+        .put("catchUp", catchUp)
         .toString()
 
+    val historyView=sched.optString("historyView")
+    if(historyView.isNotEmpty()){
+        key(historyView){ScheduleHistory(historyView,data,backdrop,reader,dispatch,active)}
+        return
+    }
     val formAlpha by animateFloatAsState(targetValue = if (enabled) 1f else 0.45f, label = "schedFormAlpha")
     val greenColor = if (isDark) Color(0xFF34D399) else Color(0xFF059669)
     val amberColor = if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
@@ -233,7 +250,8 @@ internal fun NativeScheduleView(
                                     else -> t("尚未勾選項目")
                                 }
                                 val deferText = if (deferActive) " · ${t("使用中延後")}" else ""
-                                "$chargeText · ${t("電量")} > $minBattery%$deferText · $itemText"
+                                val retryText = if (catchUp && sched.optBoolean("pendingCatchUp")) " · ${t("等待補跑")}" else ""
+                                "$chargeText · ${t("電量")} > $minBattery%$deferText$retryText · $itemText"
                             } else {
                                 t("儲存後將自動停止並退出排程監聽 daemon")
                             }
@@ -259,6 +277,16 @@ internal fun NativeScheduleView(
                 }
             }
 
+            item("schedule-history"){
+                NativeComponentCard(uiStyle,cardColor,controlInk,backdrop=backdrop,miuixRadius=cardRadius){
+                    Row(Modifier.fillMaxWidth().clickable(enabled=!saving,role=Role.Button){
+                        dispatch.invoke("schedule:history:"+formPayload(),epoch)
+                    }.padding(16.dp),verticalAlignment=Alignment.CenterVertically){
+                        BasicText(t("執行紀錄"),Modifier.weight(1f),style=ts(16,true))
+                        Icon(Icons.Filled.ChevronRight,null,tint=mutedInk)
+                    }
+                }
+            }
             item("schedule-feedback-banner") {
                 val showBanner = errorMsg.isNotBlank() || statusMsg.isNotBlank() || hasUnsavedChanges
                 androidx.compose.animation.AnimatedVisibility(
@@ -386,34 +414,73 @@ internal fun NativeScheduleView(
                 BasicText(t("執行條件"), Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = sectionLabelStyle)
             }
             item("section-cond-card") {
+                val isMaterial = LocalNativeMaterial.current
+                val switchRowModifier = if (isMaterial) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
                 NativeComponentCard(uiStyle, cardColor, controlInk, backdrop = backdrop, miuixRadius = cardRadius) {
                     Column(Modifier.fillMaxWidth().graphicsLayer { alpha=formAlpha }) {
-                        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                            NativeSwitchPreference(
-                                title = t("僅充電時執行"),
-                                summary = t("未連接充電器時自動略過本次排程，避免離電耗電"),
-                                checked = chargeOnly,
-                                text = controlInk,
-                                accent = primaryColor,
-                                style = ts(16),
-                                enabled = enabled && !saving,
-                            ) { chargeOnly = it }
+                        Box(switchRowModifier) {
+                            CompositionLocalProvider(LocalNativeSettingIcon provides "schedule-charge") {
+                                NativeSwitchPreference(
+                                    title = t("僅充電時執行"),
+                                    summary = t("未連接充電器時自動略過本次排程，避免離電耗電"),
+                                    checked = chargeOnly,
+                                    text = controlInk,
+                                    accent = primaryColor,
+                                    style = ts(16),
+                                    enabled = enabled && !saving,
+                                ) { chargeOnly = it }
+                            }
                         }
                         Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).background(controlInk.copy(alpha = 0.08f)))
-                        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-                            NativeSwitchPreference(
-                                title = t("亮屏或通話時延後"),
-                                summary = t("觸發時若正在亮屏使用或通話中，每 15 分鐘延後重試（最多 2 小時）"),
-                                checked = deferActive,
-                                text = controlInk,
-                                accent = primaryColor,
-                                style = ts(16),
-                                enabled = enabled && !saving,
-                            ) { deferActive = it }
+                        Box(switchRowModifier) {
+                            CompositionLocalProvider(LocalNativeSettingIcon provides "schedule-defer") {
+                                NativeSwitchPreference(
+                                    title = t("亮屏或通話時延後"),
+                                    summary = t("觸發時若正在亮屏使用或通話中，每 15 分鐘延後重試（最多 2 小時）"),
+                                    checked = deferActive,
+                                    text = controlInk,
+                                    accent = primaryColor,
+                                    style = ts(16),
+                                    enabled = enabled && !saving,
+                                ) { deferActive = it }
+                            }
+                        }
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).background(controlInk.copy(alpha = 0.08f)))
+                        Box(switchRowModifier) {
+                            CompositionLocalProvider(LocalNativeSettingIcon provides "schedule-catchup") {
+                                NativeSwitchPreference(
+                                    title = t("條件恢復後補跑"),
+                                    summary = t("因網路、充電或電量略過時，於下次排程前自動補跑一次。"),
+                                    checked = catchUp,
+                                    text = controlInk,
+                                    accent = primaryColor,
+                                    style = ts(16),
+                                    enabled = enabled && !saving,
+                                ) { catchUp = it }
+                            }
+                        }
+                        if (LiveUpdateNotifier.isSupported()) {
+                            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).background(controlInk.copy(alpha = 0.08f)))
+                            Box(switchRowModifier) {
+                                CompositionLocalProvider(LocalNativeSettingIcon provides "schedule-live") {
+                                    NativeSwitchPreference(
+                                        title = t("顯示 Live Updates"),
+                                        summary = t("排程備份時顯示即時進度，需開啟系統即時進度與通知權限。"),
+                                        checked = liveUpdates,
+                                        text = controlInk,
+                                        accent = primaryColor,
+                                        style = ts(16),
+                                        enabled = enabled && !saving,
+                                    ) { liveUpdates = it }
+                                }
+                            }
                         }
                         Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).background(controlInk.copy(alpha = 0.08f)))
                         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (isMaterial) 16.dp else 12.dp)) {
+                                CompositionLocalProvider(LocalNativeSettingIcon provides "low_battery_mode") {
+                                    NativeSettingIcon(enabled = enabled && !saving)
+                                }
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     BasicText(t("最低電量門檻"), style = ts(16, true))
                                     BasicText(t("剩餘電量必須高於此百分比才會開始備份"), style = ts(12).copy(color = mutedInk))

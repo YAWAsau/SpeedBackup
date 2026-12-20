@@ -16,6 +16,7 @@ import java.util.ArrayList;
 
 /** Constructs notifications with the registered host identity on ROMs that require it. */
 public final class WorkNotificationProvider extends ContentProvider {
+    private static final Binder LIVE_OWNER = new Binder();
     private Icon smallIcon;
     private String lastProgressState;
 
@@ -39,8 +40,7 @@ public final class WorkNotificationProvider extends ContentProvider {
             reply.putString("status", count <= 0 ? "cancelled" : "blocked");
             return reply;
         }
-        String language = app.getSharedPreferences(WorkGuardService.PREFS, Context.MODE_MULTI_PROCESS)
-                .getString("uiLanguage", "zh-Hant");
+        String language = NativeLanguage.saved(app);
         NativeCatalog catalog = NativeCatalog.Companion.get(app);
         NotificationChannel channel = new NotificationChannel(SSAID_TAG,
                 catalog.text("SSAID 守護", language), NotificationManager.IMPORTANCE_LOW);
@@ -92,17 +92,36 @@ public final class WorkNotificationProvider extends ContentProvider {
                 int id = LiveUpdateNotifier.NOTIFICATION_ID;
                 Bundle reply = new Bundle();
                 switch (method) {
+                    case "live-pill":
+                        if (data == null || data.getBinder("lease") == null)
+                            throw new IllegalArgumentException("missing pill lease");
+                        android.os.Parcelable tile = data.getParcelable("pillIcon");
+                        if (!DetachedTaskPill.INSTANCE.accept(app, arg, data.getBinder("lease"), data.getString("frame"),
+                                tile instanceof android.graphics.Bitmap ? (android.graphics.Bitmap) tile : null))
+                            reply.putBoolean("disabled", true);
+                        break;
+                    case "live-dismissed":
+                        reply.putBoolean("dismissed", data != null
+                                && PillDismissal.INSTANCE.matches(app, data.getString("pillJob")));
+                        break;
+                    case "live-dismiss":
+                        if (data != null) PillDismissal.INSTANCE.save(app, data.getString("pillJob"));
+                        break;
                     case "live-open":
+                        if (data != null) reply.putBoolean("dismissed",
+                                PillDismissal.INSTANCE.matches(app, data.getString("pillJob")));
+                        reply.putBoolean("pill", DetachedTaskPill.INSTANCE.allowed(app));
+                        reply.putBinder("owner", LIVE_OWNER);
                         // Main UI commits preferences; reload for each new operation in :guardian.
                         boolean enabled = app.getSharedPreferences("native_live_updates_v1",
                                 Context.MODE_MULTI_PROCESS).getBoolean("enabled", true);
                         if (!enabled || !nm.areNotificationsEnabled()) return reply;
-                        String uiLanguage = app.getSharedPreferences(WorkGuardService.PREFS,
-                                Context.MODE_MULTI_PROCESS).getString("uiLanguage", "zh-Hant");
+                        String uiLanguage = NativeLanguage.saved(app);
                         boolean simplified = "zh-Hans".equals(uiLanguage);
+                        boolean english = "en".equals(uiLanguage);
                         if (nm.getNotificationChannel(channel) == null) {
                             NotificationChannel ch = new NotificationChannel(channel,
-                                    simplified ? "任务实时进度 (Live Updates)" : "任務即時進度 (Live Updates)",
+                                    english ? "Live task progress (Live Updates)" : (simplified ? "任务实时进度 (Live Updates)" : "任務即時進度 (Live Updates)"),
                                     NotificationManager.IMPORTANCE_DEFAULT);
                             ch.setSound(null,null);
                             ch.enableVibration(false);
@@ -112,6 +131,7 @@ public final class WorkNotificationProvider extends ContentProvider {
                         if(nm.getNotificationChannel(channel).getImportance()==NotificationManager.IMPORTANCE_NONE)return reply;
                         reply.putBoolean("enabled",true);
                         reply.putBoolean("simplified",simplified);
+                        reply.putString("language",uiLanguage);
                         reply.putBoolean("promoted", LiveUpdateNotifier.INSTANCE.canPostPromoted(app));
                         reply.putParcelable("tap",WorkGuardService.launcherWorkTap(app,id));
                         break;
@@ -129,16 +149,17 @@ public final class WorkNotificationProvider extends ContentProvider {
         if ("schedule-result".equals(method)) {
             if (arg == null || arg.length() > 200) throw new IllegalArgumentException("invalid schedule result");
             Context context = getContext();
-            String language = context.getSharedPreferences(WorkGuardService.PREFS, 0).getString("uiLanguage", "zh-Hant");
+            String language = NativeLanguage.saved(context);
             NativeCatalog catalog = NativeCatalog.Companion.get(context);
-            String title = "zh-Hans".equals(language) ? "定时备份" : "排程備份";
+            String title = catalog.text("排程備份", language);
             data = new Bundle();
             NotificationChannel ch = new NotificationChannel("scheduled-backup-silent", title, NotificationManager.IMPORTANCE_LOW);
             ch.setSound(null, null);
             ch.enableVibration(false);
             data.putParcelable("channel", ch);
             data.putString("title", title);
-            data.putString("text", catalog.text(arg, language));
+            data.putString("text", io.github.yawasau.speedbackup.notifications.ScheduleText.format(
+                    arg, language, key -> catalog.text(key, language)));
             data.putString("tag", "scheduled-backup");
             data.putInt("id", 1445);
             data.putBoolean("showWhen", true);

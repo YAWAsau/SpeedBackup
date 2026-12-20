@@ -547,7 +547,7 @@ pub fn t2s(text: &str) -> String {
 }
 
 #[path = "script_language.rs"]
-mod script_language;
+pub(crate) mod script_language;
 pub fn run_cli(args: &[String]) -> i32 {
     if matches!(args.first().map(String::as_str), Some("locale")) {
         return script_language::run(args);

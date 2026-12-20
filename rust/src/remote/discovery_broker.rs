@@ -12,7 +12,6 @@ use std::{
         fd::AsRawFd,
         unix::net::{SocketAddr, UnixListener, UnixStream},
     },
-    sync::Condvar,
 };
 unsafe extern "C" {
     fn geteuid() -> u32;
@@ -27,11 +26,33 @@ struct State {
     running: bool,
     finished: Option<Instant>,
     generation: u64,
+    subscribers: BTreeMap<i32, UnixStream>,
+    run: Option<Arc<Run>>,
+    abandoned: bool,
 }
 #[derive(Default)]
 struct Job {
     state: Mutex<State>,
-    wake: Condvar,
+}
+// Each subscriber waits on both its own notification pipe and the client.
+// Only the last disconnect cancels the shared generation.
+struct Subscription(Arc<Job>, i32);
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.subscribers.remove(&self.1);
+        if state.running && state.subscribers.is_empty() {
+            if let Some(run) = &state.run {
+                run.cancel.store(true, Ordering::Release);
+                let _ = run.events.try_send(Event::Stop);
+                state.abandoned = true;
+            }
+        }
+    }
 }
 fn same_peer(socket: &UnixStream) -> bool {
     let mut cred = [0u32; 3];
@@ -112,7 +133,7 @@ fn connect(key: &str) -> io::Result<UnixStream> {
             ) => {}
         Err(e) => return Err(e),
     }
-    let mut command = std::process::Command::new(std::env::current_exe()?);
+    let mut command = crate::multicall::native_command(std::env::current_exe()?);
     isolate_broker(&mut command)?;
     let mut child = command
         .args(["speedscan", "discovery-broker", key, "--ready"])
@@ -323,10 +344,13 @@ fn publish(job: &Job, mut value: Value) {
         s.finished = Some(Instant::now());
     }
     s.value = Some(value);
-    job.wake.notify_all();
+    for mut socket in s.subscribers.values() {
+        // Nonblocking, a full buffer already carries a wakeup.
+        let _ = socket.write(&[1]);
+    }
 }
 fn needs_start(s: &State, fresh: bool) -> bool {
-    !s.running && (fresh || s.finished.is_none_or(|t| t.elapsed() >= CACHE))
+    s.abandoned || !s.running && (fresh || s.finished.is_none_or(|t| t.elapsed() >= CACHE))
 }
 fn serve(
     mut socket: UnixStream,
@@ -353,6 +377,9 @@ fn serve(
     if scope()? != network {
         return Err(io::Error::other("網路已變更，請重新搜尋"));
     }
+    let (mut signal, notify) = UnixStream::pair()?;
+    notify.set_nonblocking(true)?;
+    let id = notify.as_raw_fd();
     let job = {
         let mut jobs = jobs
             .lock()
@@ -395,6 +422,13 @@ fn serve(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if restart {
+            let (tx, rx) = mpsc::sync_channel(64);
+            let run = Arc::new(Run {
+                id: String::new(),
+                cancel: CancelEvent::new()?,
+                events: tx,
+            });
+            s.run = Some(run.clone());
             s.running = true;
             s.finished = None;
             s.version += 1;
@@ -404,7 +438,7 @@ fn serve(
             if let Err(e) = std::thread::Builder::new()
                 .name("shared-discovery".into())
                 .spawn(move || {
-                    let result = run_scan(&parameters, |value| {
+                    let result = run_scan(run, rx, &parameters, |value| {
                         if scope()? != network {
                             return Err(io::Error::other("網路已變更，請重新搜尋"));
                         }
@@ -431,20 +465,42 @@ fn serve(
                 return Err(e);
             }
         }
+        s.subscribers.insert(id, notify);
         drop(s);
         job
     };
+    let _subscription = Subscription(job.clone(), id);
     let mut version = 0;
     loop {
-        let mut s = job
+        let s = job
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while s.version == version {
-            s = job
-                .wake
-                .wait(s)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.version == version {
+            drop(s);
+            let mut fds = [
+                PollFd {
+                    fd: socket.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: signal.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+            if unsafe { poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if fds[0].revents != 0 || signal.read(&mut [0; 256])? == 0 {
+                return Ok(());
+            }
+            continue;
         }
         version = s.version;
         let value = s
@@ -685,6 +741,37 @@ mod tests {
         assert_eq!(value["generation"], 7);
         assert_eq!(value["running"], false);
         worker.join().unwrap().unwrap();
+    }
+    #[test]
+    fn last_disconnect_cancels_blocked_discovery() {
+        let job = Arc::new(Job::default());
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let run = Arc::new(Run {
+            id: String::new(),
+            cancel: CancelEvent::new().unwrap(),
+            events: tx,
+        });
+        job.state.lock().unwrap().run = Some(run.clone());
+        publish(&job, json!({"running":true}));
+        let jobs = Arc::new(Mutex::new(BTreeMap::from([(Vec::new(), job.clone())])));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || serve(server, &jobs, &scope().unwrap()));
+        writeln!(client, "{}", json!({"parameters":[]})).unwrap();
+        let mut reader = BufReader::new(client);
+        reader.read_line(&mut String::new()).unwrap();
+        drop(reader);
+        let mut fd = PollFd {
+            fd: run.cancel.fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { poll(&mut fd, 1, 500) };
+        if result != 1 {
+            publish(&job, json!({"running":false}));
+        }
+        worker.join().unwrap().unwrap();
+        assert_eq!(result, 1);
+        assert!(needs_start(&job.state.lock().unwrap(), false));
     }
     #[test]
     fn refresh_joins_running_and_cache_expires() {

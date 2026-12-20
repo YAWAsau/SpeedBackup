@@ -3,7 +3,7 @@ package io.github.yawasau.speedbackup.webview
 import org.json.JSONObject
 
 /** A discovery offer never starts a backup. Only the explicitly selected host gets credentials. */
-internal class NativeConnectionPrompt(private val session:NativeSession,private val eligible:()->Boolean,private val automatic:()->Boolean,private val protocolFilter:()->String?={null}):AutoCloseable {
+internal class NativeConnectionPrompt(private val session:NativeSession,private val eligible:()->Boolean,private val automatic:()->Boolean,private val reverify:()->Boolean,private val protocolFilter:()->String?={null}):AutoCloseable {
     private val c get()=session.controls
     private var scan:NativeDiscovery?=null
     private var offered=false
@@ -84,6 +84,12 @@ internal class NativeConnectionPrompt(private val session:NativeSession,private 
     fun pause(){if(saving)return;if(showing){back(false)}else{scan?.close();scan=null}}
     fun start(){
         if(closed||offered||!canOffer())return
+        val prompt=setupType==null&&reverify()
+        if(prompt){
+            // The previous scan may already have closed its transport.
+            scan?.close();scan=null
+            offered=true;showing=true
+        }
         if(scan!=null){if(foundAny){offered=true;showing=true};return}
         completed=false;scanError="";foundAny=false
         scan=NativeDiscovery(session,activeType()){
@@ -92,10 +98,10 @@ internal class NativeConnectionPrompt(private val session:NativeSession,private 
             scanError=if(scan?.failed==true)scan?.message.orEmpty() else ""
             if(!offered&&canOffer()&&foundAny){offered=true;showing=true}
         }
-        scan?.start(fresh=setupType!=null||requested)
+        scan?.start(fresh=setupType!=null||requested||prompt)
     }
     fun back(emit:Boolean=true){if(saving)return;setupType=null;requested=false;afterSave=null;clearRevision();showing=false;offered=true;selected=null;password="";scan?.close();scan=null;if(emit)session.emit()}
-    private fun verify(reuseSaved:Boolean=false){
+    private fun verify(reuseSaved:Boolean=false,confirmPeer:Boolean=false){
         val endpoint=selected?:return
         val discovery=scan?:return
         if(saving||discovery.resolving||revision.isEmpty())return
@@ -106,7 +112,7 @@ internal class NativeConnectionPrompt(private val session:NativeSession,private 
             checkingSaved=false
             message=discovery.message
             session.diagnostic(if(discovery.needsRescan)"discovery-verify:rescan" else "discovery-verify:unavailable")
-        },reuseSaved=reuseSaved,revision=revision){verified->
+        },reuseSaved=reuseSaved,revision=revision,offerTrust=reuseSaved,confirmPeer=confirmPeer){verified->
             if(!verified.confirmedFixed&&verified.identity.isBlank()&&automatic()){
                 message="未取得設備識別，已保留原連線設定，請重新搜尋。"
                 checkingSaved=true
@@ -132,7 +138,7 @@ internal class NativeConnectionPrompt(private val session:NativeSession,private 
         val nodes=mutableListOf(c.node("connection:title","text",if(endpoint==null)discovery.dialogTitle else "${endpoint.type} 連線設定"))
         if(endpoint==null){
             if(discovery.running)nodes+=c.node("connection:scan","loading",discovery.message)
-            nodes+=c.node("connection:hint","text","選擇設備後會先核對已儲存的連線，驗證成功才儲存。")
+            nodes+=c.node("connection:hint","text",if(setupType==null&&reverify())"請為目前帳號重新選擇並驗證設備。" else "選擇設備後會先核對已儲存的連線，驗證成功才儲存。")
             val matches=discovery.matchedEndpoints()
             if(!discovery.running && matches.isEmpty()){
                 nodes+=c.node("connection:empty","text",if(discovery.failed)discovery.message else "沒有找到服務，請確認手機與伺服器連到同一個區域網路。")
@@ -157,6 +163,16 @@ internal class NativeConnectionPrompt(private val session:NativeSession,private 
         }else{
             nodes+=c.node("connection:url","text",endpoint.url).put("translate",false)
             nodes+=c.node("connection:message",if(busy||revisionLoading)"loading" else "text",if(discovery.needsRescan) "設定未儲存。"+discovery.message else if(discovery.resolving||message.isEmpty()||discovery.endpoints.none{it.url==endpoint.url})discovery.message else message)
+            if(discovery.confirmPeerOffered && !busy && !revisionLoading && !checkingSaved){
+                nodes+=c.node("connection:trust-note","text","伺服器識別相符，但本機缺少信任紀錄。確認地址無誤後才可傳送已儲存的帳密。")
+                if(endpoint.url.startsWith("http://",true))nodes+=c.node("connection:cleartext","text","HTTP 連線未加密。")
+                nodes+=c.button("connection:trust","確認此地址並使用已儲存的帳密"){
+                    if(showing&&scan===discovery&&selected===endpoint&&discovery.confirmPeerOffered&&!saving&&!discovery.resolving){
+                        checkingSaved=true
+                        verify(true,true)
+                    }
+                }
+            }
             if(discovery.routeConflict===endpoint){
                 nodes+=c.node("connection:fixed-warning","text",endpoint.fixedWarning)
                 nodes+=c.button("connection:fixed","確認使用此固定地址",busy){

@@ -303,7 +303,7 @@ enum WatchState {
 
 struct PendingLeader {
     ring: Option<Ring>,
-    exit: Option<OwnedFd>,
+    exit: Option<speedbackup_native_rs::ExitEvent>,
     pid: i32,
     birth: u64,
     expected_uid: i32,
@@ -358,8 +358,7 @@ fn subscribe(
     // Even without perf permissions, process each framework or directory
     // hint once. No polling or repeated lookup without a fresh event.
     let ring = switch.and_then(|id| Ring::open_for(id, pid, -1, None).ok());
-    let raw = unsafe { syscall(super::SYS_PIDFD_OPEN, pid as u64, 0u64) };
-    let exit = (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw as c_int) });
+    let exit = speedbackup_native_rs::ExitEvent::open(pid);
     if super::read_proc_start_time(pid) != Some(birth) {
         return;
     }
@@ -816,6 +815,13 @@ pub(super) fn watch(pkg: &str, user: i32, owner: i32, target_uid: i32) -> io::Re
         }
         for (p, fd) in pending.iter_mut().zip(&fds[exit_base..group_fd]) {
             if fd.revents & (1 | 16) != 0 {
+                if p.exit.as_ref().is_some_and(|f| f.is_hint())
+                    && super::read_proc_start_time(p.pid) == Some(p.birth)
+                {
+                    p.exit = None;
+                    p.state = WatchState::Dirty;
+                    continue;
+                }
                 p.state = WatchState::Retired;
             } else if fd.revents != 0 {
                 p.exit = None;
@@ -1130,7 +1136,11 @@ impl Drop for ReplyRegistration {
     }
 }
 
-pub(super) struct BinderProgress(Vec<Ring>, Option<OwnedFd>, Option<ReplyRegistration>);
+pub(super) struct BinderProgress(
+    Vec<Ring>,
+    Option<speedbackup_native_rs::ExitEvent>,
+    Option<ReplyRegistration>,
+);
 // SAFETY: this type exclusively owns the perf fds and mmap regions.
 // Neither the mappings nor their cursors have thread affinity. Ownership
 // moves only after joining the builder. No shared access or Sync impl.
@@ -1221,8 +1231,7 @@ impl BinderProgress {
                 rings.push(ring);
             }
         }
-        let raw = unsafe { syscall(super::SYS_PIDFD_OPEN, pid as u64, 0u64) };
-        let exit = (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw as c_int) });
+        let exit = speedbackup_native_rs::ExitEvent::open(pid);
         Some(Self(rings, exit, None))
     }
 
@@ -1396,7 +1405,7 @@ fn reply_setup_wakes_poll_without_certifying_a_barrier() {
 
 // Keep descriptors alive until the receipt. Releasing a perf ring can
 // itself wait for RCU. Only the original leader supplies rename events.
-pub(super) struct LeaderRename(Ring, OwnedFd);
+pub(super) struct LeaderRename(Ring, speedbackup_native_rs::ExitEvent);
 impl LeaderRename {
     pub(super) fn arm(pid: i32) -> Option<Self> {
         let id = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
@@ -1405,11 +1414,7 @@ impl LeaderRename {
             .trim()
             .parse()
             .ok()?;
-        let raw = unsafe { syscall(super::SYS_PIDFD_OPEN, pid as u64, 0u64) };
-        if raw < 0 {
-            return None;
-        }
-        let exit = unsafe { OwnedFd::from_raw_fd(raw as c_int) };
+        let exit = speedbackup_native_rs::ExitEvent::open(pid)?;
         Some(Self(Ring::open_for(id, pid, -1, None).ok()?, exit))
     }
 
@@ -1448,6 +1453,41 @@ impl LeaderRename {
             .is_ok()
             && leader
     }
+}
+
+#[cfg(target_os = "android")]
+#[test]
+#[ignore = "requires an isolated rooted Android shell with task_rename tracepoint"]
+fn live_leader_rename_wait() -> io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    let (peer, _keep) = UnixStream::pair()?;
+    for rename in [true, false] {
+        let command = if rename {
+            "read start || exit 1; echo sb-rename >/proc/self/comm || exit 2; read finish"
+        } else {
+            "read start; exit 0"
+        };
+        let mut child = Command::new("/system/bin/sh")
+            .args(["-c", command])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let pid = child.id() as i32;
+        let mut input = child.stdin.take().unwrap();
+        let mut watch = LeaderRename::arm(pid).expect("task rename and exit monitor required");
+        assert!(!watch.changed(pid, peer.as_raw_fd(), Duration::from_millis(40)));
+        writeln!(input, "go")?;
+        let changed = watch.changed(pid, peer.as_raw_fd(), Duration::from_secs(2));
+        eprintln!("leader rename={rename} perf={} changed={changed}", watch.1.is_hint());
+        if rename {
+            writeln!(input, "done")?;
+        }
+        drop(input);
+        assert!(child.wait()?.success());
+        assert_eq!(changed, rename);
+    }
+    Ok(())
 }
 
 #[derive(Default)]

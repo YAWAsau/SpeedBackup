@@ -113,10 +113,15 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
     private fun networkChanged(available:Boolean,message:String){
         val changed=lanAvailable!=available||networkMessage!=message
         lanAvailable=available;networkMessage=message
-        if(!available)discovery?.networkUnavailable(message)
+        if(!available){
+            if(silentDiscovery&&discovery!=null){
+                clearPreview()
+                autoConnectionPending=panel
+            }else discovery?.networkUnavailable(message)
+        }
         if(available&&autoConnectionPending.isNotEmpty()){
             val pending=autoConnectionPending;autoConnectionPending=""
-            if(panel==pending)startAutoConnection() else if(changed)session.emit()
+            if(panel==pending)startAutoConnection(pendingSwitch) else if(changed)session.emit()
         }
         else if(available&&initialDiscoveryPending){initialDiscoveryPending=false;openDiscovery()}
         else if(changed)session.emit()
@@ -132,9 +137,18 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         }}}catch(_:Exception){session.execute{if(epoch==networkEpoch&&networkVisible&&!closed.get()&&!session.finished){networkTransport=null;networkChanged(false,"區域網路狀態服務未連線，請返回主選單重試")}}}
         finally{api.close()}},"editor-network-events").apply{isDaemon=true;start()}
     }
-    private fun stopNetwork(){++networkEpoch;networkTransport?.close();networkTransport=null;lanAvailable=false;networkMessage="正在讀取區域網路狀態…";discovery?.networkUnavailable(networkMessage)}
+    private fun stopNetwork(){clearPreview();++networkEpoch;networkTransport?.close();networkTransport=null;lanAvailable=false;networkMessage="正在讀取區域網路狀態…";discovery?.networkUnavailable(networkMessage)}
     private var initialDiscoveryPending=false
+    private fun clearPreview(){
+        autoConnectionPending=""
+        if(!silentDiscovery)return
+        silentDiscovery=false
+        backgroundInputMatches=null
+        discovery?.close()
+        discovery=null
+    }
     private fun openDiscovery(){
+        clearPreview()
         if(!lanAvailable){session.status=networkMessage;session.emit();return}
         val protocol=NativeDiscovery.normalizeProtocol(settings[panel]?.firstOrNull{it.optString("key")=="remote_type"}?.optString("value"))
         silentDiscovery=false;discoveryLogin=null;discovery?.close();c.forgetPrefix("discovery:")
@@ -143,7 +157,10 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         session.emit()
     }
     private var autoConnectionPending=""
-    private fun startAutoConnection(){
+    private var pendingSwitch=false
+    private fun startAutoConnection(switched:Boolean){
+        clearPreview()
+        pendingSwitch=switched
         val fields=settings[panel]?:return
         discovery?.close();discovery=null;discoveryLogin=null
         fun value(key:String)=fields.firstOrNull{it.optString("key")==key}?.optString("value").orEmpty()
@@ -151,8 +168,22 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         autoConnectionPending=""
         if(value("remote_tracking_preference")!="auto"||protocol !in setOf("smb","webdav"))return
         if(!lanAvailable){autoConnectionPending=panel;session.status=networkMessage;session.emit();return}
-        // Never submit a saved password to a recycled IP to bootstrap trust.
-        openDiscovery()
+        val url=value("${protocol}_url")
+        if(!switched||url.isBlank()){openDiscovery();return}
+        val origin=panel
+        val watched=listOf("remote_type","remote_address_mode","remote_tracking_preference",
+            "remote_${protocol}_identity","${protocol}_url","${protocol}_remote_user","${protocol}_remote_pass")
+        val snapshot=watched.map(::value)
+        val scan=NativeDiscovery(session,NativeDiscovery.normalizeProtocol(protocol))
+        discovery=scan
+        silentDiscovery=true
+        backgroundInputMatches={panel==origin&&settings[origin]===fields&&watched.map(::value)==snapshot}
+        scan.previewSaved(url){available->
+            if(discovery!==scan)return@previewSaved
+            val current=backgroundInputMatches?.invoke()==true
+            clearPreview()
+            if(current&&!closed.get()&&!session.finished&&lanAvailable&&!available)openDiscovery()
+        }
     }
     private data class DiscoveryLogin(val endpoint:NativeDiscovery.Endpoint,var user:String,var password:String,val message:String)
     private var discoveryLogin:DiscoveryLogin?=null
@@ -367,6 +398,7 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         manager=JSONObject(session.api.get("manager"))
         form.authSetup=manager.optBoolean("authSetup");form.connectionSetup=manager.optBoolean("discoverySetup")||form.authSetup
         selection.load(session.api.get("list"),session.api.get("draft"),single,manager.optString("choiceScope"),manager.optString("extras"),manager.optString("choiceBefore"),manager.optString("choiceRevision"))
+        manager.optJSONObject("rescueMedia")?.let{selection.offerRecovery(it,flow=="remote")}
         if((isRestoreSelection && selection.sort=="size") ||
             (!supportsAppBadgeSort && appBadgeSortOptions.any { it.first == selection.sort })){
             selection.sort="name"
@@ -473,7 +505,7 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         changed()
     }
     private fun changed(){
-        if(silentDiscovery&&discovery!=null&&backgroundInputMatches?.invoke()==false){discovery?.close();discovery=null}
+        if(silentDiscovery&&backgroundInputMatches?.invoke()==false)clearPreview()
         draftDirty=true;draftTimer?.cancel(false);draftTimer=session.later(100){flushDraft()};prepareIcons();session.emit()
     }
     private fun currentDraft():String {
@@ -573,6 +605,9 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
             nodes+=c.node("apps:count","text",countBadge).put("muted",true)
         }
         val controls=c.group("apps:controls","controls",nodes.toList());nodes.clear();nodes+=controls
+        if(flow=="remote" && manager.optBoolean("mediaOmitted") && !selection.apps.any{it.optBoolean("rescue")}){
+            nodes+=c.node("apps:media-warning","text","已隱藏媒體備份。Media/app_details.json 缺失、無法讀取或與封存檔不符。仍可恢復清單中的應用。")
+        }
         val pageApps=found.drop(selection.page*100).take(100)
         for(app in pageApps){
             val id=app.getString("pkg");val removed=app.optBoolean("removed")||app.optBoolean("missingMetadata");val selected=app.getBoolean("selected");val apk=app.getBoolean("apk")
@@ -584,6 +619,25 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
             if(isMaps(app))timelineError?.let{children+=c.node("timeline:error","text",it)}
             val presentation=if(mode=="remote-delete" && !app.optString("displayPackage").startsWith("@manage:"))null else nativeSelectionPresentation(app)
             val node=c.node("app:$id","app",presentation?.name?:app.getString("label")).put("detail",presentation?.detail?:app.optString("displayPackage").ifEmpty{if(appSingle)"" else id}).put("translateLabel",presentation?.friendly==true).put("translateDetail",presentation!=null).put("iconKey",presentation?.icon?:"").put("icon",icons[id]?:"").put("badge",app.optString("badge")).put("removed",removed).put("children",arr(children))
+            if(app.optBoolean("rescue")){
+                val destination=app.optString("destination")
+                node.put("badge",session.catalog.text("無索引",NativeLanguage.normalize(session.appearance.values["language"])))
+                    .put("iconKey","media_recovery").put("translateLabel",false)
+                    .put("detail",destination.ifEmpty{"點資料夾圖示選擇恢復路徑"}).put("translateDetail",destination.isEmpty())
+                    .put("iconAction",c.bind("app:$id:destination"){_,_,_->
+                        val name=app.getString("label").removeSuffix(".zst").removeSuffix(".tar")
+                        val field=obj("key" to "Output_path","value" to destination,"requiredName" to name)
+                        picker=NativePickerController(session,"rescue",field){
+                            picker=null
+                            if(field.optBoolean("confirmed")){
+                                app.put("destination",field.getString("value")).put("missingMetadata",false)
+                            }
+                            changed()
+                        }
+                        picker!!.loadInitial()
+                        changed()
+                    })
+            }
             val hasApk=app.has("apkBytes");val hasData=app.has("dataBytes")
             if(hasApk)node.put("apkBytes",app.optLong("apkBytes",-1L))
             if(hasData)node.put("dataBytes",app.optLong("dataBytes",-1L))
@@ -602,7 +656,7 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
     }
     private fun save(){
         if(session.finished||submissionUnknown)return
-        if(silentDiscovery){discovery?.close();discovery=null}
+        clearPreview()
         val run=run@{
             if(session.finished||submissionUnknown)return@run
             val saved=mutableListOf<String>()
@@ -679,7 +733,7 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         }
         val nodes=if(panel=="apps")appNodes(stats.selected,visibleApps) else form.rows(panel,if(manager.optBoolean("discoverySetup"))settings.getValue(panel).filter{it.optString("key") in setOf("remote_type","remote_address_mode","remote_tracking_preference","remote_smb_identity","remote_webdav_identity","smb_url","smb_remote_user","smb_remote_pass","webdav_url","webdav_remote_user","webdav_remote_pass")}else settings.getValue(panel),c,{settingChanged()},{field->
             picker=NativePickerController(session,panel,field){picker=null;settingChanged()};picker!!.loadInitial();changed()
-        },{field->openList(field)},{openDiscovery()},lanAvailable,networkMessage,{startAutoConnection()})
+        },{field->openList(field)},{openDiscovery()},lanAvailable,networkMessage,{startAutoConnection(it)})
         val tabs=if(manager.optString("panel")=="manager" || (manager.optString("panel")=="settings" && manager.optBoolean("backup") && manager.optBoolean("restore") && !form.connectionSetup))listOf("backup" to "備份","restore" to "恢復").filter{manager.optBoolean(it.first)}.map{(key,label)->c.button("editor:panel:$key",label,session.finished){openSettings(key);changed()}.put("selected",key==panel)} else emptyList()
         val forSchedule=flow=="backup"&&NativeSession.pickingForSchedule
         val title=if(form.authSetup)"認證失敗，請重新輸入帳密" else if(panel!="apps"&&form.connectionSetup)(if(settings.getValue(panel).any{it.optString("key")=="remote_type"&&it.optString("value")=="smb"})"SMB" else "WebDAV")+" 連線設定" else if(panel!="apps")"配置選項" else if(forSchedule)"選擇排程備份清單" else if(flow=="backup")"選擇備份應用" else if(flow.isNotEmpty())"選擇恢復項目" else if(mode=="remote-delete")"選擇要刪除的備份" else "應用清單"
@@ -702,6 +756,7 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
     override fun back(){
         if(submissionUnknown){session.exit();return}
         if(discoveryLogin!=null)return
+        clearPreview()
         discovery?.let{val visible=discoveryVisible();it.close();discovery=null;if(visible){session.emit();return}}
         picker?.let{it.back();changed();return}
         if(packagePicker!=null){cancelPackages();return}
@@ -721,7 +776,7 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
     }
     private fun cancel(){
         if(submissionUnknown){session.exit();return}
-        if(silentDiscovery){discovery?.close();discovery=null}
+        clearPreview()
         val returning=manager.optBoolean("managed")&&!form.authSetup
         val cancel={val reply=session.api.post("cancel","");session.finish(reply,returning=returning)}
         if(form.authSetup || flow.isNotEmpty() && settingsChanged()==0)cancel() else if(selection.changed().isNotEmpty()||settingsChanged()>0||selection.timeline.optString("mode","match")!="match")session.confirm("取消並返回？未儲存修改將放棄；先前已儲存的設定會保留。",cancel)else cancel()

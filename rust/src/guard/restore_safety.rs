@@ -1167,7 +1167,7 @@ pub fn cancel_owned(
             };
             let cmd = String::from_utf8_lossy(&raw);
             cmd.contains("SpeedBackupRootDaemon")
-                || cmd.contains("DaemonSupervisorUtil")
+                || cmd.contains("dex-watch\0supervise-pending\0")
                 || cmd.contains("WifiConnectionWatch")
                 || cmd.contains("remote-health")
                 || (cmd.contains("cgfreezer") && cmd.contains("daemon"))

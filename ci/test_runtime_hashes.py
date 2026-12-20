@@ -6,7 +6,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from runtime_hashes import REQUIRED_TOOLS, parse_manifest, synchronize, verify_apk
+from runtime_hashes import REQUIRED_TOOLS, parse_manifest, synchronize, verify_apk, verify_runtime_layout
 
 
 class RuntimeHashesTest(unittest.TestCase):
@@ -28,7 +28,19 @@ class RuntimeHashesTest(unittest.TestCase):
     def check(self):
         synchronize(self.manifest, self.tools, {}, check=True)
 
-    def test_script_without_hash_table_and_modified_tool(self):
+    def test_no_legacy_runtime(self):
+        (self.root / "gradlew").write_text("#!/bin/sh")
+        verify_runtime_layout(self.root)
+        for old in ("start.sh", "tools/tools.sh", "tools/sub/new.sh", "tools/busybox",
+                    "tools/cmd", "tools/find", "tools/jq", "tools/keycheck"):
+            path = self.root / old
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "Retired"):
+                verify_runtime_layout(self.root)
+            path.unlink()
+
+    def test_modified_tool(self):
         self.check()
         (self.tools / "tar").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "tar: runtime SHA mismatch"):
@@ -66,7 +78,11 @@ class RuntimeHashesTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         verify_apk(apk, entries)
                 else:
+                    apk.writestr("assets/backend/tools/soc.json", b"{}")
                     verify_apk(apk, entries)
+                    apk.writestr("assets/backend/tools/busybox", b"old")
+                    with self.assertRaisesRegex(ValueError, "Unexpected APK"):
+                        verify_apk(apk, entries)
 
 
 if __name__ == "__main__":

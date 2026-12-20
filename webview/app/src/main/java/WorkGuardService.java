@@ -80,8 +80,8 @@ public final class WorkGuardService extends Service {
             }
         }
         String language=intent==null?null:intent.getStringExtra("uiLanguage");
-        if(language==null)language=getSharedPreferences(PREFS,0).getString("uiLanguage","zh-Hant");
-        NativeLanguage.set(language);getSharedPreferences(PREFS,0).edit().putString("uiLanguage",NativeLanguage.get()).commit();updateChannel();
+        if(language==null)language=NativeLanguage.saved(this);
+        NativeLanguage.set(language);updateChannel();
         String socket=intent==null?getSharedPreferences(PREFS,0).getString("guardSocket",null):intent.getStringExtra("guardSocket");
         HostLifeline.connect(socket);getSharedPreferences(PREFS,0).edit().putString("guardSocket",socket).apply();
         // Save capability only in this private process's preferences, never in a notification or log.
@@ -98,8 +98,8 @@ public final class WorkGuardService extends Service {
                 if(result==null){if(++failures>=3){end();return;}}
                 else{failures=0;if(!result.optBoolean("active",false)){end();return;}
                     String language=result.optString("uiLanguage",NativeLanguage.get());
-                    boolean languageChanged=("zh-Hans".equals(language)||"zh-Hant".equals(language))&&!language.equals(NativeLanguage.get());
-                    if(languageChanged){NativeLanguage.set(language);getSharedPreferences(PREFS,0).edit().putString("uiLanguage",language).apply();updateChannel();}
+                    boolean languageChanged=("zh-Hans".equals(language)||"zh-Hant".equals(language)||"en".equals(language))&&!language.equals(NativeLanguage.get());
+                    if(languageChanged){NativeLanguage.set(language);updateChannel();}
                     boolean next=!result.optBoolean("attached",false);if(next!=detached||languageChanged){detached=next;getSystemService(NotificationManager.class).notify(ID,notification());}}
                 boolean events=result!=null&&result.optBoolean("eventDriven",false);
                 if(events)poll(ticket,true);

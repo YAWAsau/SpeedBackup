@@ -1,6 +1,6 @@
 //! Optional tar terminal progress. Archive bytes never pass through this code.
 //! A distinct O_NONBLOCK tty description cannot alter inherited pipe/tty flags.
-use speedbackup_native_rs::{close, kill, pidfd_open, poll, PollFd, O_CLOEXEC, O_NONBLOCK, POLLIN};
+use speedbackup_native_rs::{kill, poll, PollFd, O_CLOEXEC, O_NONBLOCK, POLLIN};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -46,6 +46,9 @@ enum Mode {
 // Detect standard create/extract invocations for optional display only. This is
 // not tar's validator: every original argument still reaches tar unchanged.
 fn mode(args: &[OsString]) -> Option<Mode> {
+    detect_mode(args.iter().map(|arg| arg.as_os_str()))
+}
+fn detect_mode<'a>(args: impl Iterator<Item = &'a std::ffi::OsStr>) -> Option<Mode> {
     let mut found = None;
     let mut operand = false;
     for arg in args {
@@ -180,13 +183,23 @@ fn plan_total(plan: &str, key: &str) -> Option<u64> {
     }
     found
 }
+// Per-archive overrides belong to the Command, never to the shared process.
+fn setting(command: Option<&std::process::Command>, name: &str) -> Option<String> {
+    if let Some((_, value)) = command.and_then(|cmd| cmd.get_envs().find(|(k, _)| *k == name)) {
+        return value?.to_str().map(str::to_owned);
+    }
+    std::env::var(name).ok()
+}
+#[cfg(test)]
 fn total_hint(mode: Mode) -> Option<u64> {
+    hint(mode, None)
+}
+fn hint(mode: Mode, command: Option<&std::process::Command>) -> Option<u64> {
     if mode == Mode::Extract {
-        return std::env::var("SPEEDBACKUP_TAR_PROGRESS_EXTRACT_TOTAL")
-            .ok()
+        return setting(command, "SPEEDBACKUP_TAR_PROGRESS_EXTRACT_TOTAL")
             .and_then(|s| positive_bytes(&s));
     }
-    let key = std::env::var("SPEEDBACKUP_TAR_PROGRESS_KEY").unwrap_or_default();
+    let key = setting(command, "SPEEDBACKUP_TAR_PROGRESS_KEY").unwrap_or_default();
     if key.is_empty() {
         return None;
     }
@@ -210,9 +223,7 @@ fn total_hint(mode: Mode) -> Option<u64> {
         plan_total(&text, &key)
     })();
     planned.or_else(|| {
-        std::env::var("SPEEDBACKUP_TAR_PROGRESS_ORIGIN")
-            .ok()
-            .and_then(|s| positive_bytes(&s))
+        setting(command, "SPEEDBACKUP_TAR_PROGRESS_ORIGIN").and_then(|s| positive_bytes(&s))
     })
 }
 // Average only measured bytes over the recent half second. Do not interpolate
@@ -298,9 +309,9 @@ fn draw(tty: &mut File, bytes: &[u8]) -> bool {
 
 // Parallel samples use the existing nonblocking progress FIFO. Keep the entire
 // record well below PIPE_BUF so different tar processes cannot splice frames.
-fn worker_key() -> Option<String> {
+fn worker_key(command: Option<&std::process::Command>) -> Option<String> {
     std::env::var_os("SPEEDBACKUP_WEB_PROGRESS_FIFO")?;
-    let key = std::env::var("SPEEDBACKUP_TAR_WORKER").ok()?;
+    let key = setting(command, "SPEEDBACKUP_TAR_WORKER")?;
     let safe = key.len() <= 384
         && key.split('/').count() == 4
         && key
@@ -363,26 +374,110 @@ pub(super) fn deliver_bytes(
     })
 }
 
+/// Driven by the owning wait loop. No signal handlers or new threads in the
+/// multi-worker host. A failed display must never cancel or restart tar.
+pub(crate) struct Monitor {
+    mode: Mode,
+    tty: File,
+    total: Option<u64>,
+    worker: Option<String>,
+    color: u8,
+    speed: SpeedWindow,
+    counters: Option<File>,
+    start: Instant,
+    next: Duration,
+    drawn: bool,
+}
+impl Monitor {
+    pub(crate) fn prepare(cmd: &std::process::Command) -> Option<Self> {
+        Self::open(detect_mode(cmd.get_args())?, Some(cmd))
+    }
+    fn open(mode: Mode, command: Option<&std::process::Command>) -> Option<Self> {
+        let tty = OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NONBLOCK | O_CLOEXEC | O_NOCTTY)
+            .open(
+                std::env::var("SPEEDBACKUP_WEB_PROGRESS_FIFO")
+                    .unwrap_or_else(|_| "/dev/tty".into()),
+            )
+            .ok()?;
+        let worker = worker_key(command);
+        let speed = if mode == Mode::Extract && worker.is_none() {
+            SpeedWindow {
+                samples: VecDeque::new(),
+            }
+        } else {
+            SpeedWindow::new()
+        };
+        Some(Self {
+            mode,
+            tty,
+            worker,
+            speed,
+            total: hint(mode, command),
+            color: progress_color(
+                &std::env::var("SPEEDBACKUP_TAR_PROGRESS_COLOR").unwrap_or_default(),
+            ),
+            counters: None,
+            start: Instant::now(),
+            next: REFRESH_INTERVAL,
+            drawn: false,
+        })
+    }
+    pub(crate) fn attach(&mut self, pid: u32) {
+        // Open before reaping. Never reopen by numeric PID after a sample fails.
+        self.counters = File::open(format!("/proc/{pid}/io")).ok();
+        self.start = Instant::now();
+    }
+    pub(crate) fn next_frame(&mut self) -> Duration {
+        let now = self.start.elapsed();
+        if now < self.next {
+            return self.next - now;
+        }
+        self.next = now + REFRESH_INTERVAL;
+        if let Some(bytes) = self.counters.as_mut().and_then(|f| sample(f, self.mode)) {
+            let rate = if self.mode == Mode::Extract && self.worker.is_none() {
+                self.speed.extract_rate(now, bytes)
+            } else {
+                let rate = self.speed.observe(now, bytes);
+                display_sample(self.mode, bytes).then_some(rate)
+            };
+            if let Some((delta, seconds)) = rate {
+                let msg = match self.worker.as_deref() {
+                    Some(key) => {
+                        let rate = (delta as f64 / seconds.max(0.001)) as u64;
+                        format!(
+                            "\r\x1eSBWF1\t{key}\t{bytes}\t{}\t{rate};\r",
+                            self.total.unwrap_or(0)
+                        )
+                    }
+                    None => frame(self.mode, bytes, delta, seconds, self.total, self.color),
+                };
+                self.drawn |= draw(&mut self.tty, msg.as_bytes());
+            }
+        }
+        self.next.saturating_sub(self.start.elapsed())
+    }
+}
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        if self.drawn && self.worker.is_none() {
+            let _ = draw(&mut self.tty, b"\r\x1b[2K");
+        }
+    }
+}
+
 pub(super) fn run(args: &[OsString]) -> i32 {
     let mode = match mode(args) {
         Some(m) => m,
         None => return direct(args),
     };
-    let mut tty = match OpenOptions::new()
-        .write(true)
-        .custom_flags(O_NONBLOCK | O_CLOEXEC | O_NOCTTY)
-        .open(std::env::var("SPEEDBACKUP_WEB_PROGRESS_FIFO").unwrap_or_else(|_| "/dev/tty".into()))
-    {
-        Ok(f) => f,
-        Err(_) => return direct(args),
+    let Some(mut monitor) = Monitor::open(mode, None) else {
+        return direct(args);
     };
     let Ok(mut command) = speedbackup_native_rs::archive_command("tar") else {
         return 126;
     };
-    let total = total_hint(mode);
-    let worker = worker_key();
-    let color =
-        progress_color(&std::env::var("SPEEDBACKUP_TAR_PROGRESS_COLOR").unwrap_or_default());
     let mut old = [0usize; 3];
     for (i, sig) in SIGNALS.iter().enumerate() {
         old[i] = unsafe { signal(*sig, on_signal as *const () as usize) };
@@ -434,20 +529,8 @@ pub(super) fn run(args: &[OsString]) -> i32 {
         }
     };
     let pid = child.id() as i32;
-    let pidfd = pidfd_open(pid).ok();
-    // An open proc file is bound to this task, never a subsequently reused PID.
-    let mut counters = File::open(format!("/proc/{}/io", pid)).ok();
-    let start = Instant::now();
-    let live_extract = mode == Mode::Extract && worker.is_none();
-    let mut speed = if live_extract {
-        SpeedWindow {
-            samples: VecDeque::new(),
-        }
-    } else {
-        SpeedWindow::new()
-    };
-    let mut next = REFRESH_INTERVAL;
-    let mut drawn = false;
+    let exit = crate::speedscan::command_lifecycle::ExitWait::owned(child.id());
+    monitor.attach(pid as u32);
     let rc = loop {
         let sig = PENDING.swap(0, Ordering::Relaxed);
         if sig != 0 {
@@ -465,39 +548,12 @@ pub(super) fn run(args: &[OsString]) -> i32 {
                 break 125;
             }
         }
-        let now = start.elapsed();
-        if now >= next {
-            if let Some(bytes) = counters.as_mut().and_then(|f| sample(f, mode)) {
-                let sample_rate = if live_extract {
-                    speed.extract_rate(now, bytes)
-                } else {
-                    let rate = speed.observe(now, bytes);
-                    display_sample(mode, bytes).then_some(rate)
-                };
-                if let Some((delta, seconds)) = sample_rate {
-                    let msg = match worker.as_deref() {
-                        Some(key) => {
-                            let rate = (delta as f64 / seconds.max(0.001)) as u64;
-                            format!(
-                                "\r\x1eSBWF1\t{key}\t{bytes}\t{}\t{rate};\r",
-                                total.unwrap_or(0)
-                            )
-                        }
-                        None => frame(mode, bytes, delta, seconds, total, color),
-                    };
-                    drawn |= draw(&mut tty, msg.as_bytes());
-                }
-            }
-            next = now + REFRESH_INTERVAL;
-        }
-        // Round UP: truncating the final fraction to zero spins until the next
-        // frame, an avoidable cost that grows with the refresh frequency.
-        let wait = next
-            .saturating_sub(start.elapsed())
+        let wait = monitor
+            .next_frame()
             .as_nanos()
             .div_ceil(1_000_000)
-            .min(if pidfd.is_some() { 1000 } else { 50 }) as i32;
-        if let Some(fd) = pidfd {
+            .min(if exit.fd().is_some() { 1000 } else { 50 }) as i32;
+        if let Some(fd) = exit.fd() {
             let mut p = PollFd {
                 fd,
                 events: POLLIN,
@@ -510,14 +566,6 @@ pub(super) fn run(args: &[OsString]) -> i32 {
             std::thread::sleep(Duration::from_millis(wait as u64));
         }
     };
-    if let Some(fd) = pidfd {
-        unsafe {
-            close(fd);
-        }
-    }
-    if drawn && worker.is_none() {
-        let _ = draw(&mut tty, b"\r\x1b[2K");
-    }
     rc
 }
 
@@ -527,6 +575,48 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
     fn args(s: &[&str]) -> Vec<OsString> {
         s.iter().map(OsString::from).collect()
+    }
+    #[test]
+    fn archive_overrides_do_not_leak_between_commands() {
+        let mut a = std::process::Command::new("tar");
+        let mut b = std::process::Command::new("tar");
+        a.args(["-xmpf", "-"])
+            .env("SPEEDBACKUP_TAR_PROGRESS_EXTRACT_TOTAL", "512");
+        b.args(["--exclude", "-x", "-cf", "-"])
+            .env("SPEEDBACKUP_TAR_PROGRESS_KEY", "app/user")
+            .env("SPEEDBACKUP_TAR_PROGRESS_ORIGIN", "8192")
+            .env_remove("SPEEDBACKUP_TAR_PROGRESS_EXTRACT_TOTAL");
+        assert_eq!(detect_mode(a.get_args()), Some(Mode::Extract));
+        assert_eq!(detect_mode(b.get_args()), Some(Mode::Create));
+        assert_eq!(hint(Mode::Extract, Some(&a)), Some(512));
+        assert_eq!(hint(Mode::Extract, Some(&b)), None);
+        assert_eq!(hint(Mode::Create, Some(&b)), Some(8192));
+    }
+    #[test]
+    fn inline_worker_reports_without_mixing_terminal_escape_codes() -> io::Result<()> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        let (mut read, write) = UnixStream::pair()?;
+        let mut monitor = Monitor {
+            mode: Mode::Create,
+            tty: File::from(OwnedFd::from(write)),
+            total: Some(32768),
+            worker: Some("a/b/c/d".into()),
+            color: 1,
+            speed: SpeedWindow::new(),
+            counters: None,
+            start: Instant::now(),
+            next: Duration::ZERO,
+            drawn: false,
+        };
+        monitor.attach(std::process::id());
+        assert!(monitor.next_frame() <= REFRESH_INTERVAL);
+        drop(monitor);
+        let mut row = String::new();
+        read.read_to_string(&mut row)?;
+        assert!(row.starts_with("\r\x1eSBWF1\ta/b/c/d\t"));
+        assert!(row.contains("\t32768\t") && row.ends_with(";\r"));
+        Ok(())
     }
     #[test]
     fn progress_modes_and_operands() {

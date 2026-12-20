@@ -17,18 +17,21 @@ pub(in super::super) fn overlay(kind: &str, index: usize, total: usize, pkg: &st
 }
 pub(in super::super) fn elapsed(name: &str, seconds: u64) -> String {
     let duration = crate::speedscan::process_helpers::duration_text(seconds as i64);
-    format!(
-        " {name}{}{}",
-        tr("用時:"),
-        tr(if duration.is_empty() {
-            "不到 1 秒"
-        } else {
-            &duration
-        })
-    )
+    let value = tr(if duration.is_empty() { "不到 1 秒" } else { &duration });
+    if name == "已經" {
+        format!(" {} {value} ", tr("已經用時:"))
+    } else if name.is_empty() {
+        format!("{} {value}", tr("用時:"))
+    } else {
+        format!("{name} · {} {value}", tr("用時:"))
+    }
+}
+pub(in super::super) fn progress_text(template: String, pct: &str, bar: &str) -> String {
+    template.replace("{0}", pct).replace("{1}", bar).trim_end().to_owned()
 }
 pub(in super::super) fn total_time(name: &str) -> String {
-    elapsed(&tr(name), crate::native_ui::operation_seconds(None))
+    let seconds = crate::native_ui::operation_seconds(None);
+    if name == "已經" { elapsed(name, seconds) } else { elapsed(&tr(name), seconds) }
 }
 pub(super) fn finished(name: &str, total: usize, info: bool) {
     let label = total_time(name);
@@ -91,7 +94,7 @@ pub(super) fn size(path: &Path, previous: u64) -> Result {
         &format!("{}\n {root}", tr("備份資料夾路徑↓↓↓")),
         log,
     )?;
-    ui_raw("", &format!("{}{total}", tr("備份資料夾總體大小")))?;
+    ui_raw("", &format!("{} {total}", tr("備份資料夾總體大小")))?;
     ui_raw("", &tr(delta))
 }
 pub(super) fn item_begin(index: usize, total: usize, pkg: &str, label: &str) -> Result {
@@ -123,7 +126,7 @@ pub(super) fn item_end(
     usb: bool,
 ) -> Result {
     let _ = plain(&elapsed(
-        &format!("{label}{}{}", if media { "" } else { " " }, tr("備份")),
+        &format!("{label} {}", tr("備份")),
         start.elapsed().as_secs(),
     ));
     if env("LOCAL_POOL_JOB_DIR").is_empty() {
@@ -145,7 +148,7 @@ pub(super) fn item_end(
         };
         ui_raw(
             if media { "2" } else { "3" },
-            &format!("{}{pct}% {bar}{suffix}", tr("完成")),
+            &format!("{}{suffix}", progress_text(tr("完成{0}% {1}"), pct, bar)),
         )?;
         if notify {
             let title = tr(if media {

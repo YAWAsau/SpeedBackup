@@ -136,8 +136,7 @@ mod freezer_transaction;
 pub(crate) use freezer_transaction::operation_result as read_result;
 #[path = "guard_lifecycle.rs"]
 mod guard_lifecycle;
-#[path = "guard_policy.rs"]
-mod guard_policy;
+use crate::guard_policy;
 use freezer_transaction::{operation_result, Start};
 fn record(out: &Path, op: &str, state: &str) -> Result<Vec<String>> {
     operation_result(&read(out)?, op, state)
@@ -373,9 +372,9 @@ fn acquire(
     }
     if !acquired {
         if release(j, key, token, pkg, entry, "start-failure").is_err() {
-            return fail("網路阻斷啟動失敗，保留復原記錄").map(|_| None);
+            return fail_raw(&format!("{pkg} · {}", tr("網路阻斷啟動失敗，保留復原記錄"))).map(|_| None);
         }
-        return fail("網路阻斷啟動失敗，已復原").map(|_| None);
+        return fail_raw(&format!("{pkg} · {}", tr("網路阻斷啟動失敗，已復原"))).map(|_| None);
     }
     Ok(Some(token.clone()))
 }
@@ -952,9 +951,13 @@ impl Drop for PayloadObserver<'_> {
 fn freezer_call(cmd: &str, params: &[&str]) -> Result<(u8, String)> {
     let socket = std::env::var("SB_ROOT_SOCKET").map_err(io::Error::other)?;
     let args = params.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let reply = root::Client { socket: &socket }
-        .args("hiddenapi", cmd, &args)
-        .map_err(|_| invalid())?;
+    let client = root::Client { socket: &socket };
+    let reply = if matches!(cmd, "cgroupFreezeStart" | "cgroupFreezeStop") {
+        client.scope_args(cmd, &args)
+    } else {
+        client.args("hiddenapi", cmd, &args)
+    }
+    .map_err(|_| invalid())?;
     Ok((
         reply.code,
         String::from_utf8(reply.body).map_err(io::Error::other)?,
@@ -996,6 +999,8 @@ fn freezer_log(raw: &str, stage: &str) {
         [
             "CGROUP_FREEZER_SUMMARY",
             "CGROUP_FREEZE_START_OK",
+            "CGROUP_FREEZE_START_DONE ok=false",
+            "CGROUP_FREEZE_STOP_DONE ok=false",
             "CGROUP_FREEZE_STOP_OK",
             "CGROUP_FREEZE_NATIVE_HELPER_SCAN",
             "CGROUP_FREEZE_DAEMON_ENSURE",
@@ -1369,6 +1374,13 @@ fn release(j: &Session, key: &str, token: &str, pkg: &str, entry: &str, reason: 
     }
     prune(j, &j.tmp.join(key), &BTreeSet::from([token]))
 }
+pub(super) fn before_appstate(j: &Session) -> Result {
+    // Payload writers have finished. Keep freezer and observer ownership until
+    // after AppState. Its netpolicy reader must never see our transient bit.
+    if !j.tmp.join(NET).try_exists()? { return Ok(()); }
+    j.isolated("restore-net", |job| release_all(job, "net", "before-appstate"))
+}
+
 fn release_all(j: &Session, kind: &str, reason: &str) -> Result {
     let (key, title, tag) = match kind {
         "observer" => (OBS, "ProcessObserver", "process_observer_stop_all"),
@@ -2109,7 +2121,7 @@ fn socket_identity(socket: &str) -> Option<(u64, u64)> {
     let m = fs::symlink_metadata(socket)
         .optional_at("guard.socket.stat", Path::new(socket))
         .ok()?;
-    m.file_type().is_socket().then_some((m.dev(), m.ino()))
+    (m.file_type().is_socket() && m.uid() == 0).then_some((m.dev(), m.ino()))
 }
 fn sweep_daemon(socket: &str) -> Result {
     crate::eventwait::stream_wait::sweep_freezer(
@@ -2148,19 +2160,57 @@ fn preflight_freezer(j: &Session, socket: &str, force: bool) -> Result {
     Ok(())
 }
 pub(super) fn restore_prewarm(job: &Session) -> Result {
-    daemon(
+    let started = std::time::Instant::now();
+    let result = daemon(
         job,
         "restore-batch",
         startup::guard_socket()?,
         &env_value("SPEEDBACKUP_CGROUP_FREEZER_CAP_RETRY_MAX"),
         true,
-    )
+    );
+    let _ = log(&format!("RESTORE_FREEZER_PREWARM ok={} elapsedUs={}", result.is_ok(), started.elapsed().as_micros()));
+    result
+}
+fn warm_binding(row: &str, before: Option<(u64, u64)>, after: Option<(u64, u64)>) -> bool {
+    let Some(id) = before else { return false };
+    after == Some(id) && member(row, "viaDaemon") == Some("true")
+        && member(row, "persistent") == Some("true") && member(row, "pinned") == Some("true")
+        && member(row, "boundDev").and_then(|v| v.parse().ok()) == Some(id.0)
+        && member(row, "boundIno").and_then(|v| v.parse().ok()) == Some(id.1)
+}
+#[test]
+fn warm_binding_requires_same_inode_and_unique_proof() {
+    let row = "viaDaemon=true persistent=true pinned=true boundDev=7 boundIno=23";
+    let id = Some((7,23));
+    assert!(warm_binding(row, id, id));
+    assert!(!warm_binding(row, id, Some((7,24))));
+    assert!(!warm_binding(row, None, None));
+    assert!(!warm_binding(row, Some((8,23)), Some((8,23))));
+    assert!(!warm_binding(&format!("{row} boundIno=23"), id, id));
+    assert!(!warm_binding("viaDaemon=true", id, id));
+}
+#[test]
+#[ignore = "isolated Android prewarm fixture"]
+fn warm_existing_android() {
+    let dir = std::env::current_dir().unwrap();
+    assert!(dir.starts_with("/data/local/tmp") && dir.file_name().unwrap().as_encoded_bytes().starts_with(b".run_sbh"));
+    let sock = dir.join("cg.sock");
+    let socket = sock.to_str().unwrap();
+    let initial = socket_identity(socket);
+    assert!(initial.is_some());
+    for reason in ["backup-batch", "restore-batch"] {
+        let out = dir.join("test-ensure");
+        assert_eq!(root::hidden("cgroupFreezeDaemonEnsure", &[reason], &out).unwrap(), 0);
+        assert!(record(&out, "cgroup-daemon-ensure", "ok").is_ok());
+        let raw = std::fs::read_to_string(&out).unwrap();
+        assert!(raw.lines().any(|l| l.starts_with("CGFREEZER_DAEMON_CAPS ")));
+        let row = raw.lines().find(|l| l.starts_with("CGROUP_FREEZE_DAEMON_ENSURE ok=true ")).unwrap();
+        assert!(warm_binding(row, initial, socket_identity(socket)), "{row}");
+    }
 }
 fn daemon(j: &Session, reason: &str, socket: &str, max: &str, _native: bool) -> Result {
-    let mut existing = reason == "backup-batch"
-        && fs::symlink_metadata(socket)
-            .optional_at("guard.socket.stat", Path::new(socket))
-            .is_ok_and(|m| m.file_type().is_socket());
+    let before = (reason == "backup-batch").then(|| socket_identity(socket)).flatten();
+    let mut existing = before.is_some();
     if !existing {
         preflight_freezer(j, socket, false)?;
     }
@@ -2177,9 +2227,10 @@ fn daemon(j: &Session, reason: &str, socket: &str, max: &str, _native: bool) -> 
                 || !raw.lines().any(|l| l.starts_with("CGFREEZER_DAEMON_CAPS "))
                 || !raw.lines().any(|l| {
                     l.starts_with("CGROUP_FREEZE_DAEMON_ENSURE ok=true ")
-                        && format!("{l} ").contains(&format!(
-                            " socket={socket} helloBefore=true started=false viaDaemon=true "
-                        ))
+                        && (warm_binding(l, before, socket_identity(socket))
+                            || format!("{l} ").contains(&format!(
+                                " socket={socket} helloBefore=true started=false viaDaemon=true "
+                            )))
                 })
             {
                 preflight_freezer(j, socket, false)?;
@@ -2502,6 +2553,12 @@ fn shutdown(j: &Session, reason: &str, socket: &str) -> Result {
 
 // Decisions here are consumed by both the launcher and task controllers.
 // A failed live-state query must never count as evidence that a package is gone.
+#[test]
+fn member_rejects_repeated_fields() {
+    assert_eq!(member("boundIno=23", "boundIno"), Some("23"));
+    assert_eq!(member("boundIno=23 boundIno=23", "boundIno"), None);
+    assert_eq!(member("boundIno=23 other=1 boundIno=24", "boundIno"), None);
+}
 fn member<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let mut fields = line
         .split_ascii_whitespace()
@@ -2922,6 +2979,12 @@ enum ProviderProfile {
 }
 
 impl ProviderProfile {
+    fn freeze_requested(self, scoped: bool, escalate: bool, previous: bool) -> bool {
+        scoped || (self == Self::Guard && !previous && escalate)
+    }
+    fn guarded_unknown(self, scoped: bool) -> bool {
+        self == Self::Unknown && scoped
+    }
     fn needs_quiet_exit(self, previous: bool) -> bool {
         self == Self::Unknown || (!previous && self == Self::Guard)
     }
@@ -3023,10 +3086,36 @@ impl Package<'_> {
 }
 
 #[test]
+fn provider_rpc_failure_keeps_scoped_freeze_and_denies_escalation() {
+    let missing = std::env::temp_dir().join(format!("missing-root-{}.sock", std::process::id()));
+    let app = Package {
+        client: root::Client { socket: missing.to_str().unwrap() },
+        user: "0",
+        name: "org.speedbackup.testvone",
+        verify: "",
+    };
+    let profile = app.provider_profile();
+    assert_eq!(profile, ProviderProfile::Unknown);
+    assert!(profile.guarded_unknown(true));
+    assert!(!profile.guarded_unknown(false));
+    assert!(!ProviderProfile::Ordinary.guarded_unknown(true));
+    for previous in [true, false] {
+        assert!(profile.needs_quiet_exit(previous));
+        assert!(profile.freeze_requested(true, false, previous));
+        assert!(!profile.freeze_requested(false, true, previous));
+    }
+}
+
+#[test]
 fn provider_facts_are_user_and_package_bound() {
     use ProviderProfile::*;
     for previous in [false, true] {
         assert!(Unknown.needs_quiet_exit(previous));
+        for escalate in [false, true] {
+            assert!(Unknown.freeze_requested(true, escalate, previous));
+            assert!(!Unknown.freeze_requested(false, escalate, previous));
+            assert_eq!(Guard.freeze_requested(false, escalate, previous), !previous && escalate);
+        }
         assert_eq!(Guard.needs_quiet_exit(previous), !previous);
         assert!(!Ordinary.needs_quiet_exit(previous));
         assert!(!Protected.needs_quiet_exit(previous));
@@ -3109,7 +3198,8 @@ impl<'a> RestoreGuard<'a> {
                     "RESTORE_PROVIDER_UNKNOWN pkg={pkg} user={user} action=verify_exit"
                 ));
             }
-            owner.provider_respawn = profile == ProviderProfile::Guard;
+            owner.provider_respawn = profile == ProviderProfile::Guard
+                || profile.guarded_unknown(has("global") || has("scope"));
         }
         let provider_race = profile.needs_quiet_exit(previous);
         let trimmed = direct
@@ -3148,15 +3238,29 @@ impl<'a> RestoreGuard<'a> {
                 // then arm it immediately, before waiting for stable absence.
                 check(app.force_stop())?;
             }
-            if profile != ProviderProfile::Unknown
-                && (has("global") || has("scope") || (provider_race && has("escalate")))
-            {
+            let scoped = has("global") || has("scope");
+            if profile.guarded_unknown(scoped) {
+                // A frozen process may not consume SIGKILL until thawed on v1.
+                // Stop before arming the respawn scope, then verify absence
+                // under the acquired lease. Never grant trim or disable here.
+                let socket = env_value("SB_ROOT_SOCKET");
+                let app = owner.app(&socket, &user, "1200");
+                if app.live() != Some((false, false)) {
+                    check(app.force_stop())?;
+                }
+            }
+            if profile.freeze_requested(scoped, has("escalate"), previous) {
                 if let Err(e) = owner.freeze(false, has("fast")) {
                     log(&format!(
                         "RESTORE_FREEZE_UNAVAILABLE pkg={pkg} kind={:?}",
                         e.kind()
                     ))?;
                     check(restore_token(&optional(&j.tmp.join(CG))?, pkg)?.is_none())?;
+                    let _ = ui_raw("2", &format!("{pkg} · {}", tr("凍結守衛不可用，尚未確認資料靜止")));
+                }
+                if profile == ProviderProfile::Unknown && !owner.frozen() {
+                    let _ = log(&format!("RESTORE_PROVIDER_UNSAFE pkg={pkg} reason=unknown_without_lease action=retry"));
+                    return Err(io::Error::other("無法確認內容提供者狀態及凍結保護，請重試還原"));
                 }
             }
             let watch = || -> Result<bool> {
@@ -3360,6 +3464,16 @@ pub(super) fn has_restore_token(pkg: &str) -> Result<bool> {
     check(run.is_absolute())?;
     Ok(restore_token(&optional(&run.join(CG))?, pkg)?.is_some())
 }
+pub(super) fn promote_writer(user: &str, pkg: &str, uid: &str, token: &str) -> Result<String> {
+    check(user == startup::user()? && user == root::current_user() && !self_package(pkg)?
+        && !guard_policy::critical(pkg) && !guard_policy::never(pkg)
+        && !guard_policy::home_or_ime(pkg))?;
+    let run = PathBuf::from(env_value("SPEEDBACKUP_RUN_TMPDIR"));
+    check(run.is_absolute() && restore_token(&optional(&run.join(CG))?, pkg)?.as_deref() == Some(token))?;
+    check(uid.parse::<u32>().is_ok_and(|n| (n / 100000).to_string() == user))?;
+    Ok(startup::guard_socket()?.to_owned())
+}
+
 pub(super) enum WriterPolicy {
     Normal,
     Frozen(String),
@@ -3394,6 +3508,14 @@ pub(super) fn writer_policy(
     };
     let roles = Roles::load(&j, true)?;
     if !guard_policy::frozen_writer(pkg, &roles.home, &roles.ime) {
+        // Following payloads must renew an already promoted writer. The
+        // journal selects the strict path; it cannot authorize a write.
+        if optional(&tmp.join(".restore_frozen_uid_dirty"))?.split_once('\t')
+            .is_some_and(|(p, _)| p == pkg)
+        {
+            check(has_restore_token(pkg)?)?;
+            return Ok(WriterPolicy::Frozen(startup::guard_socket()?.to_owned()));
+        }
         return Ok(WriterPolicy::Normal);
     }
     let socket = startup::guard_socket()?;

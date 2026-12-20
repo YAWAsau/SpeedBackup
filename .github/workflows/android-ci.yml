@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   source-checks:
-    name: Source, shell syntax and runtime SHA
+    name: Source, Gradle wrappers and runtime SHA
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -28,14 +28,12 @@ jobs:
           python-version: '3.13'
       - name: Verify bundled upstream sources
         run: python -X utf8 restore_upstream.py --check
-      - name: Install mksh
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y mksh
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '21'
       - name: Check source and committed tools
-        run: python ci/check_repository.py check --shells
+        run: python ci/check_repository.py check --gradle-wrappers
       - name: Check restore inventory failure boundaries
         run: python ci/test_restore_inventory.py
       - name: Check shared OpenCC profiles
@@ -79,7 +77,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-windows-jdk21-${{ hashFiles('dex/**/*.gradle.kts', 'dex/**/*.toml', 'dex/**/gradle-wrapper.properties') }}
+          key: gradle-windows-jdk21-${{ hashFiles('dex/**/*.gradle.kts', 'dex/**/*.toml', 'dex/**/gradle-wrapper.properties', 'webview/**/*.gradle.kts', 'webview/**/*.toml', 'webview/**/gradle-wrapper.properties') }}
           restore-keys: gradle-windows-jdk21-
       - name: Build and package checked Android artifacts
         run: |

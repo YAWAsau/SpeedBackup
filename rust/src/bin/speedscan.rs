@@ -33,12 +33,15 @@ pub(crate) use debug_archive::session_log;
 mod backup_helpers;
 #[path = "../ui/opencc.rs"]
 pub(crate) mod opencc;
+#[path = "../ui/i18n_table.rs"]
+pub(crate) mod i18n_table;
 #[path = "../runtime/process_helpers.rs"]
-mod process_helpers;
+pub(crate) mod process_helpers;
 #[path = "../remote/remote_helpers.rs"]
 pub(crate) mod remote_helpers;
 #[path = "../remote/remote_ops.rs"]
 mod remote_ops;
+pub(crate) use remote_ops::read_result as guard_result;
 #[path = "../storage/restore_helpers.rs"]
 mod restore_helpers;
 #[path = "../runtime/run_scope.rs"]
@@ -8745,6 +8748,8 @@ fn appstate_compact_object_values(obj_raw: &str, kind: &str) -> String {
 
 #[derive(Clone, Debug)]
 struct AppStateMatchCanon {
+    policies: [Option<String>; 2],
+    signer: Option<String>,
     profile_no_ssaid: String,
     ssaid: String,
 }
@@ -8800,7 +8805,27 @@ fn appstate_compact_profile(s: &str) -> Option<AppStateMatchCanon> {
     Some(AppStateMatchCanon {
         profile_no_ssaid,
         ssaid: appstate_ssaid_for_match(s),
+        signer: json_direct_raw(s, "installDiagnostics")
+            .and_then(|d| json_direct_raw(&d, "signingSha256"))
+            .filter(|v| v != "null" && v != "\"null\""),
+        policies: ["meteredBackgroundPolicy", "bindAppWidget"]
+            .map(|key| json_direct_raw(s, key).filter(|v| v.trim() != "null")),
     })
+}
+
+fn appstate_policy_match(old: &[Option<String>; 2], current: &[Option<String>; 2]) -> bool {
+    current.iter().zip(old).all(|(now, saved)| now.is_none() || now == saved)
+}
+
+#[test]
+fn policy_fastskip_preserves_unknown_and_detects_changes() {
+    let empty = [None, None];
+    let known = [Some("allow".into()), Some("false".into())];
+    assert!(appstate_policy_match(&known, &empty));
+    assert!(appstate_policy_match(&known, &known));
+    assert!(!appstate_policy_match(&empty, &known));
+    assert!(!appstate_policy_match(&known, &[None, Some("true".into())]));
+    assert!(!appstate_policy_match(&known, &[Some("reject".into()), None]));
 }
 
 fn appstate_ssaid_match_for_fastskip(old_ssaid: &str, cur_ssaid: &str) -> bool {
@@ -10641,6 +10666,8 @@ fn cmd_appstate_match_map(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
                         }
                         !oldc.profile_no_ssaid.is_empty()
                             && oldc.profile_no_ssaid == curc.profile_no_ssaid
+                            && (curc.signer.is_none() || curc.signer == oldc.signer)
+                            && appstate_policy_match(&oldc.policies, &curc.policies)
                             && ssaid_ok
                     }
                     _ => false,
@@ -11905,6 +11932,7 @@ pub(crate) fn run() {
         }
         Some("appearance-import") => applist_web::import_appearance(&args[2..]),
         Some("language-reload") => applist_web::language_reload(&args[2..]),
+        Some("appstate-labels") => crate::appstate_labels::run(&args[2..]),
         Some("opencc") => opencc::run_cli(&args[2..]),
         Some("menu-web") => applist_web::menu(&args[2..]),
         Some("speedtest-web") => applist_web::speedtest(&args[2..]),
@@ -11977,8 +12005,9 @@ pub(crate) fn run() {
                 3
             }
         },
-        Some(cmd) if shell_helpers::handles(cmd) => shell_helpers::run(&args[1..]),
+        Some(cmd) if shell_helpers::handles_command(cmd) => shell_helpers::run_command(cmd, &args[2..]),
         Some("guard-pause") => crate::cgfreezer::guard_pause::run(&args[2..]),
+        Some("guard-host" | "guard-init" | "guard-prewarm") => crate::cgfreezer::coordinator::boot(&args[1..]),
         Some("guard-quiesce") => remote_ops::quiesce(&args[2..]),
         Some("telephony-dex") => remote_ops::telephony(&args[2..]),
         Some("remote-ops") => remote_ops::run(&args[2..]),

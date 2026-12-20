@@ -46,6 +46,12 @@ pub(super) fn flush(job: &Session) -> Result {
         return Ok(());
     }
     startup::start(job.tmp)?;
+    if let Err(e) = guard::before_appstate(job) {
+        // The overlap guard will reject only affected policy items. Keep
+        // unrelated state eligible and let normal finalization retry cleanup.
+        log(&format!("RESTORE_NET_RELEASE_PENDING kind={:?}", e.kind()))?;
+        operation_problem("restore_network_release_pending")?;
+    }
     appstate_run::flush(job, &env("APPSTATE_RESTORE_CHUNK_SIZE"))
 }
 
@@ -237,11 +243,7 @@ fn execute(
     let stream = mode == "1";
     let mut media_run = MediaRun::default();
     let started = Instant::now();
-    let screen = backup::runtime::Screen::start(
-        job.tmp,
-        backup::switch(&env("setDisplayPowerMode"), false)?,
-        false,
-    );
+    let screen = backup::runtime::Screen::start(job.tmp, false, "restore");
     let deferred = timeline_session::Batch::begin()?;
     let result = (|| -> Result {
         let count = count.parse::<usize>().map_err(io::Error::other)?;

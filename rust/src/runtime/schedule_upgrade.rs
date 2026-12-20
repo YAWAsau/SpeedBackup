@@ -3,6 +3,15 @@ use super::*;
 use speedbackup_native_rs::{pidfd_open, poll, syscall, PollFd, POLLIN, SIGTERM};
 use std::os::unix::fs::MetadataExt;
 
+// Older launchers passed the full deployed path. Match the complete vector
+// in either format; the lock, executable link, pidfd and UID checks still apply.
+fn listener_args(raw: &[u8], deployed: &Path) -> bool {
+    let Some(first) = raw.strip_suffix(b"\0speedscan\0schedule\0listen\0") else {
+        return false;
+    };
+    first == b"speednative" || first == deployed.as_os_str().as_encoded_bytes()
+}
+
 fn lock_owner(locks: &str, dev: u64, ino: u64) -> Option<i32> {
     let major = (dev >> 8) & 0xfff;
     let minor = (dev & 255) | ((dev >> 12) & 0xffffff00);
@@ -87,7 +96,7 @@ pub(super) fn replace_idle(base: &Path) -> io::Result<()> {
         PathBuf::from(format!("{expected} (deleted)")),
     ]
     .contains(&target)
-        || args != format!("{expected}\0speedscan\0schedule\0listen\0").as_bytes()
+        || !listener_args(&args, &deployed)
         || fs::metadata(format!("/proc/{pid}"))?.uid() != 0
     {
         return Err(io::Error::other("schedule listener identity mismatch"));
@@ -120,6 +129,26 @@ pub(super) fn replace_idle(base: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn listener_requires_exact_new_or_legacy_arguments() {
+        let path = Path::new("/trusted/tools/speednative");
+        let short = b"speednative\0speedscan\0schedule\0listen\0";
+        assert!(listener_args(short, path));
+        assert!(listener_args(
+            b"/trusted/tools/speednative\0speedscan\0schedule\0listen\0",
+            path
+        ));
+        for bad in [
+            &b"/other/speednative\0speedscan\0schedule\0listen\0"[..],
+            b"speednative\0speedscan\0schedule\0ensure\0",
+            b"speednative\0speedscan\0schedule\0listen\0extra\0",
+            b"speednative\0speedscan\0schedule\0listen\0\0",
+            &short[..short.len() - 1],
+        ] {
+            assert!(!listener_args(bad, path));
+        }
+    }
+
     #[test]
     fn owner_is_exact() {
         let locks="1: FLOCK  ADVISORY  WRITE 21672 fe:31:327490 0 EOF\n2: -> FLOCK ADVISORY WRITE 321 fe:31:327490 0 EOF";

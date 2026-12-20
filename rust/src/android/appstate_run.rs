@@ -1,8 +1,10 @@
-//! AppState run controller. Dex owns per-package reconciliation and receipts.
+//! AppState run controller. Dex supplies per-attempt receipts; Rust validates and reduces them.
 //! Each attempt has immutable input/output names, including single-app retries.
 use super::super::super::{profile, shell_helpers};
 use super::*;
 use crate::unixsock::root_daemon_client::application;
+#[path = "clean_batch.rs"]
+mod clean_batch;
 const QUEUE: &str = ".batch_appstate_ndjson";
 fn save(path: &Path, data: impl AsRef<[u8]>) -> Result {
     publish_file::publish_bytes_guarded(data.as_ref(), path, Some(0o600), true, &mut || Ok(()))
@@ -404,15 +406,11 @@ fn apply_queue(j: &Session, queue: &Path, dir: &Path, size: &str, debug_enabled:
         )?;
     }
     let request = dir.join("request");
-    save(&request, batch.request)?;
-    if application(
-        "appstateRunResults",
-        text(&request)?,
-        text(&dir.join("final.receipt"))?,
-        text(&dir.join("final"))?,
-    )?
-    .0 != 0
-    {
+    save(&request, &batch.request)?;
+    let target_user = crate::unixsock::root_daemon_client::current_user()
+        .parse::<u64>()
+        .map_err(|_| invalid())?;
+    if clean_batch::reduce(dir, &batch.request, &rows, target_user).is_err() {
         return fail("AppState整輪摘要產生失敗，未將缺失結果視為成功");
     }
     let restore = dir.join("final.restore");
@@ -611,14 +609,14 @@ fn describe(row: [&str; 8], labels: &Labels) -> Result<String> {
 fn diff(j: &Session, old: &str, new: &str, human: &str) -> Result {
     diff_text(j, &read(Path::new(old))?, &read(Path::new(new))?, human)
 }
-pub(super) fn diff_text(j: &Session, old: &str, new: &str, human: &str) -> Result {
+pub(super) fn diff_text(_j: &Session, old: &str, new: &str, human: &str) -> Result {
     let raw = profile::diff_records(old, new).map_err(io::Error::other)?;
     if raw.is_empty() {
         return Ok(());
     }
     let mut rows = Vec::new();
-    let mut requests = String::new();
-    let mut seen = BTreeSet::new();
+    let mut labels = Labels::new();
+    let hans = crate::appstate_labels::simplified();
     for line in &raw {
         let row: [&str; 8] = line
             .split('\t')
@@ -628,8 +626,10 @@ pub(super) fn diff_text(j: &Session, old: &str, new: &str, human: &str) -> Resul
         rows.push(row);
         let [kind, key, a, b, c, d, _, _] = row;
         let mut ask = |typ: &str, v: &str| {
-            if !v.is_empty() && seen.insert(format!("{typ}\t{v}")) {
-                requests.push_str(&format!("{typ}\t{v}\n"))
+            if !v.is_empty() {
+                labels
+                    .entry((typ.to_owned(), v.to_owned()))
+                    .or_insert_with(|| crate::appstate_labels::label(typ, v, hans));
             }
         };
         match kind {
@@ -652,25 +652,6 @@ pub(super) fn diff_text(j: &Session, old: &str, new: &str, human: &str) -> Resul
             _ => (),
         }
     }
-    let mut labels = Labels::new();
-    if !requests.is_empty() {
-        let input = j.root.join("localize.in");
-        let output = j.root.join("localize.out");
-        save(&input, requests)?;
-        if application("localizebatch", text(&input)?, text(&output)?, "")?.0 == 0
-            && present(&output)
-        {
-            for line in read(&output)?.lines() {
-                if let [kind, key, value] = line.split('\t').collect::<Vec<_>>().as_slice() {
-                    if !key.is_empty() && !value.is_empty() && clean(value) {
-                        labels
-                            .entry((kind.to_string(), key.to_string()))
-                            .or_insert_with(|| value.to_string());
-                    }
-                }
-            }
-        }
-    }
     ui("2", &format!("AppState狀態變更 {} 項", rows.len()))?;
     for row in rows {
         ui(
@@ -691,6 +672,7 @@ pub(super) fn diff_text(j: &Session, old: &str, new: &str, human: &str) -> Resul
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod diff_tests {
     use super::*;

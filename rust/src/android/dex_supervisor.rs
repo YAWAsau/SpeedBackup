@@ -238,8 +238,8 @@ pub(super) fn output(path: &Path, append: bool) -> io::Result<File> {
     Ok(f)
 }
 
-pub(super) fn spawn(command: Command, out: File, err: File) -> io::Result<Child> {
-    spawn_input(command, out, err, Stdio::null())
+pub(super) fn spawn(command: Command, out: File, err: File, owner: &str) -> io::Result<Child> {
+    spawn_input(command, out, err, speedbackup_native_rs::daemon_owner_input(owner))
 }
 fn spawn_input(mut command: Command, out: File, err: File, input: Stdio) -> io::Result<Child> {
     command.stdin(input).stdout(out).stderr(err);
@@ -300,7 +300,8 @@ pub(super) fn remove(p: &Path) -> io::Result<()> {
         other => other,
     }
 }
-const SUPERVISOR: &str = "com.xayah.dex.DaemonSupervisorUtil";
+#[path = "../runtime/daemon_watch.rs"]
+mod daemon_watch;
 
 pub(super) struct Watch<'a> {
     pub dir: &'a Path,
@@ -318,9 +319,9 @@ impl Watch<'_> {
         }
     }
     fn matches(&self, data: &[u8]) -> bool {
-        ["supervise", "supervise-pending"].iter().any(|&mode| {
+        ["supervise-pending"].iter().any(|&mode| {
             let args = [
-                SUPERVISOR,
+                "dex-watch",
                 mode,
                 self.tag,
                 self.pid_file,
@@ -348,7 +349,7 @@ impl Watch<'_> {
         configure: impl FnOnce(&mut Command),
         budget: Duration,
     ) -> io::Result<Option<u32>> {
-        let class = self.class()?;
+        self.class()?;
         if !self.dir.is_absolute() || !self.owner.parse::<u32>().is_ok_and(|v| v > 1) {
             return Err(io::Error::other("invalid supervisor scope"));
         }
@@ -392,27 +393,26 @@ impl Watch<'_> {
         if !start {
             return Ok(None);
         }
-        let app = env("DEX_APP_PROCESS_BIN", "/system/bin/app_process");
-        let base = env("DEX_APP_PROCESS_BASE", "/system/bin");
-        let mut command = Command::new(&app);
-        command.args([
-            base.as_str(),
-            SUPERVISOR,
-            "supervise-pending",
-            self.tag,
-            self.pid_file,
-            self.socket,
-            self.owner,
-            "1500",
-            "--",
-            app.as_str(),
-            base.as_str(),
-            class,
-            "daemonunix",
-            self.socket,
-            "1800",
-            self.owner,
-        ]);
+        let owner_tick = birth(
+            self.owner
+                .parse()
+                .map_err(|_| io::ErrorKind::InvalidInput)?,
+        )
+        .ok_or_else(|| io::Error::other("owner exited"))?;
+        let mut command = crate::multicall::native_command(std::env::current_exe()?);
+        command
+            .args([
+                "unixsock",
+                "dex-watch",
+                "supervise-pending",
+                self.tag,
+                self.pid_file,
+                self.socket,
+                self.owner,
+                "1500",
+                "--",
+            ])
+            .arg(owner_tick.to_string());
         configure(&mut command);
         let mut child = spawn_input(
             command,
@@ -447,6 +447,13 @@ impl Watch<'_> {
     }
 }
 pub(super) fn run(args: &[String]) -> i32 {
+    if args.first().is_some_and(|v| v == "supervise-pending") {
+        return if daemon_watch::run(args).is_ok() {
+            0
+        } else {
+            2
+        };
+    }
     let [op, dir, tag, pid_file, socket, owner] = args else {
         return 2;
     };
@@ -488,7 +495,8 @@ fn watchdog_scope() {
         socket: "/a/s",
         owner: "523",
     };
-    let cmd="app_process\0com.xayah.dex.DaemonSupervisorUtil\0supervise\0rootdex\0/a/p\0/a/s\0523\01500\0--\0";
+    let cmd =
+        "speednative\0unixsock\0dex-watch\0supervise-pending\0rootdex\0/a/p\0/a/s\0523\01500\0--\0";
     assert!(w.matches(cmd.as_bytes()));
     for bad in [
         cmd.replace("523", "52"),

@@ -202,49 +202,20 @@ public final class TimelineUtil {
             need(p.exitValue()==0,"service_restart_failed");
         }
     }
-    private static void saveBaseline(File work,int uid) throws Exception {
-        File root=new File("/sys/fs/cgroup/apps/uid_"+uid);
-        need(read(new File(root,"cgroup.freeze")).equals("0"),"uid_scope_already_frozen");
-        JSONArray list=new JSONArray(); File[] dirs=root.listFiles(); need(dirs!=null,"uid_scope_unavailable");
-        for(File dir:dirs) {
-            if(!dir.getName().matches("pid_[0-9]+")) continue;
-            int pid=Integer.parseInt(dir.getName().substring(4)); String start=identity(pid);
-            if(start.isEmpty()) continue;
-            File path=new File(dir,"cgroup.freeze"); String value=read(path);
-            need(value.equals("0")||value.equals("1"),"pid_freeze_state_invalid");
-            list.put(new JSONObject().put("pid",pid).put("start",start).put("path",path.getPath()).put("before",value));
-        }
-        durable(new File(work,"baseline.json"),new JSONObject().put("uid",uid).put("pids",list).toString());
-    }
-    private static void restoreBaseline(File work) throws Exception {
-        JSONObject saved=new JSONObject(read(new File(work,"baseline.json")));
-        int uid=saved.getInt("uid"); String prefix="/sys/fs/cgroup/apps/uid_"+uid+"/";
-        File root=new File(prefix+"cgroup.freeze");
-        if(root.exists()) Files.write(root.toPath(),"0\n".getBytes(StandardCharsets.US_ASCII));
-        String helper=CgroupFreezeUtil.nativeHelperPath(); need(helper!=null,"native_freezer_missing");
-        JSONArray list=saved.getJSONArray("pids");
-        for(int i=0;i<list.length();i++) {
-            JSONObject item=list.getJSONObject(i); int pid=item.getInt("pid");
-            if(!item.getString("start").equals(identity(pid))) continue;
-            String path=item.getString("path");
-            need(path.equals(prefix+"pid_"+pid+"/cgroup.freeze"),"baseline_path_invalid");
-            Process p=CgroupFreezeUtil.startPinned(new ProcessBuilder(helper,"cgfreezer","thaw-pid",Integer.toString(pid),path,item.getString("before"),"1000")
-                    .redirectOutput(new File("/dev/null")).redirectError(new File("/dev/null")));
-            if(!p.waitFor(3,TimeUnit.SECONDS)) { p.destroyForcibly(); throw new IOException("baseline_restore_timeout"); }
-            need(p.exitValue()==0,"baseline_restore_failed");
-        }
+    private static void baseline(String operation,int uid) throws IOException {
+        need("OK".equals(GuardEvents.call("timelineBaseline",operation,uid)),"timeline_baseline_failed");
     }
     private static boolean recoverAfterRelease(File work,int user) throws Exception {
         // An old frozen GMS connection can retain a read lock required by hot
         // journal recovery. Release/restart it, then use a fresh guarded session.
         restart(user);
         String token=System.getenv("SPEEDBACKUP_TIMELINE_LEASE"); boolean owned=false;
-        String helper=CgroupFreezeUtil.nativeHelperPath();
+        String helper=NativeHelperLocator.nativeHelperPath();
         need(helper!=null,"native_freezer_missing");
         File scanner=new File(helper);
         try { lease(); }
         catch(Exception staleLease) {
-            Process acquire=CgroupFreezeUtil.startPinned(new ProcessBuilder(scanner.getPath(),"speedscan","lock-acquire",GuardLifecycle.hostFiles("/.backup_lock"),Integer.toString(android.os.Process.myPid()))
+            Process acquire=NativeHelperLocator.startPinned(new ProcessBuilder(scanner.getPath(),"speedscan","lock-acquire",GuardLifecycle.hostFiles("/.backup_lock"),Integer.toString(android.os.Process.myPid()))
                     .redirectError(new File(work,"recovery-lock.log")));
             if(!acquire.waitFor(3,TimeUnit.SECONDS)) {
                 acquire.destroyForcibly().waitFor(2,TimeUnit.SECONDS);
@@ -269,7 +240,7 @@ public final class TimelineUtil {
             return recovery.exitValue()==0 && !pending(user).exists();
         } finally {
             if(owned) {
-                Process release=CgroupFreezeUtil.startPinned(new ProcessBuilder(scanner.getPath(),"speedscan","lock-release",GuardLifecycle.hostFiles("/.backup_lock"),token)
+                Process release=NativeHelperLocator.startPinned(new ProcessBuilder(scanner.getPath(),"speedscan","lock-release",GuardLifecycle.hostFiles("/.backup_lock"),token)
                         .redirectOutput(new File("/dev/null")).redirectError(new File("/dev/null")));
                 if (!release.waitFor(3,TimeUnit.SECONDS)) release.destroyForcibly().waitFor(2,TimeUnit.SECONDS);
             }
@@ -279,7 +250,7 @@ public final class TimelineUtil {
         final File work; final int user,uid; int token=-1,watcherPid=-1; String watcherIdentity="";
         Scope(File work,int user,int uid) throws Exception {
             this.work=work; this.user=user; this.uid=uid;
-            saveBaseline(work,uid);
+            baseline("save",uid);
             Files.deleteIfExists(new File(work,"released").toPath());
             Files.deleteIfExists(new File(work,"ready").toPath());
             int pid=android.os.Process.myPid();
@@ -300,16 +271,16 @@ public final class TimelineUtil {
             if(!new File(work,"ready").exists()) { Files.deleteIfExists(new File(work,"armed").toPath()); throw new IOException("watchdog_not_ready"); }
             JSONObject ready=new JSONObject(read(new File(work,"ready")));
             watcherPid=ready.getInt("pid"); watcherIdentity=ready.getString("identity");
-            try { token=CgroupFreezeUtil.startTimelineScope(user,uid); check(); }
+            try { token=Integer.parseInt(GuardEvents.call("timelineStart",user,uid,PKG)); check(); }
             catch(Exception e) { close(); throw e; }
         }
         public void check() throws Exception {
             need(!watcherIdentity.isEmpty() && watcherIdentity.equals(identity(watcherPid)) && new File(work,"armed").exists(),"timeline_guard_expired");
-            CgroupFreezeUtil.checkTimelineScope(token,user,uid);
+            need("OK".equals(GuardEvents.call("timelineCheck",token,user,uid)),"timeline_guard_expired");
         }
         public void close() throws Exception {
             if(token>=0) {
-                need(OperationResult.isOk(CgroupFreezeUtil.stop(token,user,PKG),"cgroup-stop"),"timeline_thaw_failed");
+                need(OperationResult.isOk(GuardEvents.call("stop",token,user,PKG),"cgroup-stop"),"timeline_thaw_failed");
                 token=-1;
             }
             Files.deleteIfExists(new File(work,"armed").toPath());
@@ -327,9 +298,10 @@ public final class TimelineUtil {
         if(!new File(work,"armed").exists()) return;
         if(owner.equals(identity(pid))) Os.kill(pid,OsConstants.SIGKILL);
         EventGate.until(null,pid,3000,()->owner.equals(identity(pid)));
-        // Stop this scope's native workers before replaying release state, so no
-        // in-flight helper can freeze another PID after cleanup has finished.
-        try { CgroupFreezeUtil.runNativeDaemonCommand("STOP",2500); } catch(Exception ignored) {}
+        // The worker and watchdog use different owners. Wait for complete
+        // native handoff before replaying any guarded operation.
+        need(!owner.equals(identity(pid)),"watchdog_owner_still_running");
+        GuardEvents.ensureForCurrentOwner();
         boolean rolledBack=false,needsRecovery=false;
         File marker=pending(user);
         try {
@@ -337,7 +309,7 @@ public final class TimelineUtil {
                 needsRecovery=true;
                 File rollback=new File(work,"rollback");
                 TimelineDatabase.Live live=new TimelineDatabase.Live(user,true,snapshotManifest(rollback).getString("account"),work);
-                TimelineDatabase.Barrier stillFrozen=()->need(read(new File(CgroupFreezeUtil.timelineUidRoot(live.uid),"cgroup.events")).contains("frozen 1"),"watchdog_scope_missing");
+                TimelineDatabase.Barrier stillFrozen=()->need("OK".equals(GuardEvents.call("timelineCheck",live.uid)),"watchdog_scope_missing");
                 TimelineDatabase.restore(live,rollback,rollback,binding(),stillFrozen);
                 TimelineDatabase.restoreModes(live,rollback);
                 rolledBack=true;
@@ -346,8 +318,8 @@ public final class TimelineUtil {
         } catch(Exception failure) { System.err.println("TIMELINE_WATCHDOG_RECOVERY_PENDING reason="+failure.getClass().getSimpleName()); }
         // Persistent scope replay also covers a worker dying before its token is returned.
         String result="";
-        try { result=CgroupFreezeUtil.restorePersistedPackage(user,PKG,"timeline-watchdog"); }
-        finally { restoreBaseline(work); }
+        try { result=GuardEvents.call("restorePersistedPackage",user,PKG,"timeline-watchdog"); }
+        finally { baseline("restore",Integer.parseInt(args[5])); }
         System.err.println("TIMELINE_WATCHDOG_THAW="+OperationResult.isOk(result,"cgroup-restore-package"));
         if(rolledBack && OperationResult.isOk(result,"cgroup-restore-package")) {
             restart(user); removePending(marker);

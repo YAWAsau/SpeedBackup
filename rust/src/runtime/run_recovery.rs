@@ -70,6 +70,9 @@ fn restore(mut invoke: impl FnMut(&str) -> io::Result<String>, debug: &str) -> i
                 .take(900)
                 .collect::<String>()
         );
+        if !ok {
+            eprintln!("RUN_SCOPE_CLEANUP_FAILED op={op}");
+        }
         success &= ok;
     }
     require(success)
@@ -82,11 +85,23 @@ pub(super) fn execute(root: &Path, args: &[String]) -> io::Result<()> {
     let client = Client { socket };
     let guards = (|| match mode.as_str() {
         "normal" => {
-            let data = request(&client, "runStateCleanup", std::slice::from_ref(reason))?;
-            for line in data.lines() {
-                println!("RUN_STATE_CLEANUP {line}");
+            let binder = request(&client, "runStateCleanup", std::slice::from_ref(reason));
+            // Always attempt both phases, including after a lost Binder reply.
+            let native = request(
+                &client,
+                "cgroupFreezeCleanupStale",
+                &[reason.clone(), "0".into()],
+            );
+            for body in [&binder, &native].into_iter().flatten() {
+                for line in body.lines() {
+                    println!("RUN_STATE_CLEANUP {line}");
+                }
             }
-            require(accepted(&data))
+            require(
+                accepted(&binder?)
+                    && super::super::remote_ops::read_result(&native?, "cgroup-cleanup", "ok")
+                        .is_ok(),
+            )
         }
         "rescue" => restore(
             |op| request(&client, op, &[reason.clone(), "0".into()]),
@@ -100,13 +115,12 @@ pub(super) fn execute(root: &Path, args: &[String]) -> io::Result<()> {
             crate::dex_client::protect();
             restore(
                 |op| {
+                    if op == "cgroupFreezeCleanupStale" {
+                        return crate::cgfreezer::coordinator::recover_stale();
+                    }
                     let mut command = Command::new(bin);
-                    command.arg(base).args([
-                        "com.xayah.dex.HiddenApiUtil",
-                        op,
-                        "startup-recover",
-                        "0",
-                    ]);
+                    command.arg(base);
+                    command.args(["com.xayah.dex.HiddenApiUtil", op, "startup-recover", "0"]);
                     let (code, data, complete) =
                         pm_process::capture_command(command, Duration::from_secs(120))?;
                     require(complete && code == 0)?;
@@ -124,7 +138,13 @@ pub(super) fn execute(root: &Path, args: &[String]) -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     // Recovery of an independently disabled package must survive a Dex failure.
-    guards.and(super::blocks::release_all(root))
+    let released = guards.and(super::blocks::release_all(root));
+    released?;
+    // Do not retire the run while native recovery evidence still exists.
+    let socket = root.join("cg.sock");
+    require(!crate::unixsock::scope_client::leases(
+        socket.to_str().ok_or(io::ErrorKind::InvalidInput)?,
+    )?)
 }
 #[test]
 fn all_releases_attempted_and_any_failure_retains_state() {

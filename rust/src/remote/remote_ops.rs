@@ -231,11 +231,11 @@ fn cleanup_summary(args: &[String], out: &mut (impl ReportSink + ?Sized)) -> io:
         0
     };
     let full = |n: u128| {
-        format!(
+        super::terminal_text(&format!(
             "{} ({} 位元組)",
             format_human_bytes(n as f64),
             format_commas_u128(n)
-        )
+        ))
     };
     if after > 0 || uploaded > 0 {
         let before = before.parse::<u128>().map_err(io::Error::other)?;
@@ -923,10 +923,10 @@ mod tests {
     }
 
     #[test]
-    fn catalog_requires_matching_media_index() -> io::Result<()> {
+    fn catalog_omits_unindexed_media_but_keeps_apps() -> io::Result<()> {
         let d = tmp_dir("catalog");
         let base = d.to_str().ok_or_else(invalid)?;
-        fs::write(d.join("listing"), "D Media\nD App\n")?;
+        fs::write(d.join("listing"), "D Media\nD App\nD spoof.tar\n")?;
         fs::write(d.join("media"), "A.tar.zst\nB.tar\n")?;
         fs::write(d.join("dest"), "old")?;
         let run = |keys: &str| {
@@ -938,9 +938,13 @@ mod tests {
                 &format!("{base}/dest"),
             )
         };
-        assert!(run("").is_err());
-        assert_eq!(fs::read_to_string(d.join("dest"))?, "old");
-        run("A\n")?;
+        for keys in ["", "Other\n"] {
+            assert!(run(keys)?);
+            let text = fs::read_to_string(d.join("dest"))?;
+            assert!(text.lines().any(|s| s == "App"));
+            assert!(!text.contains(".tar") && !text.lines().any(|s| s == "Media"));
+        }
+        assert!(!run("A\n")?);
         let text = fs::read_to_string(d.join("dest"))?;
         assert!(text.contains("A.tar.zst") && !text.contains("B.tar"));
         fs::remove_dir_all(d)

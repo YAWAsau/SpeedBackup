@@ -71,7 +71,7 @@ internal class NativeDiscovery(private val session:NativeSession,protocol:String
                             }
                             running=data.optBoolean("running")
                             failed=data.optString("error").isNotEmpty()
-                            if(!running)message=data.optString("error").ifEmpty{summary()}
+                            if(!running)message=data.optString("error").ifEmpty{data.optString("warning")}.ifEmpty{summary()}
                             onUpdate()
                             session.emit()
                         }
@@ -93,13 +93,35 @@ internal class NativeDiscovery(private val session:NativeSession,protocol:String
             finally{transport.close()}
         },"native-discovery-stop").apply{isDaemon=true;start()}
     }
-    fun resolve(endpoint:Endpoint,user:String,password:String,onAuthenticationRequired:(Endpoint,String)->Unit,onUnavailable:()->Unit={},reuseSaved:Boolean=false,revision:String="",onVerified:(Endpoint)->Unit){
+    // A reachability preview is never a discovery login or a save grant.
+    fun previewSaved(url:String, done:(Boolean)->Unit){
+        val api=session.api.fork()
+        targetTransport=api
+        targetId=UUID.randomUUID().toString().replace("-","")
+        resolving=true
+        val body=JSONObject().put("requestId",targetId).put("previewSaved",true)
+            .put("protocol",protocolKey(protocol)).put("url",url).toString()
+        Thread({
+            val available=try{JSONObject(api.post("discovery-target",body)).optBoolean("available")}
+                catch(_:Exception){false}finally{api.close()}
+            session.execute{
+                if(!closed&&targetTransport===api){
+                    targetTransport=null
+                    resolving=false
+                    done(available)
+                }
+            }
+        },"native-saved-preview").apply{isDaemon=true;start()}
+    }
+    var confirmPeerOffered=false; private set
+    fun resolve(endpoint:Endpoint,user:String,password:String,onAuthenticationRequired:(Endpoint,String)->Unit,onUnavailable:()->Unit={},reuseSaved:Boolean=false,revision:String="",offerTrust:Boolean=false,confirmPeer:Boolean=false,onVerified:(Endpoint)->Unit){
         if(closed||resolving)return
         credentials.clear()
+        confirmPeerOffered=false
         stop();routeConflict=null;needsRescan=false;resolving=true;message=if(endpoint.type.equals("SMB",true))"正在讀取共用資料夾並確認地址…" else "正在確認 WebDAV 完整地址…"
         val api=session.api.fork();targetTransport=api
         targetId=UUID.randomUUID().toString().replace("-","")
-        val body=JSONObject().put("requestId",targetId).put("reuseSaved",reuseSaved).put("revision",revision).put("protocol",protocolKey(endpoint.type)).put("url",endpoint.url).put("identity",endpoint.identity).put("interface",endpoint.networkInterface).put("user",user).put("password",password).toString()
+        val body=JSONObject().put("requestId",targetId).put("reuseSaved",reuseSaved).put("offerTrust",offerTrust).put("confirmPeer",confirmPeer).put("revision",revision).put("protocol",protocolKey(endpoint.type)).put("url",endpoint.url).put("identity",endpoint.identity).put("interface",endpoint.networkInterface).put("user",user).put("password",password).toString()
         session.emit()
         Thread({
             try{
@@ -114,7 +136,8 @@ internal class NativeDiscovery(private val session:NativeSession,protocol:String
                             val reason=when(result.optString("reason")){"route_changed"->"route-changed";"route_unconfirmed"->"route-unknown";"auth_failed"->"auth-failed";else->"unavailable"}
                             session.diagnostic("native-tracking:verify:${protocolKey(endpoint.type)}:$reason")
                             message=error
-                            if(result.optString("reason") in setOf("auth_failed","new"))onAuthenticationRequired(endpoint,error) else onUnavailable()
+                            confirmPeerOffered=offerTrust && result.optString("reason")=="confirm_peer"
+                            if(confirmPeerOffered||result.optString("reason") in setOf("auth_failed","new"))onAuthenticationRequired(endpoint,error) else onUnavailable()
                         }
                         else if(result.optBoolean("verified"))onVerified(if(reuseSaved)endpoint.copy(url=result.getString("url"),identity=result.getString("identity")) else endpoint)
                         else {

@@ -62,7 +62,6 @@ fn message<'a>(line: &'a str, ctx: &str) -> Option<(&'a str, String)> {
     let second = words.next().unwrap_or("");
     let event = words.next().unwrap_or("");
     let value = words.next().unwrap_or("");
-    let extra = words.next();
     let rest = || {
         line.split_once(&format!(" {event} "))
             .map_or("", |(_, tail)| tail)
@@ -76,51 +75,6 @@ fn message<'a>(line: &'a str, ctx: &str) -> Option<(&'a str, String)> {
         return Some((second, msg));
     }
     let msg = match second {
-        "INSTALL_SESSION" => match event {
-            "totalBytes" => format!("{}{value} bytes", tr("APK 總大小：")),
-            "wrote" => format!(
-                "{}{value} {}",
-                tr("已寫入 APK："),
-                extra.map(|v| format!("({v} bytes)")).unwrap_or_default()
-            ),
-            "packageFound" => {
-                tr("安裝完成，已找到套件 versionCode=")
-                    + &extra.map(String::from).unwrap_or_else(|| tr("未知"))
-            }
-            "failed" | "sourceVerifyFailed" => {
-                tr(if event == "failed" {
-                    "安裝流程失敗："
-                } else {
-                    "安裝後來源驗證呼叫失敗："
-                }) + &explain(if value.is_empty() { "UNKNOWN" } else { value })
-            }
-            "failureCode" => format!("{}{value}（{}）", tr("安裝失敗代碼："), explain(value)),
-            "failureHint" => tr("安裝失敗提示：") + &explain(rest()),
-            "warnArchiveUnreadable"
-                if value.starts_with("split_config.") && value.ends_with(".apk") =>
-            {
-                return None
-            }
-            "warnArchiveUnreadable" => tr("警告：APK 無法讀取 ") + value,
-            "warnMixedPackages" | "warnMixedVersionCodes" | "warnMixedSignatures" => {
-                let label = match event {
-                    "warnMixedPackages" => "警告：APK 組合內含多個 package（",
-                    "warnMixedVersionCodes" => "警告：APK 組合 versionCode 不一致（",
-                    _ => "警告：APK 組合簽章不一致（",
-                };
-                tr(label) + value + &tr(" 種）")
-            }
-            _ if ["sessionInfo", "SessionParams", "params"]
-                .iter()
-                .any(|p| event.starts_with(p)) =>
-            {
-                return None
-            }
-            _ => match SESSION.iter().find(|(key, _, _)| *key == event) {
-                Some((_, label, whole)) => tr(label) + if *whole { rest() } else { value },
-                None => tr("安裝 session：") + event + " " + rest(),
-            },
-        },
         "INSTALL_DIAG" => match event {
             "installer" | "installing" | "initiating" | "updateOwner" | "updateOwnerApi" => {
                 let key = if event.starts_with("updateOwner") {
@@ -352,8 +306,6 @@ fn invoke(args: &[String]) -> io::Result<i32> {
                     "restoreAppState",
                     "verifyAppState",
                     "getInstallSourceInfo",
-                    "installSessionCreate",
-                    "installSessionCommit",
                     "appOpsScopeDetail",
                 ]
                 .iter()
@@ -413,16 +365,6 @@ mod tests {
     use super::*;
     #[test]
     fn events() {
-        assert!(message(
-            "pkg INSTALL_SESSION failureCode INSTALL_FAILED_VERSION_DOWNGRADE",
-            ""
-        )
-        .is_some_and(|(p, v)| p == "pkg" && v.contains(&tr("版本降級被系統阻擋"))));
-        assert!(message(
-            "pkg INSTALL_SESSION warnArchiveUnreadable split_config.foo.apk",
-            ""
-        )
-        .is_none());
         assert!(
             message("INSTALL_METHOD com.x installer_context_ok 測試資料夾", "")
                 .is_some_and(|(_, s)| s.ends_with("測試資料夾"))
@@ -565,53 +507,4 @@ const METHODS: &[(&str, &str)] = &[
         "pm_install_create",
         "安裝方式：pm install-create split session",
     ),
-];
-const SESSION: &[(&str, &str, bool)] = &[
-    ("options", "安裝 session 參數：", true),
-    ("apkCount", "APK 檔案數：", false),
-    ("installerContext", "安裝呼叫來源 context：", false),
-    ("sessionId", "已建立安裝 session：", false),
-    ("committed", "已提交安裝 session：", false),
-    (
-        "packageNotFoundAfterWait",
-        "安裝提交後等待逾時，仍未找到套件",
-        false,
-    ),
-    ("warnNonApkFile", "警告：略過非 APK 檔案 ", false),
-    (
-        "warnUnknownOption",
-        "警告：未知 installSession 選項 ",
-        false,
-    ),
-    (
-        "warnUnknownInstallFlag",
-        "警告：系統不支援 install flag ",
-        false,
-    ),
-    (
-        "warnUnknownClearInstallFlag",
-        "警告：系統不支援清除 install flag ",
-        false,
-    ),
-    (
-        "warnInstallFlagsUnsupported",
-        "警告：此系統不支援反射設定 installFlags：",
-        false,
-    ),
-    (
-        "warnParamUnsupported",
-        "警告：此系統不支援 session 參數 ",
-        false,
-    ),
-    (
-        "warnPackageMismatch",
-        "警告：APK package 與目標套件不一致：",
-        true,
-    ),
-    ("warnArchiveCheckFailed", "警告：APK 預檢失敗：", true),
-    ("archive", "APK 預檢：", true),
-    ("installFlagAdd", "加入 install flag：", false),
-    ("installFlagClear", "清除 install flag：", false),
-    ("installFlags", "installFlags：", true),
-    ("permissionState", "權限預設狀態：", false),
 ];

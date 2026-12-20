@@ -185,7 +185,7 @@ import org.json.JSONObject
                     }
                     for (candidate in choices) {
                         val title = if (choices.size == 1) candidate.name else "${candidate.name} (${candidate.pkg})"
-                        NativeDialogButton(tr("開啟 $title"),style,ink,card,button,modifier=Modifier.fillMaxWidth(),primary=choices.size == 1) {
+                        NativeDialogButton(tr("開啟 %s").format(title),style,ink,card,button,modifier=Modifier.fillMaxWidth(),primary=choices.size == 1) {
                             val intent = SuManager.entry(context.packageManager, candidate)
                             if (intent == null || !open(intent)) candidate.pkg?.let { unavailable = unavailable + it }
                         }

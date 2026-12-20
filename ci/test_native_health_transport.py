@@ -16,6 +16,26 @@ import java.io.IOException;
 import java.util.ArrayList;
 public class HealthTransportTest {
     public static void main(String[] args) throws Exception {
+        String query="schedule-history-log?id=1797517161841-12345678-1234-1234-1234-123456789abc&filter=errors&offset=27&limit=512";
+        String origin="unix://sb-ui-"+"b".repeat(64);
+        try(var api=new NativeApi(origin+"/#"+"b".repeat(64))){
+            for(String bad:new String[]{query.replace("12345678","../etc/x"),query+"&extra=1",query.replace("errors","other"),"schedule?offset=1"}){
+                try{api.get(bad);throw new AssertionError("invalid history route");}catch(IllegalArgumentException expected){}
+                try{new com.xayah.dex.UnixHttpConnection(origin+"/api/"+bad);throw new AssertionError("invalid transport route");}catch(IOException expected){}
+            }
+            try{api.post(query,"x");throw new AssertionError("writable history");}catch(IllegalArgumentException expected){}
+            var history=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+            history.createContext("/api/schedule-history-log",exchange->{
+                boolean valid=exchange.getRequestMethod().equals("GET") && exchange.getRequestURI().toString().equals("/api/"+query)
+                    && "b".repeat(64).equals(exchange.getRequestHeaders().getFirst("X-SpeedBackup-Token"));
+                exchange.sendResponseHeaders(valid?200:400,2);
+                try(var stream=exchange.getResponseBody()){stream.write("{}".getBytes(StandardCharsets.UTF_8));}
+            });
+            history.start();
+            System.setProperty("health.test.port",Integer.toString(history.getAddress().getPort()));
+            try{if(!"{}".equals(api.get(query)))throw new AssertionError("history response");}
+            finally{history.stop(0);}
+        }
         for (boolean cancel : new boolean[]{true,false}) {
             try(var server=new java.net.ServerSocket(0,1,java.net.InetAddress.getByName("127.0.0.1"));
                 var api=new NativeApi("unix://sb-ui-"+"b".repeat(64)+"/#"+"b".repeat(64))){

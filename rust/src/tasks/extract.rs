@@ -175,6 +175,31 @@ fn external_receipts_and_media_scope() -> Result {
     Ok(())
 }
 
+fn rebound_fields(body: &[u8]) -> Option<[&str; 7]> {
+    let raw = std::str::from_utf8(body).ok()?.strip_suffix('\n')?
+        .strip_prefix("INTERNAL_CLEAR_FREEZE_REQUIRED ")?;
+    let fields: [&str; 7] = raw.split(' ').collect::<Vec<_>>().try_into().ok()?;
+    if fields[6].len() != 64 || !fields[6].bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        || fields[0].parse::<i32>().is_err() || fields[1].parse::<i32>().is_err() {
+        return None;
+    }
+    fields[..6].iter().all(|s| s.parse::<i64>().is_ok_and(|v| v > 0 && v.to_string() == *s))
+        .then_some(fields)
+}
+
+#[test]
+fn rebound_requires_complete_identity() {
+    assert!(rebound_fields(b"INTERNAL_CLEAR_FREEZE_REQUIRED 10001 17 5 6 7 8 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").is_some());
+    for invalid in ["10001 2147483648 5 6 7 8", "10001 17 5 6 7 0",
+                    "10001 17 5 9223372036854775808 7 8", "10001 17 5 6 07 8"] {
+        let raw = format!("INTERNAL_CLEAR_FREEZE_REQUIRED {invalid} {}\n", "a".repeat(64));
+        assert!(rebound_fields(raw.as_bytes()).is_none());
+    }
+    for bad in ["10001 17", "10001 17 5 6 7 8 ", "10001 0 5 6 7 8", "10001 17 5 6 7 8\nOK"] {
+        assert!(rebound_fields(format!("INTERNAL_CLEAR_FREEZE_REQUIRED {bad}\n").as_bytes()).is_none());
+    }
+}
+
 fn clear_target(
     payload: &Payload,
     policy: &str,
@@ -182,6 +207,7 @@ fn clear_target(
     dest: &str,
     frozen: bool,
     map: Option<&external::Mapping>,
+    mut promote: impl FnMut(&str, &str, &[String]) -> Result,
 ) -> Result<u8> {
     let mut fields = policy.split('\x1d');
     let (Some(kind), Some(user), Some(mode), None) =
@@ -287,6 +313,18 @@ fn clear_target(
             return Err(error("internal clear rejected"));
         }
         if step == Probe {
+            if let Some(fields) = rebound_fields(&reply.body) {
+                if kind != "user" || cancelled() { return Err(invalid()); }
+                args.pop();
+                args.extend(fields.map(str::to_owned));
+                promote(fields[0], fields[1], &args)?;
+                if cancelled() { return Err(invalid()); }
+                let frozen = client.args("hiddenapi", "restoreInternalClearFrozen", &args)
+                    .map_err(|_| error("frozen clear transport failed"))?;
+                if frozen.code != 0 { return Err(error("frozen clear rejected")); }
+                let _ = log(&format!("RESTORE_RESPAWN_FROZEN pkg={pkg} user={user}"));
+                return Ok(Receipt::Complete);
+            }
             probe_receipt(&reply.body)
         } else {
             Ok(Receipt::Complete)
@@ -400,6 +438,7 @@ impl<'a> FrozenWrite<'a> {
         prefix: &str,
         user: String,
         label: String,
+        promote: Option<(&str, &str, &[String])>,
     ) -> Result<Self> {
         use std::os::fd::FromRawFd;
         if !crate::speedscan::process_helpers::is_valid_android_pkg(pkg)
@@ -427,10 +466,28 @@ impl<'a> FrozenWrite<'a> {
             snapshot: format!("{prefix}.frozen-snap"),
             armed: false,
         };
+        // Only a confirmed respawn pays for this read-only revalidation.
+        // Reject replaced installs, changed directories/roles and stale tokens
+        // before issuing any parent freeze. Older daemons reject the extra flag.
+        if let Some((_, _, identity)) = promote {
+            let mut args = identity.to_vec();
+            args.push("verify-promotion".into());
+            let root_socket = env("SB_ROOT_SOCKET");
+            let reply = root::Client { socket: &root_socket }
+                .args("hiddenapi", "restoreInternalClearFrozen", &args)
+                .map_err(|_| error("promotion preflight transport failed"))?;
+            if reply.code != 0 || reply.body != b"RESTORE_PROMOTION_VERIFIED\n" || cancelled() {
+                return Err(error("promotion preflight rejected"));
+            }
+        }
         // A lost BEGIN reply can still leave a registered attempt. ABORT
         // only affects this nonce, even when BEGIN was never received.
         lease.armed = true;
-        lease.signal("BEGIN", " write", "ARMED")?;
+        if let Some((uid, token, _)) = promote {
+            lease.signal("BEGIN", &format!(" promote-write {uid} {token}"), "ARMED")?;
+        } else {
+            lease.signal("BEGIN", " write", "ARMED")?;
+        }
         lease.verify("snapshotUidFrozen")?;
         let dir = env("SPEEDBACKUP_RUN_TMPDIR");
         if crate::speedscan::process_helpers::frozen(&[
@@ -584,13 +641,7 @@ impl Payload<'_> {
             .unwrap_or(67)
     }
     fn write(&self, mut stream: File, lease: Option<&FrozenWrite>) -> Result {
-        let mut writer = if self.progress && lease.is_none() {
-            let mut cmd = Command::new(std::env::current_exe()?);
-            cmd.args(["eventwait", "tar-progress"]);
-            cmd
-        } else {
-            speedbackup_native_rs::archive_command("tar")?
-        };
+        let mut writer = speedbackup_native_rs::archive_command("tar")?;
         if let Some(local) = &self.local {
             writer.env("SPEEDBACKUP_TAR_PROGRESS_EXTRACT_TOTAL", local.total);
             local.redirect(&mut writer)?;
@@ -629,10 +680,29 @@ impl Payload<'_> {
                 status
             })?
         } else {
+            use crate::eventwait::tar_progress::Monitor;
             writer.stdin(stream);
+            let mut monitor = if self.progress {
+                Monitor::prepare(&writer)
+            } else {
+                None
+            };
             let mut child = OwnedChild::spawn(&mut writer)?;
             drop(writer);
-            wait_checked(&mut child, limit, || Ok(()))?
+            if let Some(m) = monitor.as_mut() {
+                m.attach(child.id());
+            }
+            crate::speedscan::command_lifecycle::wait_with_tick(
+                &mut child,
+                limit,
+                &[],
+                || Ok(()),
+                || {
+                    monitor
+                        .as_mut()
+                        .map_or(std::time::Duration::MAX, Monitor::next_frame)
+                },
+            )?
         };
         if !status.success() {
             return Err(invalid());
@@ -695,7 +765,8 @@ impl Payload<'_> {
                         self.scope,
                         self.prefix,
                         user.clone(),
-                        label,
+                        label.clone(),
+                        None,
                     ) {
                         Ok(v) => Some(v),
                         Err(e) => {
@@ -735,6 +806,14 @@ impl Payload<'_> {
                 self.dest,
                 lease.is_some(),
                 self.external,
+                |uid, token, identity| {
+                    if !held || lease.is_some() || quiet.is_some() { return Err(invalid()); }
+                    let socket = guard::promote_writer(&user, self.scope, uid, token)?;
+                    lease = Some(FrozenWrite::begin(socket, self.scope, self.prefix, user.clone(), label.clone(), Some((uid, token, identity)))?);
+                    if !verify(Some(before_clear), true, "restore_promoted_clear")?
+                        .accepts_after_write(before_clear, true) { return Err(invalid()); }
+                    Ok(())
+                },
             ) {
                 Ok(0) => (),
                 Ok(code) => return Ok(code),
@@ -1351,7 +1430,7 @@ impl Item<'_> {
         let (watch, exit, answer, t2) = std::thread::scope(|threads| -> Result<_> {
             let relay = std::thread::Builder::new()
                 .spawn_scoped(threads, move || writer_channel(worker_out, worker_in))?;
-            let watch = crate::eventwait::stream_wait::watch_extract(pid, fatal, &tag);
+            let watch = crate::eventwait::stream_wait::watch_extract(&mut child, fatal, &tag);
             let t2 = wall_ms().to_string();
             if watch != 0 {
                 let _ = child.kill();

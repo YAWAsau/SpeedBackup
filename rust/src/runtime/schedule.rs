@@ -411,6 +411,257 @@ impl Drop for Due {
         let _ = fs::remove_file(&self.0);
     }
 }
+// The normal day receipt is never rolled back. Only a confirmed preflight
+// skip can publish this one-shot ticket for the same immutable generation.
+fn retryable(code: &str) -> bool {
+    matches!(
+        code,
+        "lan" | "charging" | "probe:timeout" | "probe:connection_failed"
+    ) || matches!(code.split(':').collect::<Vec<_>>().as_slice(), ["low"|"both", a,b]
+            if matches!((a.parse::<u32>(),b.parse::<u32>()),(Ok(x),Ok(y)) if x<=y && y<100))
+}
+fn window(day: &str, now: i64, time: &str) -> io::Result<bool> {
+    let (today, at, midnight) = local_clock::day_and_alarm(now, time)?;
+    if now >= at {
+        return Ok(day == today);
+    }
+
+    // Use the previous civil day, including across DST boundaries.
+    let (previous, _, _) = local_clock::day_and_alarm(midnight - 36 * 3600, time)?;
+    Ok(previous == day)
+}
+fn ticket(scope: &Path, time: &str, now: i64) -> Option<String> {
+    let day = fs::read_to_string(scope.join("pending-retry")).ok()?;
+    if last_record(scope).ok()??.trim() != day || !window(&day, now, time).ok()? {
+        return None;
+    }
+    Some(day)
+}
+fn discard_pending(path: &Path) {
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != io::ErrorKind::NotFound {
+            eprintln!("SCHEDULE_RETRY_CLEANUP_FAILED {e}");
+        }
+    }
+}
+fn consume_retry(scope: &Path, day: &str, time: &str, now: i64) -> bool {
+    ticket(scope, time, now).as_deref() == Some(day)
+        && fs::remove_file(scope.join("pending-retry")).is_ok()
+}
+enum Readiness {
+    Ready,
+    Wait,
+    Stop,
+}
+fn recheck(rule: &str, defer: bool) -> Readiness {
+    use Readiness::*;
+    if !schedule_run::retry_power(rule) || (defer && is_device_actively_used().is_some()) {
+        return Wait;
+    }
+    let conf = Path::new(speedbackup_native_rs::host_path!("/backup_settings.json"));
+    let Some(map) = read_main_settings_map() else {
+        return Stop;
+    };
+    let get = |k: &str| map.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let protocol = get("remote_type");
+    if get("backup_location") == "local"
+        || (get("backup_location").is_empty() && protocol.is_empty())
+    {
+        return Ready;
+    }
+    if !matches!(protocol, "smb" | "webdav") {
+        return Stop;
+    }
+    let Ok((host, _)) = super::remote_control::endpoint(protocol, get(&format!("{protocol}_url")))
+    else {
+        return Stop;
+    };
+    if !super::remote_link::key(&host).is_some_and(|(iface, _, _)| super::remote_link::lan(&iface))
+    {
+        return Wait;
+    }
+    match super::remote_probe::probe(conf, None) {
+        Ok(()) => Ready,
+        Err(e) if matches!(e.as_str(), "timeout" | "connection_failed") => Wait,
+        Err(_) => Stop,
+    }
+}
+
+// Keep the listener asleep. Route notifications and power-supply uevents
+// are hints only. The normal console preflight remains authoritative.
+#[repr(C)]
+struct NoticeAddr {
+    family: u16,
+    pad: u16,
+    pid: u32,
+    groups: u32,
+}
+#[repr(C)]
+struct NoticeFd {
+    fd: i32,
+    events: i16,
+    ready: i16,
+}
+unsafe extern "C" {
+    #[link_name = "socket"]
+    fn notice_socket(domain: i32, kind: i32, protocol: i32) -> i32;
+    #[link_name = "bind"]
+    fn notice_bind(fd: i32, addr: *const std::ffi::c_void, len: u32) -> i32;
+    #[link_name = "poll"]
+    fn notice_poll(fds: *mut NoticeFd, n: usize, ms: i32) -> i32;
+    #[link_name = "read"]
+    fn notice_read(fd: i32, buf: *mut std::ffi::c_void, n: usize) -> isize;
+}
+fn notice(protocol: i32, groups: u32) -> Option<OwnedFd> {
+    // AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC.
+    let raw = unsafe { notice_socket(16, 2 | 0x800 | 0x80000, protocol) };
+    if raw < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let addr = NoticeAddr {
+        family: 16,
+        pad: 0,
+        pid: 0,
+        groups,
+    };
+    (unsafe {
+        notice_bind(
+            raw,
+            std::ptr::from_ref(&addr).cast(),
+            std::mem::size_of_val(&addr) as u32,
+        )
+    } == 0)
+        .then_some(fd)
+}
+struct Notices {
+    route: Option<OwnedFd>,
+    power: Option<OwnedFd>,
+    next: std::time::Instant,
+    last: Option<std::time::Instant>,
+}
+impl Notices {
+    fn new() -> Self {
+        Self {
+            route: notice(0, 1 | 0x10 | 0x40 | 0x100 | 0x400),
+            power: notice(15, 1),
+            next: std::time::Instant::now() + Duration::from_secs(3),
+            last: None,
+        }
+    }
+    fn due(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if now < self.next {
+            return false;
+        }
+        self.last = Some(now);
+        // A server may return without changing the phone's route. Bound
+        // the fallback to a pending ticket only, without a wakeup alarm.
+        self.next = now + Duration::from_secs(300);
+        true
+    }
+    fn wait(&mut self, wake: &mut PathWake, timer: i32) -> io::Result<()> {
+        let fd = |fd| NoticeFd {
+            fd,
+            events: 1,
+            ready: 0,
+        };
+        let mut fds = [
+            fd(timer),
+            fd(wake.fd().unwrap_or(-1)),
+            fd(self.route.as_ref().map_or(-1, AsRawFd::as_raw_fd)),
+            fd(self.power.as_ref().map_or(-1, AsRawFd::as_raw_fd)),
+        ];
+        let ms = self
+            .next
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .clamp(1, if wake.armed() { 45000 } else { 1000 });
+        if unsafe { notice_poll(fds.as_mut_ptr(), fds.len(), ms as i32) } < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::Interrupted {
+                Ok(())
+            } else {
+                Err(e)
+            };
+        }
+        if fds[1].ready != 0 {
+            wake.drain();
+        }
+        let mut changed = false;
+        for (entry, sock, power) in [
+            (&fds[2], &mut self.route, false),
+            (&fds[3], &mut self.power, true),
+        ] {
+            if entry.ready == 0 {
+                continue;
+            }
+            if entry.ready & 0x38 != 0 {
+                *sock = None;
+                continue;
+            }
+            for _ in 0..32 {
+                let mut buf = [0u8; 4096];
+                let n = unsafe { notice_read(entry.fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                changed |= !power
+                    || buf[..n as usize]
+                        .split(|c| *c == 0)
+                        .any(|v| v == b"SUBSYSTEM=power_supply");
+            }
+        }
+        if changed {
+            let mut when = std::time::Instant::now() + Duration::from_secs(2);
+            if let Some(last) = self.last {
+                when = when.max(last + Duration::from_secs(30));
+            }
+            self.next = self.next.min(when);
+        }
+        Ok(())
+    }
+}
+#[test]
+#[ignore = "read-only Android root battery and kernel subscriptions"]
+fn live_retry_sources() {
+    let notices = Notices::new();
+    println!(
+        "route={} power={}",
+        notices.route.is_some(),
+        notices.power.is_some()
+    );
+    assert!(schedule_run::retry_power("19:10 0 0 0000 0 0"));
+}
+#[test]
+fn retry_only_once_in_civil_window() {
+    assert!(retryable("lan") && retryable("both:10:20") && retryable("probe:timeout"));
+    for reason in [
+        "probe:auth_failed",
+        "probe:trust_required",
+        "root",
+        "low:90:10",
+        "invalid_config",
+        "",
+    ] {
+        assert!(!retryable(reason));
+    }
+    let root = std::env::temp_dir().join(format!("retry-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let (day, at, next) = local_clock::day_and_alarm(local_clock::now().unwrap(), "19:10").unwrap();
+    let (_, end, _) = local_clock::day_and_alarm(next + 60, "19:10").unwrap();
+    fs::write(root.join("last"), &day).unwrap();
+    fs::write(root.join("pending-retry"), &day).unwrap();
+    assert!(window(&day, at, "19:10").unwrap());
+    assert!(!window(&day, end, "19:10").unwrap());
+    assert!(consume_retry(&root, &day, "19:10", end - 1));
+    assert!(!consume_retry(&root, &day, "19:10", end - 1));
+    discard_pending(&root.join("pending-retry"));
+    discard_pending(&root); // EISDIR must not propagate out of the listener.
+    fs::remove_file(root.join("last")).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
 fn launch(base: &Path, plan: &Path) -> io::Result<()> {
     let id = fs::read_to_string(plan)?;
     let id = id.trim();
@@ -428,6 +679,14 @@ fn launch(base: &Path, plan: &Path) -> io::Result<()> {
         parse_rule(&rule).ok_or_else(|| io::Error::other("invalid schedule rule"))?;
     let fd = alarm()?;
     let mut wake = PathWake::new(&[plan]);
+    let retry_enabled = scope.join("catch-up").is_file();
+    let pending = scope.join("pending-retry");
+    let mut notices = None;
+    // A failed cleanup must neither kill tomorrow's listener nor spin on this ticket.
+    let mut retired: Option<String> = None;
+    if retry_enabled {
+        wake = PathWake::new(&[plan, &pending]);
+    }
     let mut armed = None;
     loop {
         if fs::read_to_string(plan).ok().as_deref().map(str::trim) != Some(id) {
@@ -464,7 +723,7 @@ fn launch(base: &Path, plan: &Path) -> io::Result<()> {
                 continue;
             }
         }
-        let trigger_origin: Option<(String, i64)> =
+        let mut trigger_origin: Option<(String, i64)> =
             if let Some((origin_day, origin_at, defer_until)) = pending_defer.as_ref() {
                 if now >= *defer_until {
                     Some((origin_day.clone(), *origin_at))
@@ -480,8 +739,37 @@ fn launch(base: &Path, plan: &Path) -> io::Result<()> {
                 None
             };
 
+        let mut retry = false;
+        if retry_enabled && pending_defer.is_none() {
+            if let Some(day) =
+                ticket(&scope, &time, now).filter(|day| Some(day) != retired.as_ref())
+            {
+                if trigger_origin.is_none() && notices.get_or_insert_with(Notices::new).due() {
+                    match recheck(&rule, defer_active) {
+                        Readiness::Ready => {
+                            if !window(&day, local_clock::now()?, &time)? {
+                                continue;
+                            }
+                            trigger_origin = Some((day, now));
+                            retry = true;
+                        }
+                        Readiness::Wait => {}
+                        Readiness::Stop => {
+                            retired = Some(day);
+                            discard_pending(&pending);
+                            notices = None;
+                        }
+                    }
+                }
+            } else {
+                notices = None;
+                if trigger_origin.is_some() {
+                    let _ = fs::remove_file(&pending);
+                }
+            }
+        }
         if let Some((origin_day, origin_at)) = trigger_origin {
-            if now >= origin_at + 7200 {
+            if !retry && now >= origin_at + 7200 {
                 let cur_hm = local_clock::hm().unwrap_or_else(|_| time.clone());
                 if retry_receipt(&scope, plan, id, &mut wake, || {
                     record_day(&scope, &origin_day)
@@ -497,7 +785,7 @@ fn launch(base: &Path, plan: &Path) -> io::Result<()> {
                 );
                 continue;
             }
-            if defer_active {
+            if defer_active && !retry {
                 if let Some(reason) = is_device_actively_used() {
                     let cur_hm = local_clock::hm().unwrap_or_else(|_| time.clone());
                     if now + 900 < origin_at + 7200 {
@@ -559,6 +847,13 @@ fn launch(base: &Path, plan: &Path) -> io::Result<()> {
                         "排程交接失敗，請查看診斷"
                     };
                     drop(_due);
+                    if retry {
+                        retired = Some(origin_day.clone());
+                        discard_pending(&pending);
+                        report(&scope, &format!("{today} {time} {reason}"));
+                        notices = None;
+                        continue;
+                    }
                     if retry_receipt(&scope, plan, id, &mut wake, || {
                         record_day(&scope, &origin_day)
                     })? == Some(true)
@@ -581,12 +876,14 @@ fn launch(base: &Path, plan: &Path) -> io::Result<()> {
                 .mode(0o600)
                 .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
                 .open(&launch_log)?;
-            let status = Command::new(base.join("tools/speednative"))
+            let status = crate::multicall::native_command(base.join("tools/speednative"))
                 .args(["speedscan", "console-service"])
                 .arg(base.join("console/active"))
                 .arg(base.join("tools/speednative"))
                 .env("SPEEDBACKUP_SCHEDULE_ID", id)
+                .env("SPEEDBACKUP_SCHEDULE_LIVE", if scope.join("live-off").is_file() { "0" } else { "1" })
                 .env("SPEEDBACKUP_SCHEDULE_DAY", &origin_day)
+                .env("SPEEDBACKUP_SCHEDULE_RETRY", if retry { "1" } else { "0" })
                 .env(
                     "SPEEDBACKUP_SHARED_CONFIG",
                     base.parent()
@@ -596,6 +893,20 @@ fn launch(base: &Path, plan: &Path) -> io::Result<()> {
                 .stderr(stderr)
                 .status();
             drop(_due);
+            if retry {
+                notices = None;
+                if pending.exists() {
+                    retired = Some(origin_day.clone());
+                    discard_pending(&pending);
+                    report(
+                        &scope,
+                        &format!("{today} {time} 排程後端無法啟動，已略過本次排程"),
+                    );
+                } else if status.is_ok_and(|s| s.success()) {
+                    let _ = fs::remove_file(launch_log);
+                }
+                continue;
+            }
             let Some(skipped) = retry_receipt(&scope, plan, id, &mut wake, || {
                 record_day(&scope, &origin_day)
             })?
@@ -654,7 +965,11 @@ fn launch(base: &Path, plan: &Path) -> io::Result<()> {
         }
         // Time-zone changes do not cancel a realtime timer. Recalculate
         // while awake, leaving the alarm as the only wakeup during suspend.
-        wake.wait(Some(fd.as_raw_fd()), Duration::from_secs(45), false)?;
+        if let Some(sockets) = notices.as_mut() {
+            sockets.wait(&mut wake, fd.as_raw_fd())?;
+        } else {
+            wake.wait(Some(fd.as_raw_fd()), Duration::from_secs(45), false)?;
+        }
     }
 }
 #[path = "schedule_upgrade.rs"]
@@ -670,7 +985,7 @@ fn run(mode: &str) -> io::Result<()> {
     }
     if mode == "ensure" {
         probe_alarm()?;
-        let mut child = Command::new(base.join("tools/speednative"));
+        let mut child = crate::multicall::native_command(base.join("tools/speednative"));
         child
             .args(["speedscan", "schedule", "listen"])
             .current_dir("/")
@@ -810,7 +1125,8 @@ fn skip_reason(code: &str) -> String {
             "找不到遠端備份路徑或分享資料夾"
         }
         "probe:discovery_failed" => "自動搜尋找不到遠端伺服器",
-        "probe:discovery_unconfigured" | "probe:address_changed" => {
+        "probe:account_unverified" => "請為目前帳號重新選擇並驗證設備。",
+        "probe:trust_required" | "probe:discovery_unconfigured" | "probe:address_changed" => {
             "請重新確認遠端伺服器位址與身分"
         }
         "probe:invalid_config" => "遠端備份設定無效",
@@ -842,9 +1158,9 @@ fn scheduled_skip_details() {
     assert_eq!(skip_reason("low:99:30"), skip_reason(""));
     assert!(!skip_reason("probe:secret").contains("secret"));
 }
-pub fn finish(id: &str, rc: i32, receipt: Option<&Path>) {
+pub fn finish(id: &str, rc: i32, receipt: Option<&Path>) -> String {
     if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        return;
+        return String::new();
     }
     let marker = Path::new(speedbackup_native_rs::host_path!("/.speedbackup/schedule"))
         .join(id)
@@ -863,6 +1179,26 @@ pub fn finish(id: &str, rc: i32, receipt: Option<&Path>) {
             let code = receipt
                 .and_then(|p| schedule_run::read(p).ok())
                 .unwrap_or_default();
+            if retryable(&code) && std::env::var("SPEEDBACKUP_SCHEDULE_RETRY").as_deref() == Ok("0")
+            {
+                if let (Some(scope), Ok(day)) =
+                    (marker.parent(), std::env::var("SPEEDBACKUP_SCHEDULE_DAY"))
+                {
+                    if scope.join("catch-up").is_file()
+                        && last_record(scope).ok().flatten().as_deref() == Some(&day)
+                    {
+                        if let Err(e) = super::publish_file::publish_bytes_guarded(
+                            day.as_bytes(),
+                            &scope.join("pending-retry"),
+                            Some(0o600),
+                            false,
+                            &mut || Ok(()),
+                        ) {
+                            eprintln!("SCHEDULE_RETRY_WRITE_FAILED {e}");
+                        }
+                    }
+                }
+            }
             detail = format!("已略過，{}", skip_reason(&code));
             &detail
         }
@@ -877,12 +1213,13 @@ pub fn finish(id: &str, rc: i32, receipt: Option<&Path>) {
         .unwrap_or_default();
     let scope = match marker.parent() {
         Some(p) => p,
-        None => return,
+        None => return String::new(),
     };
     if let Some(p) = receipt {
         let _ = fs::remove_file(p);
     }
     report(scope, &format!("{time} {result}（{rc}）"));
+    result.to_owned()
 }
 fn report(scope: &Path, message: &str) {
     let _ = fs::write(scope.join("result"), message);
@@ -1037,6 +1374,9 @@ pub fn status_json() -> serde_json::Value {
         "charge": charge,
         "minimum": minimum,
         "deferActive": defer_active,
+        "liveUpdates": !rule_src.is_some_and(|dir|dir.join("live-off").is_file()),
+        "catchUp": rule_src.is_some_and(|dir|dir.join("catch-up").is_file()),
+        "pendingCatchUp": active_dir.as_ref().is_some_and(|dir|local_clock::now().is_ok_and(|now|ticket(dir,&time,now).is_some())),
         "extras": extras,
         "appCount": app_count,
         "hasList": has_list,
@@ -1387,6 +1727,17 @@ pub fn save_from_json(body: &str) -> io::Result<serde_json::Value> {
             fs::copy(previous.join("result"), dir.join("result"))?;
         }
         fs::write(dir.join("rule"), rule_line)?;
+        if !doc.get("liveUpdates").and_then(|v| v.as_bool())
+            .unwrap_or_else(|| !previous.join("live-off").is_file()) {
+            fs::write(dir.join("live-off"), b"1")?;
+        }
+        if doc
+            .get("catchUp")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            fs::write(dir.join("catch-up"), b"1")?;
+        }
         if !enabled {
             publish_pointer(&root, "saved", &id)?;
             return disarm(&plan);
@@ -1471,6 +1822,8 @@ fn prune_generations(root: &Path) -> io::Result<()> {
                             | "last"
                             | "defer"
                             | "defer.tmp"
+                            | "catch-up"
+                            | "pending-retry"
                             | "launch-error"
                             | "launch.log"
                             | "restore-sleep"
@@ -1532,6 +1885,8 @@ fn picker_files(action: &str, path: &Path) -> io::Result<()> {
         Ok(())
     }
 }
+#[path = "schedule_history.rs"]
+pub(crate) mod history;
 #[path = "schedule_run.rs"]
 mod schedule_run;
 pub fn command(args: &[String]) -> i32 {
@@ -1585,5 +1940,13 @@ pub(crate) fn admit_day(id: &str, day: &str) -> io::Result<bool> {
     if fs::read_to_string(root.join("current"))?.trim() != id {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    record_day(&root.join(id), day)
+    let scope = root.join(id);
+    if std::env::var("SPEEDBACKUP_SCHEDULE_RETRY").as_deref() == Ok("1") {
+        let time = parse_rule(&fs::read_to_string(scope.join("rule"))?)
+            .ok_or(io::ErrorKind::InvalidData)?
+            .0;
+        return Ok(scope.join("catch-up").is_file()
+            && consume_retry(&scope, day, &time, local_clock::now()?));
+    }
+    record_day(&scope, day)
 }

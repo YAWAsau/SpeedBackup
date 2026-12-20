@@ -381,6 +381,9 @@ impl Upload<'_> {
                 link.resolved(&j.protocol, &url)?;
             }
         }
+        if self.rel == MEDIA_INDEX && !j.confirm_media_index(&self.full, size)? {
+            return Ok(false);
+        }
         if j.protocol == "webdav" {
             // The daemon's STREAM_DONE covers PUT to .part, not publication.
             // Record the final name only after validating the MOVE receipt.
@@ -437,7 +440,7 @@ pub(in super::super) fn staged(j: &Session, base: &str, rel: &str, file: &Path) 
             )
             .open(file)?;
         let meta = input.metadata()?;
-        ensure(meta.is_file())?;
+        ensure(meta.is_file() && (rel != MEDIA_INDEX || meta.len() != 0))?;
         let (rc, retry) = upload.send(input)?;
         Ok((rc, retry, meta.len()))
     })
@@ -969,11 +972,7 @@ fn run(
         }
         schedule(j);
         attempt?;
-        if rc == 0
-            || matches!(rc, 74 | 126 | 130 | 137 | 143)
-            || !retry
-            || !wait_retry(j, rel, index)?
-        {
+        if !may_retry_send(rc, retry) || !wait_retry(j, rel, index)? {
             return published;
         }
     }
@@ -1190,4 +1189,83 @@ impl Session<'_> {
     pub(in super::super) fn download_file(&self, rel: &str, dest: &Path) -> Result {
         ensure(self.download_status(rel, dest)?.0 == 0)
     }
+}
+
+// A successful send is never replayable, including failed post-publication checks.
+fn may_retry_send(rc: u8, retry: bool) -> bool {
+    retry && !matches!(rc, 0 | 74 | 126 | 130 | 137 | 143)
+}
+
+pub(super) const MEDIA_INDEX: &str = "Media/app_details.json";
+
+// A missing stat after publication can be eventual consistency. Only replay
+// the read, never the PUT, SMB rename or MOVE of an already published file.
+fn confirm_index(
+    mut probe: impl FnMut() -> Result<bool>,
+    mut pause: impl FnMut() -> Result,
+) -> Result<bool> {
+    for attempt in 0..3 {
+        if attempt != 0 {
+            pause()?;
+        }
+        if probe()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl Session<'_> {
+    pub(in super::super) fn confirm_index_file(&self, rel: &str, expected: &str) -> Result<bool> {
+        let endpoint = Endpoint::snapshot()?;
+        confirm_index(
+            || {
+                ensure(startup::running()? && !self.failed_transfer()? && Endpoint::snapshot()? == endpoint)?;
+                let found = self.live_file(rel, Some(expected)).unwrap_or(false);
+                ensure(startup::running()? && !self.failed_transfer()? && Endpoint::snapshot()? == endpoint)?;
+                Ok(found)
+            },
+            backup::runtime::wait_index_retry,
+        )
+    }
+
+    pub(super) fn confirm_media_index(&self, rel: &str, size: u64) -> Result<bool> {
+        ensure(size > 0 && rel.ends_with("/Media/app_details.json"))?;
+        let verified = self.confirm_index_file(rel, &size.to_string());
+        if !matches!(verified, Ok(true)) {
+            let _ = log(&format!(
+                "MEDIA_INDEX_POSTUPLOAD_UNCONFIRMED protocol={} expectedBytes={size}", self.protocol
+            ));
+        }
+        verified
+    }
+}
+
+#[test]
+fn index_confirmation_is_read_only_and_bounded() -> Result {
+    assert!(relative("Backup_zstd_0/Media/app_details.json"));
+    assert!(!relative("/dav/Backup_zstd_0/Media/app_details.json"));
+    assert!(!may_retry_send(0, true));
+    assert!(!may_retry_send(130, true));
+    assert!(may_retry_send(1, true));
+    assert!(!may_retry_send(1, false));
+    for (ready, attempts) in [(1, 1), (2, 2), (3, 3), (4, 3)] {
+        let (mut reads, mut waits) = (0, 0);
+        let ok = confirm_index(
+            || {
+                reads += 1;
+                Ok(reads == ready)
+            },
+            || {
+                waits += 1;
+                Ok(())
+            },
+        )?;
+        assert_eq!((ok, reads, waits), (ready <= 3, attempts, attempts - 1));
+    }
+    let mut reads = 0;
+    assert!(confirm_index(|| { reads += 1; Ok(false) }, || Err(invalid())).is_err());
+    assert_eq!(reads, 1);
+    assert!(confirm_index(|| Err(invalid()), || panic!("must stop on cancellation")).is_err());
+    Ok(())
 }

@@ -209,7 +209,17 @@ pub(super) fn collect(dir: &Path) -> io::Result<()> {
     cmd.args([
         "-d", "-b", "events", "-v", "time", "-v", "year", "-T", &since, "-s", "am_anr",
     ]);
-    let (text, status) = capture_with_budget(&mut cmd, Duration::from_millis(200))?;
+    // A filtered events-buffer scan on a busy device can already spend
+    // ~200 ms starting logcat. This runs alongside the final crash snapshot,
+    // never on the per-app path. Keep a single bounded read, no retries.
+    let (text, status) = match capture_with_budget(&mut cmd, Duration::from_millis(900)) {
+        Ok(v) => v,
+        Err(e) => {
+            let report = format!("# user={user} since={since} complete=false error={:?}\n", e.kind());
+            write(dir, "anr-targets.log", report.as_bytes())?;
+            return Err(e);
+        }
+    };
     let events = text
         .lines()
         .filter_map(|l| event(l, &since, user))

@@ -345,7 +345,7 @@ fn only_departed_leaf_thread(record: &Record, leaf: &Path) -> io::Result<bool> {
 pub(super) fn departed_startup_target(record: &Record) -> bool {
     if active()
         || record.stopping
-        || record.worker != std::process::id() as i32
+        || record.worker != worker_id()
         || !same_process(record.worker, record.worker_start)
     {
         return false;
@@ -503,57 +503,53 @@ fn disarm_released_descendants(dir: &Path, lease: &Lease) -> io::Result<()> {
 // PM certifies the UID's package mapping. Verify the current process tree
 // independently before acquiring it. Isolated/out-of-tree services must not
 // silently be included in an exclusive UID guarantee.
-fn scan_member_uid(pid: i32) -> i32 {
-    let mut prefix = [0; 512];
-    if let Ok(n) =
-        File::open(format!("/proc/{pid}/status")).and_then(|mut file| file.read(&mut prefix))
-    {
-        let mut lines = prefix[..n].split_inclusive(|byte| *byte == b'\n');
-        if let Some(value) = lines.find_map(|line| {
-            line.strip_prefix(b"Uid:")
-                .and_then(|line| line.strip_suffix(b"\n"))
-        }) {
-            if let Ok(value) = std::str::from_utf8(value) {
-                return atoi_prefix_i32(value);
-            }
-        }
-    }
-    parse_status_uid_c(pid)
-}
-
 fn scan_package_members(
-    pids: &[i32],
+    entries: &proc_scan::Scan,
     pkg: &str,
     user: i32,
     uid: i32,
     group: &Path,
-) -> Option<Vec<(i32, u64)>> {
-    let mut members = Vec::new();
-    for &pid in pids {
-        let actual = scan_member_uid(pid);
-        if actual == uid + 10000 {
-            return None;
-        }
-        if actual < 0 || actual / 100000 != user {
-            continue;
-        }
-        if actual != uid
-            && !read_cmdline_c(pid, 512).is_some_and(|name| is_package_process_name(&name, pkg))
+) -> io::Result<Vec<(i32, u64)>> {
+    entries.inspect(|task| {
+        let pid = task.pid;
+        let Some(owner) = entries.owner(task)? else {
+            return Ok(None);
+        };
+        let Some(ids) = entries.creds(task)? else {
+            return Ok(None);
+        };
+        let target = uid as u32;
+        if proc_scan::candidate(owner, target, true)
+            || ids.contains(&target)
+            || ids.contains(&(target + 10000))
         {
-            continue;
+            if ids.contains(&(target + 10000)) {
+                return Err(invalid());
+            }
+            proc_scan::stable(owner, ids)?;
         }
-        let start = read_proc_start_time(pid)?;
-        // PM certified this UID as exclusive. Custom-named services belong to
-        // the hold only when both kernel views agree on UID and membership.
-        if actual != uid
-            || !cg_v2_dir_for_pid(pid).is_some_and(|d| d.starts_with(group))
+        if ids[0] / 100000 != user as u32 {
+            return Ok(None);
+        }
+        if ids[0] != target {
+            if entries
+                .name(task, pkg)?
+                .is_some_and(|name| is_package_process_name(&name, pkg))
+            {
+                // Even an inconsistent same-name process blocks a parent hold.
+                proc_scan::stable(owner, ids)?;
+                return Err(invalid());
+            }
+            return Ok(None);
+        }
+        let start = read_proc_start_time(pid).ok_or_else(invalid)?;
+        if !cg_v2_dir_for_pid(pid).is_some_and(|d| d.starts_with(group))
             || !same_process(pid, start)
         {
-            return None;
+            return Err(invalid());
         }
-        members.push((pid, start));
-    }
-    Some(members)
+        Ok(Some((pid, start)))
+    })
 }
 
 fn package_contained(
@@ -563,42 +559,12 @@ fn package_contained(
     group: &Path,
     allow_empty: bool,
 ) -> io::Result<bool> {
-    let mut pids = Vec::new();
-    for entry in fs::read_dir("/proc")? {
-        if let Some(pid) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<i32>().ok())
-        {
-            pids.push(pid);
-        }
-    }
-    // Every verification boundary takes a new full snapshot. The independent
-    // /proc reads can overlap; cgroup membership is checked after all joins.
-    let scan = |part: &[i32]| scan_package_members(part, pkg, user, uid, group);
-    let members = if pids.len() < 128 {
-        scan(&pids)
-    } else {
-        std::thread::scope(|scope| {
-            let mut parts = pids.chunks(pids.len().div_ceil(4));
-            let first = parts.next()?;
-            let mut workers = Vec::new();
-            let mut members = Vec::new();
-            for part in parts {
-                match std::thread::Builder::new().spawn_scoped(scope, move || scan(part)) {
-                    Ok(worker) => workers.push(worker),
-                    Err(_) => members.extend(scan(part)?),
-                }
-            }
-            members.extend(scan(first)?);
-            for worker in workers {
-                members.extend(worker.join().ok()??);
-            }
-            Some(members)
-        })
-    };
-    let Some(members) = members else {
-        return Ok(false);
+    // Never reuse PID/UID observations across write or confirmation boundaries.
+    let entries = proc_scan::Scan::new()?;
+    let members = match scan_package_members(&entries, pkg, user, uid, group) {
+        Ok(members) => members,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(false),
+        Err(e) => return Err(e),
     };
     let from_proc: HashSet<_> = members.into_iter().collect();
     if allow_empty && from_proc.is_empty() {
@@ -990,6 +956,7 @@ struct Scope {
     exclusive: bool,
     backup_only: bool,
     respawn_guard: bool,
+    promoted_writer: bool,
     quiet_nonce: Option<String>,
     restart_recheck: Option<RestartRecheck>,
     opaque: bool,
@@ -1086,6 +1053,24 @@ fn with_ledger<T>(f: impl FnOnce(&mut Ledger) -> io::Result<T>) -> io::Result<T>
         f(guard.1.as_mut().ok_or_else(invalid)?)
     })
 }
+// The owner waits for the scoped task. Move (never clone) its ledger.
+// Creating a task may fail before it runs; in that case ownership stays here.
+pub(crate) fn scoped_task<T:Send>(f:impl FnOnce()->T + Send)->io::Result<T>{
+    with_ledger(|ledger|std::thread::scope(|scope|{
+        let task=std::thread::Builder::new().name("cg-operation".into()).spawn_scoped(scope,move||{
+            SCOPES.with(|child|{
+                child.0.replace(Some(std::mem::take(ledger)));
+                let result=f();
+                *ledger=child.0.take().expect("scoped ledger");
+                result
+            })
+        })?;
+        // Never continue admission with a lost ledger. The independent
+        // recovery owner handles an abort just like other fatal exits.
+        Ok(task.join().unwrap_or_else(|_|std::process::abort()))
+    }))
+}
+
 fn observe_leaves(c: &Context, s: &mut Scope) -> io::Result<()> {
     for leaf in &mut s.leaves {
         let mut fds = [poll_fd(&leaf.events, 2 | 8)];
@@ -2119,7 +2104,11 @@ fn boundary(
         .iter()
         .position(|s| s.user == user && &s.pkg == pkg);
     let retry = *op == "ATTEMPT_BEGIN" && matches!(tail, [_, "retry"]);
-    let write = *op == "ATTEMPT_BEGIN" && matches!(tail, [_, "write"]);
+    let promote = match (*op, tail) {
+        ("ATTEMPT_BEGIN", [_, "promote-write", uid, token]) => Some((*uid, *token)),
+        _ => None,
+    };
+    let write = promote.is_some() || (*op == "ATTEMPT_BEGIN" && matches!(tail, [_, "write"]));
     let tail = if retry || write { &tail[..1] } else { tail };
     match (*op, tail) {
         ("SCOPE_BEGIN", [uid, token, mode]) => {
@@ -2197,6 +2186,7 @@ fn boundary(
                 exclusive,
                 backup_only,
                 respawn_guard,
+                promoted_writer: false,
                 quiet_nonce: None,
                 restart_recheck: None,
                 opaque: *mode == "opaque",
@@ -2713,7 +2703,9 @@ fn boundary(
                 };
             };
             let s = &mut ledger.active[i];
-            if *op != "ATTEMPT_BEGIN" && s.write_attempt.as_deref() == Some(*nonce) {
+            let ending_write = *op != "ATTEMPT_BEGIN" && s.write_attempt.as_deref() == Some(*nonce);
+            if ending_write {
+                s.promoted_writer = false;
                 if *op == "ATTEMPT_FINISH" {
                     match &s.hold {
                         Some(h) => {
@@ -2742,9 +2734,26 @@ fn boundary(
                 if s.v1_window.is_some() && !s.attempts.is_empty() {
                     return Ok("UNSTABLE");
                 }
+                // Promotion and BEGIN share the ledger lock. Keep the
+                // observer and its original release path on every outcome.
+                if let Some((uid, token)) = promote {
+                    if busy || !s.respawn_guard || s.promoted_writer || !s.exclusive
+                        || !app_uid(user, s.uid) || uid != s.uid.to_string()
+                        || token != s.token.to_string() || s.token <= 0 || s.backup_only || s.opaque
+                        || s.quiet_nonce.is_some() || s.restart_recheck.is_some()
+                        || s.renew_layout.is_some() || s.v1_window.is_some()
+                        || !s.attempts.is_empty() || s.write_attempt.is_some() || s.write_worker.is_some()
+                        || ledger.sealed.contains_key(&key) || uid_pids(s.uid as u32)?.is_empty()
+                    {
+                        return Ok("UNPROTECTED");
+                    }
+                    if s.hold.is_none() {
+                        s.hold = Hold::acquire(c, user, pkg, s.uid, s.token, None)?;
+                    }
+                }
                 if write
                     && (s.backup_only
-                        || s.respawn_guard
+                        || (s.respawn_guard && !s.promoted_writer && promote.is_none())
                         || !s.exclusive
                         || s.hold.is_none()
                         || s.write_attempt.is_some())
@@ -2813,6 +2822,9 @@ fn boundary(
                     s.v1_window = None;
                 }
                 Ok(if clean && generation(&c.root, user, pkg)? == start {
+                    if ending_write && s.respawn_guard && s.hold.is_some() {
+                        s.promoted_writer = true;
+                    }
                     "CLEAN"
                 } else {
                     s.last_dirty = Some(Instant::now());
@@ -3203,6 +3215,14 @@ mod tests {
         l.active[0].quiet_nonce = Some("prior".into());
         assert_eq!(boundary(&c, &mut l, &args, false).unwrap(), "LIVE");
         assert_eq!(l.active[0].quiet_nonce.as_deref(), Some("prior"));
+        let mut promote = ["ATTEMPT_BEGIN", "999", "org.example.test", "123", "promote-write", "99919999", "71"];
+        assert_eq!(boundary(&c, &mut l, &promote, false).unwrap(), "UNPROTECTED");
+        l.active[0].quiet_nonce = None;
+        assert_eq!(boundary(&c, &mut l, &promote, true).unwrap(), "UNPROTECTED");
+        promote[6] = "72";
+        assert_eq!(boundary(&c, &mut l, &promote, false).unwrap(), "UNPROTECTED");
+        assert!(!l.active[0].promoted_writer && l.active[0].respawn_guard);
+        assert!(l.active[0].write_attempt.is_none());
     }
 
     #[test]
@@ -3288,7 +3308,11 @@ struct Hold {
 // A guardian owns recovery independently of its parent. Reap exited
 // children without waiting on a live thaw or running a thread per package.
 fn reap_guardian(mut child: std::process::Child) {
-    // cgfreezer's daemon loop calls waitpid(-1, WNOHANG) on every pass.
+    if super::super::local_core::installed(){
+        let _=std::thread::Builder::new().name("uid-reap".into()).spawn(move||{let _=child.wait();});
+        return;
+    }
+    // The standalone daemon calls waitpid(-1, WNOHANG) on every pass.
     // Do not retain stale Child handles after that loop reaps a guardian.
     let _ = child.try_wait();
 }

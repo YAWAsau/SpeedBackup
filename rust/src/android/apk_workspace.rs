@@ -6,7 +6,6 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 const RECORD: &str = ".apk_work_root";
@@ -60,7 +59,7 @@ fn append(log: &str, data: &[u8]) {
 fn relabel(p: &Path, log: &str) -> io::Result<()> {
     // libselinux restorecon cannot be interrupted in-process. Keep the
     // 60-second kill/reap boundary before handing the directory to pm.
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = crate::multicall::native_command(std::env::current_exe()?);
     cmd.args(["speedscan", "selinux-restore"]).arg(p).arg("4");
     let (code, out, full, err) =
         crate::pm_process::capture_both(&mut cmd, Duration::from_secs(60))?;

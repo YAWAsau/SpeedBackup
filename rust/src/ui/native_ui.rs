@@ -689,6 +689,20 @@ pub(crate) fn paired_status(
     let _ = c.write(&frame, false);
     Ok(true)
 }
+// Keep 10 ms of the 100 ms UI budget for scheduling on older devices.
+pub(crate) const HINT_WINDOW_MS: u64 = 90;
+
+pub(crate) fn power_hint_claimed(task: &str, message: &str) -> bool {
+    if !CONSOLE.get().is_some_and(|c| !c.terminal) {
+        return false;
+    }
+    let dir = env("SPEEDBACKUP_CONSOLE_DIR");
+    if dir.is_empty() {
+        return false;
+    }
+    crate::speedscan::applist_web::power_hint_at(Path::new(&dir), task, message).unwrap_or(false)
+}
+
 pub(crate) fn archive_event(line: &str) {
     if let Some(console) = CONSOLE.get().filter(|c| !c.terminal) {
         let _ = console.write(line, false);

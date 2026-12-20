@@ -1,4 +1,10 @@
 //! Startup probes and diagnostic reports. The launcher owns interactive selection.
+#[path = "device_model_db.rs"]
+mod device_model_db;
+#[path = "device_facts.rs"]
+mod device_facts;
+#[path = "xposed_scan.rs"]
+mod xposed_scan;
 use super::applist_web::terminal_text;
 use std::{
     fs::{self, OpenOptions},
@@ -85,13 +91,16 @@ fn users(entry: &str, script: &str, regen: &str, configured: &str) -> Option<Str
     Some(format!("{selected}\t{}", labels.join("\n")))
 }
 fn device(socket: &str, dir: &str) -> Option<String> {
-    let reply = crate::unixsock::root_daemon_client::Client { socket }
-        .args("hiddenapi", "deviceFacts", &[])
-        .ok()?;
+    let client = crate::unixsock::root_daemon_client::Client { socket };
+    let reply = match client.args("hiddenapi", "deviceFactsBuild", &[]) {
+        Ok(r) if r.code == 0 => r,
+        _ => client.args("hiddenapi", "deviceFactsRaw", &[]).ok()?,
+    };
     if reply.code != 0 {
         return None;
     }
-    let text = std::str::from_utf8(&reply.body).ok()?;
+    let resolved = device_model_db::resolve(&device_facts::enrich(&reply.body)?)? + "\n";
+    let text = resolved.as_str();
     let fields = super::profile::device_frame(text).ok()?;
     if fields.len() != 6 {
         return None;
@@ -164,6 +173,21 @@ fn run(args: &[String]) -> Option<String> {
                 .1,
         )
         .map(str::to_owned),
+        ("xposed-scan", []) => xposed_scan::scan(),
+        ("resolve" | "raw", []) => {
+            use std::io::Read;
+            let mut data = Vec::new();
+            io::stdin().take(65537).read_to_end(&mut data).ok()?;
+            if data.len() > 65536 {
+                return None;
+            }
+            let enriched = device_facts::enrich(&data)?;
+            if op == "raw" {
+                String::from_utf8(enriched).ok()
+            } else {
+                device_model_db::resolve(&enriched)
+            }
+        }
         ("facts", [socket, dir]) => device(socket, dir),
         ("begin", [socket, dir, user, script, tools, level]) => {
             let dir = Path::new(dir);

@@ -38,8 +38,8 @@
     },
     {
       "name": "libc",
-      "version": "0.2.191",
-      "source": "git+https://github.com/rust-lang/libc?rev=50654291e5983661bda8261b57225f06787df6a6#50654291e5983661bda8261b57225f06787df6a6",
+      "version": "0.2.192",
+      "source": "git+https://github.com/rust-lang/libc?rev=898887761a5cc756e40aedf055397feb7a77adce#898887761a5cc756e40aedf055397feb7a77adce",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-lang/libc"
     },
@@ -59,8 +59,8 @@
     },
     {
       "name": "mdns-sd",
-      "version": "0.23.0",
-      "source": "git+https://github.com/keepsimple1/mdns-sd?rev=17963990e248884ba8b5f7707f96e46cada59632#17963990e248884ba8b5f7707f96e46cada59632",
+      "version": "0.23.1",
+      "source": "git+https://github.com/keepsimple1/mdns-sd?rev=bf4b7b584df06098d8dcffabbe666ed1745b1357#bf4b7b584df06098d8dcffabbe666ed1745b1357",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/keepsimple1/mdns-sd"
     },

@@ -1,6 +1,6 @@
 {
   "sourceInputs": {
-    "webview/app/build.gradle.kts": "114873525c3e9d3022bc7a2c76919d8e2692a416cf8f8874b51371679625de67",
+    "webview/app/build.gradle.kts": "2a6eac0b2f5c0f0ed85c0d8e34bbacf7cb122d3ae26c35c0900a09d2f59f6d6b",
     "dex/app/build.gradle.kts": "db53f09da3631dd5cd13140d0f9236067f6bde10651ab384926d67348ba8c925",
     "dex/hiddenapi/build.gradle.kts": "b9a7deb0012a6652129216e7be999b655e9ea72e4f14d1f548d5ca76859c05b9",
     "dex/gradle/libs.versions.toml": "f3b2a5cb91e395541e22712a5f599af163fc3fd7434140a7a2f40cd67bd6d1db",
@@ -2392,32 +2392,6 @@
       "coordinate": "org.lsposed.hiddenapibypass:hiddenapibypass:6.2-bb0757cb-SNAPSHOT"
     },
     {
-      "id": "top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-      "name": "miuix-blur",
-      "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
-      "license": "The Apache Software License, Version 2.0",
-      "url": "https://github.com/compose-miuix-ui/miuix",
-      "description": "Blur effect library for Miuix",
-      "components": [
-        "APK／WebUI"
-      ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-797f6c2-sb5-SNAPSHOT"
-    },
-    {
-      "id": "top.yukonga.miuix.kmp:miuix-blur:0.9.5-797f6c2-sb5-SNAPSHOT",
-      "name": "miuix-blur",
-      "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
-      "license": "The Apache Software License, Version 2.0",
-      "url": "https://github.com/compose-miuix-ui/miuix",
-      "description": "Blur effect library for Miuix",
-      "components": [
-        "APK／WebUI"
-      ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-blur:0.9.5-797f6c2-sb5-SNAPSHOT"
-    },
-    {
       "id": "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-797f6c2-sb5-SNAPSHOT",
       "name": "miuix-core",
       "author": "compose-miuix-ui",
@@ -2442,19 +2416,6 @@
         "APK／WebUI"
       ],
       "coordinate": "top.yukonga.miuix.kmp:miuix-core:0.9.5-797f6c2-sb5-SNAPSHOT"
-    },
-    {
-      "id": "top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-      "name": "miuix-glass",
-      "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
-      "license": "The Apache Software License, Version 2.0",
-      "url": "https://github.com/compose-miuix-ui/miuix",
-      "description": "Glass material library for Miuix",
-      "components": [
-        "APK／WebUI"
-      ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-797f6c2-sb5-SNAPSHOT"
     },
     {
       "id": "top.yukonga.miuix.kmp:miuix-icons-android:0.9.5-b00169b-sb1-SNAPSHOT",

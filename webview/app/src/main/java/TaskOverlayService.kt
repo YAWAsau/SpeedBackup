@@ -1,6 +1,7 @@
 package io.github.yawasau.speedbackup.webview
 
 import android.app.*
+import io.github.yawasau.speedbackup.notifications.IconRetry
 import android.content.*
 import android.content.pm.ServiceInfo
 import android.graphics.*
@@ -58,6 +59,7 @@ internal data class TaskOverlaySnapshot(
     val packageName: String = "",
     val iconBase64: String = "",
     val iconUser: Int = -1,
+    val iconRevision: Long = -1L,
     val pillBitmap: Bitmap? = null,
     val modeLabel: String = "任務執行中",
     val appName: String = "準備中",
@@ -317,7 +319,7 @@ private class TaskPillWindow(
     private val iconScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var iconJob: Job? = null
     private var appBitmap: Bitmap? = null
-    private var retryIconAt = 0L
+    private val iconRetry = IconRetry()
     private val iconCache = LruCache<String, Bitmap>(48)
 
     // Compact pill views
@@ -741,22 +743,24 @@ private class TaskPillWindow(
         if (rootFrame == null) return
         val previous = lastSnapshot
         lastSnapshot = s
-        val iconOwnerChanged = previous.packageName != s.packageName || previous.itemKind != s.itemKind ||
+        val iconOwnerChanged = previous.job != s.job || previous.packageName != s.packageName || previous.itemKind != s.itemKind ||
             previous.iconUser != s.iconUser
-        val iconSourceChanged = previous.iconBase64 != s.iconBase64
+        val iconSourceChanged = previous.iconRevision != s.iconRevision || previous.iconBase64 != s.iconBase64
         if (iconOwnerChanged || iconSourceChanged || previous.pillBitmap !== s.pillBitmap) {
             iconJob?.cancel()
-            retryIconAt = 0L
+            iconRetry.reset()
         }
         if (iconOwnerChanged) appBitmap = null
         if (s.pillBitmap != null) appBitmap = s.pillBitmap
-        if (s.pillBitmap == null && (appBitmap == null || iconSourceChanged) && iconJob?.isActive != true &&
+        if (s.pillBitmap == null && !iconRetry.resolved() && iconJob?.isActive != true &&
             (s.itemKind == "app" || s.itemKind == "restore_app") && (s.packageName.isNotEmpty() || s.iconBase64.isNotEmpty()) &&
-            SystemClock.elapsedRealtime() >= retryIconAt) {
+            iconRetry.begin(SystemClock.elapsedRealtime())) {
             iconJob = iconScope.launch {
                 val loaded = withContext(Dispatchers.IO) { resolveAppBitmap(s) }
-                if (loaded != null) appBitmap = loaded
-                retryIconAt = SystemClock.elapsedRealtime() + 1000
+                if (loaded != null) {
+                    appBitmap = loaded
+                    iconRetry.success()
+                }
                 if (!destroyed && rootFrame != null) {
                     val current = lastSnapshot
                     (if (expanded) cardIcon else pillIcon).setContent(appBitmap,current.itemKind,!expanded)
@@ -1014,7 +1018,8 @@ internal class PillArtwork {
     private var kind = ""
     private var pkg = ""
     private var user = -1
-    private var revision = -1L
+    var revision = -1L
+        private set
     var icon = ""
         private set
     var bitmap: Bitmap? = null
@@ -1127,7 +1132,7 @@ internal object DetachedTaskPill {
                 window.render(TaskOverlaySnapshot(
                     active = true, itemKind = data.optString("kind", "app"),
                     packageName = data.optString("pkg"), iconUser = data.optInt("iconUser", -1),
-                    iconBase64 = artwork.icon, pillBitmap = artwork.bitmap, modeLabel = mode, restoring = restore, stopping = stopping,
+                    iconBase64 = artwork.icon, iconRevision = artwork.revision, pillBitmap = artwork.bitmap, modeLabel = mode, restoring = restore, stopping = stopping,
                     appName = data.optString("app").ifBlank { mode }, countText = count,
                     stepText = if (count.isEmpty()) mode else "$mode · $count",
                     percent = data.optInt("pct").coerceIn(0, 99),

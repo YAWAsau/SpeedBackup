@@ -35,7 +35,7 @@
       "Preserve legacy icons and deferred predictive back",
       "Pager release patch ported but inactive. The app uses Compose HorizontalPager directly.",
       "Upstream slider layout fix retained",
-      "Keep the caller-provided search query on expansion"
+      "Search patch retained for reference only. The app uses inline search."
     ],
     "gesture_patch": "patches/miuix-pager-release-delta.patch",
     "ui_version": "0.9.5-797f6c2-sb5-SNAPSHOT",
@@ -49,6 +49,7 @@
         "webview/app/src/main/java/miuixlegacy/ArrowUpDown.kt"
       ]
     },
+    "search_patch_active": false,
     "search_patch": "patches/miuix-search-prefill.patch",
     "gesture_patch_active": false
   },

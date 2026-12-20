@@ -1,6 +1,7 @@
 package com.xayah.dex;
 
 import android.app.*;
+import io.github.yawasau.speedbackup.notifications.IconRetry;
 import com.xayah.dex.compat.HiddenApiServices;
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -256,7 +257,7 @@ public final class RootLiveUpdates {
     private Icon itemIcon;
     private Bitmap itemBitmap, deliveredIcon;
     private String savedImage = "";
-    private long retryIconAt;
+    private final IconRetry iconRetry = new IconRetry();
     private String item="";
     private long iconRevision=-1;
 
@@ -337,7 +338,7 @@ public final class RootLiveUpdates {
             itemIcon = null;
             itemBitmap = null;
             deliveredIcon = null;
-            retryIconAt = 0;
+            iconRetry.reset();
         }
         if (!("app".equals(kind) || "restore_app".equals(kind))
                 || user < 0 || user > 99999 || pkg.isEmpty() || pkg.length() > 265) return;
@@ -345,16 +346,15 @@ public final class RootLiveUpdates {
         if (revision != iconRevision) {
             iconRevision = revision;
             savedImage = "";
-            retryIconAt = 0;
+            iconRetry.reset();
         }
         if ("restore_app".equals(kind) && data.has("icon") && image.length() <= 262144
                 && !image.equals(savedImage)) {
             savedImage = image;
-            retryIconAt = 0;
+            iconRetry.reset();
         }
-        if (!visible || retryIconAt == Long.MAX_VALUE
-                || android.os.SystemClock.elapsedRealtime() < retryIconAt) return;
-        retryIconAt = android.os.SystemClock.elapsedRealtime() + 1000;
+        if (!visible || iconRetry.resolved()
+                || !iconRetry.begin(android.os.SystemClock.elapsedRealtime())) return;
         Bitmap bmp = null;
         if (!savedImage.isEmpty()) {
             try {
@@ -395,7 +395,7 @@ public final class RootLiveUpdates {
             Bitmap tile = roundAppIcon(bmp);
             itemIcon = Icon.createWithBitmap(tile);
             itemBitmap = tile;
-            retryIconAt = Long.MAX_VALUE;
+            iconRetry.success();
         } catch (Exception | LinkageError ignored) { /* keep same-owner artwork on transient errors */ }
     }
     private Notification build(JSONObject frame) throws Exception {

@@ -5005,51 +5005,6 @@
       "coordinates": []
     },
     {
-      "id": "top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-      "name": "miuix-blur",
-      "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
-      "license": "The Apache Software License, Version 2.0",
-      "url": "https://github.com/compose-miuix-ui/miuix",
-      "description": "Blur effect library for Miuix",
-      "components": [
-        "APK／WebUI"
-      ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-      "members": [
-        {
-          "id": "top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-          "name": "miuix-blur",
-          "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
-          "license": "The Apache Software License, Version 2.0",
-          "url": "https://github.com/compose-miuix-ui/miuix",
-          "description": "Blur effect library for Miuix",
-          "components": [
-            "APK／WebUI"
-          ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-797f6c2-sb5-SNAPSHOT"
-        },
-        {
-          "id": "top.yukonga.miuix.kmp:miuix-blur:0.9.5-797f6c2-sb5-SNAPSHOT",
-          "name": "miuix-blur",
-          "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
-          "license": "The Apache Software License, Version 2.0",
-          "url": "https://github.com/compose-miuix-ui/miuix",
-          "description": "Blur effect library for Miuix",
-          "components": [
-            "APK／WebUI"
-          ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-blur:0.9.5-797f6c2-sb5-SNAPSHOT"
-        }
-      ],
-      "coordinates": [
-        "top.yukonga.miuix.kmp:miuix-blur-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-        "top.yukonga.miuix.kmp:miuix-blur:0.9.5-797f6c2-sb5-SNAPSHOT"
-      ]
-    },
-    {
       "id": "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-797f6c2-sb5-SNAPSHOT",
       "name": "miuix-core",
       "author": "compose-miuix-ui",
@@ -5092,37 +5047,6 @@
       "coordinates": [
         "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-797f6c2-sb5-SNAPSHOT",
         "top.yukonga.miuix.kmp:miuix-core:0.9.5-797f6c2-sb5-SNAPSHOT"
-      ]
-    },
-    {
-      "id": "top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-      "name": "miuix-glass",
-      "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
-      "license": "The Apache Software License, Version 2.0",
-      "url": "https://github.com/compose-miuix-ui/miuix",
-      "description": "Glass material library for Miuix",
-      "components": [
-        "APK／WebUI"
-      ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-      "members": [
-        {
-          "id": "top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-          "name": "miuix-glass",
-          "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
-          "license": "The Apache Software License, Version 2.0",
-          "url": "https://github.com/compose-miuix-ui/miuix",
-          "description": "Glass material library for Miuix",
-          "components": [
-            "APK／WebUI"
-          ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-797f6c2-sb5-SNAPSHOT"
-        }
-      ],
-      "coordinates": [
-        "top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-797f6c2-sb5-SNAPSHOT"
       ]
     },
     {

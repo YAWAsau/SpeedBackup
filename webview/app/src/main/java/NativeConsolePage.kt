@@ -150,7 +150,9 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
         }
         iconUser=nextUser
         if(structuredOverlay){
-            iconRevision=t.getLong("iconRevision")
+            val nextRevision=t.getLong("iconRevision")
+            if(iconRevision!=nextRevision)overlayIconB64=""
+            iconRevision=nextRevision
             if(t.has("icon"))overlayIconB64=t.getString("icon")
             overlayPkg=t.optString("pkg")
             overlayCount=t.optString("count")
@@ -237,7 +239,7 @@ internal class NativeConsolePage(private val session:NativeSession):NativePage{
             job=pillJob, active=true,
             itemKind=when{error->"error";success->"done";else->overlayKind},
             packageName=overlayPkg,
-            iconBase64=overlayIconB64,iconUser=iconUser,
+            iconBase64=overlayIconB64,iconUser=iconUser,iconRevision=iconRevision ?: -1L,
             modeLabel=mode,
             appName=app,
             countText=liveCount,

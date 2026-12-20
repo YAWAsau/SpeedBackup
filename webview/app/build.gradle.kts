@@ -67,7 +67,6 @@ dependencies {
  val miuixVersion = "0.9.5-797f6c2-sb5-SNAPSHOT"
  implementation("top.yukonga.miuix.kmp:miuix-core-android:$miuixVersion")
  implementation("top.yukonga.miuix.kmp:miuix-ui-android:$miuixVersion")
- implementation("top.yukonga.miuix.kmp:miuix-glass-android:$miuixVersion")
  implementation("top.yukonga.miuix.kmp:miuix-preference-android:$miuixVersion")
  implementation("top.yukonga.miuix.kmp:miuix-nav-android:$miuixVersion")
  // Keep the old vector collection without letting its hash select an older core.

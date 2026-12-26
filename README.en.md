@@ -1,6 +1,6 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
+[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md)
 
 A native Android app for backing up apps and data locally or remotely over SMB and WebDAV.
 
@@ -27,7 +27,7 @@ A native Android app for backing up apps and data locally or remotely over SMB a
 - **App state and safeguards** — Back up and restore SSAIDs, permissions, AppOps and battery policies. The Rust daemon manages freezing for apps with exclusive UIDs. Installation checks use `SettingsProvider`.
 - **Local and remote storage** — Discover devices on your LAN, stream backups and restores over SMB or WebDAV, and schedule backups with conditions.
 - **Skip unchanged items** — SpeedBackup checks versions, sizes and recorded state to decide what needs another backup. It can clean up temporary archives in the background after an interruption.
-- **Three languages and two interface styles** — Choose Traditional Chinese, Simplified Chinese or English. Both Material 3 and Miuix support light and dark themes and custom wallpapers.
+- **Four languages and two interface styles** — Choose Traditional Chinese, Simplified Chinese, English or Russian. Both Material 3 and Miuix support light and dark themes and custom wallpapers.
 - **Floating progress and task reconnection** — The floating window shows live progress and estimated time remaining. Reconnect to running jobs after leaving the app or reopening it after an update. SpeedBackup automatically archives diagnostic reports when errors occur.
 
 Current version **v1683**. See the [release notes](RELEASE_NOTES.md) or [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest) for new features and fixes.

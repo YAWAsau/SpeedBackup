@@ -50,7 +50,7 @@ final class DisplayTimeoutSettings {
         try {
             if (!HiddenApiBypassBridge.installExemptionsOnce()) throw new IllegalStateException("exemptions");
             if (resolver == null || resolverUser != user) {
-                resolver = new FakeContext(HiddenApiHelper.getContext(), true, user, false).getContentResolver();
+                resolver = new FakeContext(HiddenApiHelper.getContext(), true).getContentResolver();
                 resolverUser = user;
             }
             Bundle extras = new Bundle();
@@ -99,7 +99,7 @@ final class DisplayTimeoutSettings {
                     : decimal(userArg);
             if (user < 0) return new Result(69, "UNAVAILABLE", "");
             if (resolver == null || resolverUser != user) {
-                resolver = new FakeContext(HiddenApiHelper.getContext(), true, user, false).getContentResolver();
+                resolver = new FakeContext(HiddenApiHelper.getContext(), true).getContentResolver();
                 resolverUser = user;
             }
             Bundle extras = new Bundle();
@@ -147,7 +147,7 @@ final class DisplayTimeoutSettings {
             if (user < 0) return new Result(69, "UNAVAILABLE", "");
             if ("displayTimeoutUser".equals(command)) return new Result(0, "OK", user + "\n");
             if (resolver == null || resolverUser != user) {
-                resolver = new FakeContext(HiddenApiHelper.getContext(), true, user, false).getContentResolver();
+                resolver = new FakeContext(HiddenApiHelper.getContext(), true).getContentResolver();
                 resolverUser = user;
             }
             // The shared SettingsProvider owns all users; specify the target user

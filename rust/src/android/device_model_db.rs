@@ -4472,10 +4472,12 @@ const FIELDS: &[&str] = &[
 ];
 
 // Additional model identifiers from KHwang9883/MobileModels (CC BY-NC-SA 4.0).
-// https://github.com/KHwang9883/MobileModels/tree/add1d43f23adc6e3e00487725eb2083a63aa0035/brands
+// https://github.com/KHwang9883/MobileModels/tree/edc8a18e215bf7f81eb50ab7285a3305312e6b54/brands
 // Normalized keys and Traditional Chinese names. Preserve the original v1112 metadata.
 #[rustfmt::skip]
 static EXTRA: &[(&str,&str,&str)] = &[
+    ("2610FRP38G", "2610FRP38G", "REDMI Pad 3 國際版"),
+    ("2610FRP38I", "2610FRP38I", "REDMI Pad 3 印度版"),
     ("26122PN61G", "26122PN61G", "Xiaomi 18 國際版"),
     ("A403ZT", "A403ZT", "nubia S 5G SoftBank"),
     ("A404ZT", "A404ZT", "nubia Flip 2 SoftBank"),
@@ -4486,7 +4488,13 @@ static EXTRA: &[(&str,&str,&str)] = &[
     ("J2612", "J2612", "JOVI V80 FE"),
     ("K99J", "K99J", "nubia Pad SE"),
     ("LPD20W", "LPD-20W", "nubia Pad 3D"),
+    ("M077CE", "M077CE", "REDMI Note 18 國行版"),
     ("M261DB", "M261DB", "Xiaomi 18 國行版"),
+    ("M2621Q", "M2621Q", "魅藍 30"),
+    ("M518Q", "M518Q", "魅族 AI 小方塊"),
+    ("M540BF", "M540BF", "REDMI Note 18 Pro 國行版"),
+    ("M841EE", "M841EE", "REDMI Note 18 Pro Max 國行版"),
+    ("M887FA", "M887FA", "REDMI Pad 3 國行版"),
     ("NP01J", "NP01J", "紅魔電競平板 5G"),
     ("NP02J", "NP02J", "nubia Pad 3D II"),
     ("NP03J", "NP03J", "紅魔電競平板 Pro"),
@@ -4584,6 +4592,7 @@ static EXTRA: &[(&str,&str,&str)] = &[
     ("OPD2621", "OPD2621", "一加平板 Go 2r Lite Edition 印度版"),
     ("OWW266", "OWW266", "OPPO Watch 5"),
     ("P0110", "P0110", "nubia M153 豆包手機助手技術預覽版"),
+    ("PNC110", "PNC110", "OPPO A7 Ultra"),
     ("PND110", "PND110", "OPPO Reno17 Pro"),
     ("PYK110", "PYK110", "OPPO Reno17"),
     ("PYN110", "PYN110", "一加 Turbo 7 國行版"),
@@ -4597,6 +4606,7 @@ static EXTRA: &[(&str,&str,&str)] = &[
     ("V2669", "V2669", "vivo Y11s 5G"),
     ("V2670", "V2670", "vivo Y21s 5G"),
     ("V2675", "V2675", "vivo V80 Lite 5G"),
+    ("XT27615", "XT2761-5", "moto razr X"),
     ("Z2350", "Z2350", "nubia V60 Design"),
     ("Z2352N", "Z2352N", "nubia Neo 2 5G"),
     ("Z2353", "Z2353", "nubia Music"),
@@ -4710,7 +4720,13 @@ pub(super) fn resolve(raw: &[u8]) -> Option<String> {
         let ((_, k, name), src) = if i < MODELS.len() {
             (MODELS[i], source(MODELS[i].1))
         } else {
-            (EXTRA[i - MODELS.len()], "device_list_20261216")
+            let row = EXTRA[i - MODELS.len()];
+            let src = match row.1 {
+                "2610FRP38G" | "2610FRP38I" | "M077CE" | "M2621Q" | "M518Q" | "M540BF"
+                | "M841EE" | "M887FA" | "PNC110" | "XT2761-5" => "device_list_20261226",
+                _ => "device_list_20261216",
+            };
+            (row, src)
         };
         (name, src, format!("{kind}_{}", FIELDS[n]), k, FIELDS[n])
     } else {
@@ -4740,7 +4756,7 @@ mod tests {
     #[test]
     fn all_keys() {
         assert!(entry_count_self_check_ok());
-        assert_eq!(EXTRA.len(), 152);
+        assert_eq!(EXTRA.len(), 162);
         assert!(EXTRA.windows(2).all(|p| p[0].0 < p[1].0));
         for (key, original, _) in EXTRA {
             assert_eq!(normalize(original), *key);
@@ -4787,6 +4803,23 @@ mod tests {
             serde_json::from_str(&resolve(raw.to_string().as_bytes()).unwrap()).unwrap()
         };
         assert_eq!(run("NX501", "", "", "")["marketName"], "nubia Z5");
+        let razr = run("xt2761 5", "", "", "");
+        assert_eq!(razr["matchedKey"], "XT2761-5");
+        assert_eq!(razr["marketName"], "moto razr X");
+        assert_eq!(razr["modelNameSource"], "device_list_20261226");
+        assert_eq!(
+            run("M261DB", "", "", "")["modelNameSource"],
+            "device_list_20261216"
+        );
+        assert_eq!(
+            run("2610FRP38G", "", "", "")["marketName"],
+            "REDMI Pad 3 國際版"
+        );
+        assert_eq!(
+            run("2610FRP38I", "", "", "")["marketName"],
+            "REDMI Pad 3 印度版"
+        );
+        assert_eq!(run("2610FRP38", "", "", "")["matchedKey"], "");
         let a = run("CPH2747", "CPH-2747", "CPH2745IN", "");
         assert_eq!(a["matchedField"], "prop:ro.product.model");
         assert_eq!(a["matchedKey"], "CPH2747");

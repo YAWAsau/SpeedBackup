@@ -51,9 +51,8 @@ fn append(path: &Path, line: &str) -> Result {
     out.write_all(format!("{line}\n").as_bytes())
 }
 fn scope(resume: &str) -> (PathBuf, PathBuf) {
-    let env = crate::native_ui::env;
     (
-        Path::new(&env("SPEEDBACKUP_FILES")).join(".speedbackup/resume"),
+        Path::new(&crate::session_config::current().files.clone()).join(".speedbackup/resume"),
         PathBuf::from(resume),
     )
 }
@@ -176,7 +175,7 @@ impl Receipts {
         append(&j.tmp.join(".backup_manifest"), &c.keys.join("\n"))?;
         append(&j.tmp.join(".backup_done"), &format!("{name} {pkg}"))?;
         account(j, name, "skipped", "0", "resumed_committed_payloads")?;
-        log(&format!(
+        log(log::Level::Info, &format!(
             "OPERATION_RESUME_APP package={pkg} kind=backup action=skip-committed-payloads mode={}",
             c.mode
         ))?;

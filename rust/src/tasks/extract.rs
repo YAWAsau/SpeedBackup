@@ -4,18 +4,18 @@ use super::*;
 use crate::io_trace::IoTrace;
 use crate::speedscan::{
     archive_pipeline,
-    command_lifecycle::{parent_guard, wait_checked, OwnedChild},
+    command_lifecycle::{parent_guard, wait_with_tick, OwnedChild},
     restore_helpers::{self, Extract},
     tar_source, workflow,
 };
 use std::{
     fs::File,
-    io::Read,
+    io::{Read, Seek},
     os::fd::OwnedFd,
     process::{Command, Stdio},
+    time::Duration,
 };
 
-use crate::native_ui::env;
 use crate::unixsock::root_daemon_client as root;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,6 +207,7 @@ fn clear_target(
     dest: &str,
     frozen: bool,
     map: Option<&external::Mapping>,
+    admission: crate::speedscan::daemon_health::TaskFence,
     mut promote: impl FnMut(&str, &str, &[String]) -> Result,
 ) -> Result<u8> {
     let mut fields = policy.split('\x1d');
@@ -230,8 +231,14 @@ fn clear_target(
     }
     let recheck = |action| guard::before_clear(payload.tmp, payload.debug, pkg, user, action);
     let path = Path::new(dest).join(pkg);
-    let socket = env("SB_ROOT_SOCKET");
+    let socket = crate::session_config::current().sb_root_socket.clone();
     let client = root::Client { socket: &socket };
+    let mut first = if crate::speedscan::internal_tree::legacy_clear() {
+        let token = if mode == "probe" && kind == "user" {
+            guard::current_restore_token(pkg)?
+        } else { None };
+        crate::speedscan::internal_tree::FirstClear::claim(user, pkg, token)?
+    } else { None };
     if matches!(kind, "data" | "media" | "obb") {
         verify_external(
             mode,
@@ -309,7 +316,7 @@ fn clear_target(
             .args("hiddenapi", command, &args)
             .map_err(|_| error("internal clear transport failed"))?;
         if reply.code != 0 {
-            let _ = log(&format!("RESTORE_CLEAR_REJECTED pkg={pkg} user={user} payload={kind} step={step:?} rc={} retry=false",reply.code));
+            let _ = log(log::Level::Error, &format!("RESTORE_CLEAR_REJECTED pkg={pkg} user={user} payload={kind} step={step:?} rc={} retry=false",reply.code));
             return Err(error("internal clear rejected"));
         }
         if step == Probe {
@@ -317,12 +324,45 @@ fn clear_target(
                 if kind != "user" || cancelled() { return Err(invalid()); }
                 args.pop();
                 args.extend(fields.map(str::to_owned));
+                if let Some(proof) = first.take() {
+                    // Both independent workers returned LIVE before mutation.
+                    // The same reply after even one completed clear must never
+                    // enter this path. Revalidate the full install, directory,
+                    // token and task before and after the one extra stop.
+                    if !proof.untouched(&fields)? { return Err(invalid()); }
+                    let fence = crate::speedscan::daemon_health::TaskFence::check(
+                        Some(admission), true, false, "restore_first_live", || !cancelled(),
+                    )?;
+                    if !fence.admits_clear(admission, true) { return Err(invalid()); }
+                    let verify = || -> Result {
+                        let mut probe = args.clone();
+                        probe.push("verify-promotion".into());
+                        let r = client.args("hiddenapi", "restoreInternalClearFrozen", &probe)
+                            .map_err(|_| invalid())?;
+                        if r.code != 0 || r.body != b"RESTORE_PROMOTION_VERIFIED\n" || cancelled() {
+                            return Err(invalid());
+                        }
+                        Ok(())
+                    };
+                    verify()?;
+                    guard::stop_first_live(payload.tmp, payload.debug, pkg, user, fields[1])?;
+                    verify()?;
+                    let after = crate::speedscan::daemon_health::TaskFence::check(
+                        Some(fence), true, false, "restore_first_clear", || !cancelled(),
+                    )?;
+                    if !after.admits_clear(fence, true) || cancelled() { return Err(invalid()); }
+                    let r = client.args("hiddenapi", "restoreInternalClearQuiet", &args[..4])
+                        .map_err(|_| invalid())?;
+                    if r.code != 0 { return Err(invalid()); }
+                    let _ = log(log::Level::Info, &format!("RESTORE_V1_FIRST_CLEAR package={pkg} liveBefore=2"));
+                    return Ok(Receipt::Complete);
+                }
                 promote(fields[0], fields[1], &args)?;
                 if cancelled() { return Err(invalid()); }
                 let frozen = client.args("hiddenapi", "restoreInternalClearFrozen", &args)
                     .map_err(|_| error("frozen clear transport failed"))?;
                 if frozen.code != 0 { return Err(error("frozen clear rejected")); }
-                let _ = log(&format!("RESTORE_RESPAWN_FROZEN pkg={pkg} user={user}"));
+                let _ = log(log::Level::Info, &format!("RESTORE_RESPAWN_FROZEN pkg={pkg} user={user}"));
                 return Ok(Receipt::Complete);
             }
             probe_receipt(&reply.body)
@@ -400,15 +440,21 @@ impl Drop for QuietIme<'_> {
     }
 }
 impl QuietIme<'_> {
-    fn verify(&self, phase: &str) -> Result {
+    fn verify(&self, phase: &str) -> Result<bool> {
         let command = format!(
             "ATTEMPT_STATUS {} {} {} quiet-{phase} {}",
             self.user, self.pkg, self.nonce, self.token
         );
         let mut reply = Vec::new();
         let rc = root::control_into(&self.socket, &command, &mut reply);
+        // LIVE at start never armed the nonce. Re-admit only before
+        // clearing, never after a quiet check or end failed.
+        if phase == "start" && rc == 0 && reply == b"CGFREEZER_ATTEMPT result=LIVE\n" {
+            log::info!("RESTORE_ROLE_RECHECK pkg={} reason=live_before_start", self.pkg);
+            return Ok(false);
+        }
         let ok = rc == 0 && reply == b"CGFREEZER_ATTEMPT result=QUIET\n";
-        let _ = log(&format!(
+        let _ = log(crate::sblog::outcome(ok), &format!(
             "RESTORE_IME_QUIET pkg={} phase={phase} rc={rc} ok={ok} result={}",
             self.pkg,
             String::from_utf8_lossy(&reply)
@@ -420,7 +466,7 @@ impl QuietIme<'_> {
         if !ok {
             return Err(invalid());
         }
-        Ok(())
+        Ok(true)
     }
 }
 struct FrozenWrite<'a> {
@@ -438,6 +484,7 @@ impl<'a> FrozenWrite<'a> {
         prefix: &str,
         user: String,
         label: String,
+        role: Option<(String, String)>,
         promote: Option<(&str, &str, &[String])>,
     ) -> Result<Self> {
         use std::os::fd::FromRawFd;
@@ -446,7 +493,7 @@ impl<'a> FrozenWrite<'a> {
         {
             return Err(invalid());
         }
-        let owner = env("SPEEDBACKUP_MAIN_PID")
+        let owner = crate::session_config::current().main_pid.clone()
             .parse::<i32>()
             .map_err(|_| invalid())?;
         if owner <= 1 {
@@ -472,7 +519,7 @@ impl<'a> FrozenWrite<'a> {
         if let Some((_, _, identity)) = promote {
             let mut args = identity.to_vec();
             args.push("verify-promotion".into());
-            let root_socket = env("SB_ROOT_SOCKET");
+            let root_socket = crate::session_config::current().sb_root_socket.clone();
             let reply = root::Client { socket: &root_socket }
                 .args("hiddenapi", "restoreInternalClearFrozen", &args)
                 .map_err(|_| error("promotion preflight transport failed"))?;
@@ -485,20 +532,16 @@ impl<'a> FrozenWrite<'a> {
         lease.armed = true;
         if let Some((uid, token, _)) = promote {
             lease.signal("BEGIN", &format!(" promote-write {uid} {token}"), "ARMED")?;
+        } else if let Some((uid, token)) = role {
+            lease.signal("BEGIN", &format!(" role-write {uid} {token}"), "ARMED")?;
         } else {
             lease.signal("BEGIN", " write", "ARMED")?;
         }
         lease.verify("snapshotUidFrozen")?;
-        let dir = env("SPEEDBACKUP_RUN_TMPDIR");
-        if crate::speedscan::process_helpers::frozen(&[
-            dir,
-            lease.user.clone(),
-            pkg.into(),
-            label,
-            lease.snapshot.clone(),
-        ]) != 0
+        let dir = crate::session_config::current().run_tmpdir.clone();
+        if crate::speedscan::process_helpers::frozen_marker(std::path::Path::new(&dir), &lease.user, pkg, Some((&label, &lease.snapshot))).is_err()
         {
-            return Err(invalid());
+            return Err(error("frozen marker publication failed"));
         }
         Ok(lease)
     }
@@ -510,16 +553,20 @@ impl<'a> FrozenWrite<'a> {
         let mut reply = Vec::new();
         let rc = root::control_into(&self.socket, &command, &mut reply);
         if rc != 0 || reply != format!("CGFREEZER_ATTEMPT result={want}\n").as_bytes() {
-            eprintln!(
+            log::error!(
                 "RESTORE_FROZEN_WRITE pkg={} phase={op} rc={rc} expected={want}",
                 self.pkg
             );
-            return Err(invalid());
+            let status = std::str::from_utf8(&reply).ok()
+                .and_then(|v| v.trim().strip_prefix("CGFREEZER_ATTEMPT result="))
+                .filter(|v| v.len() <= 20 && v.bytes().all(|c| c.is_ascii_uppercase()))
+                .unwrap_or("INVALID");
+            return Err(error(&format!("frozen writer {op} rc={rc} status={status}")));
         }
         Ok(())
     }
     fn verify(&self, command: &str) -> Result {
-        let socket = env("SB_ROOT_SOCKET");
+        let socket = crate::session_config::current().sb_root_socket.clone();
         let client = root::Client { socket: &socket };
         let result = client
             .args(
@@ -527,9 +574,9 @@ impl<'a> FrozenWrite<'a> {
                 command,
                 &[self.user.clone(), self.pkg.into(), self.snapshot.clone()],
             )
-            .map_err(|_| invalid())?;
+            .map_err(|_| error("frozen writer verification transport failed"))?;
         if result.code != 0 {
-            return Err(invalid());
+            return Err(error(&format!("frozen writer {command} rejected rc={}", result.code)));
         }
         Ok(())
     }
@@ -583,6 +630,108 @@ struct Payload<'a> {
     progress: bool,
     staged: bool,
     expected: Option<u64>,
+    eta: Option<ArchiveIo<'a>>,
+}
+
+// Stored archive bytes, before zstd. The tar monitor sees decoded bytes and
+// cannot provide a numerator for a plan based on compressed file sizes.
+#[derive(Clone, Copy)]
+struct ArchiveIo<'a> {
+    index: usize,
+    attempt: i64,
+    projected: bool,
+    entry: &'a str,
+    total: u64,
+}
+impl<'a> ArchiveIo<'a> {
+    fn new(index: usize, entry: &'a str, total: u64) -> Option<Self> {
+        static SEQ: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        (index != 0 && total != 0 &&
+            matches!(entry, "apk" | "user" | "user_de" | "data" | "obb" | "media" | "hma" | "thanox" | "@media"))
+            .then(|| Self { index, entry, total, projected: false, attempt: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
+    }
+    fn remote(index: usize, entry: &'a str, listed: Option<u64>, planned: Option<u64>) -> Option<Self> {
+        // Only a stored length is compatible with this plan. Size can mean
+        // source-tree or install bytes, even for non-APK entries.
+        let mut sample = Self::new(index, entry, listed.or(planned)?)?;
+        sample.projected = listed.is_none();
+        Some(sample)
+    }
+    fn event(self, bytes: u64, phase: &str) -> String {
+        format!("WEBUI_EVENT ETA_IO\trestore\t{}:{}\t{}\t{bytes}\t{}\t{phase}",
+            self.index, self.attempt, self.entry, self.total)
+    }
+    fn emit(self, phase: &str) {
+        let phase = if phase == "begin" && self.projected { "stream" } else { phase };
+        let bytes = if phase == "end" { self.total } else { 0 };
+        crate::native_ui::archive_event(&format!("{}\n", self.event(bytes, phase)));
+    }
+    fn watch(self) -> Option<ArchiveSamples<'a>> {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        let path = crate::session_config::inputs().os_speedbackup_web_progress_fifo()?;
+        let output = fs::OpenOptions::new().write(true)
+            .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
+            .open(path).ok()?;
+        if !output.metadata().ok()?.file_type().is_fifo() {
+            return None;
+        }
+        Some(ArchiveSamples { item: self, output, last: 0, next: Instant::now() + SAMPLE_INTERVAL })
+    }
+}
+
+// Only the controller emits BEGIN/END. A stream worker's early EOF, including
+// a killed worker or mismatched finish receipt, can never finalize the item.
+struct ArchiveAttempt<'a>(Option<ArchiveIo<'a>>);
+impl<'a> ArchiveAttempt<'a> {
+    fn begin(item: Option<ArchiveIo<'a>>) -> Self {
+        if let Some(item) = item { item.emit("begin"); }
+        Self(item)
+    }
+    fn finish(mut self, rc: u8) {
+        if rc == 0 {
+            if let Some(item) = self.0.take() { item.emit("end"); }
+        }
+    }
+}
+impl Drop for ArchiveAttempt<'_> {
+    fn drop(&mut self) {
+        if let Some(item) = self.0 { item.emit("failed"); }
+    }
+}
+
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+struct ArchiveSamples<'a> {
+    item: ArchiveIo<'a>,
+    output: File,
+    last: u64,
+    next: Instant,
+}
+impl ArchiveSamples<'_> {
+    fn tick(&mut self, position: impl FnOnce() -> Option<u64>) -> Duration {
+        let now = Instant::now();
+        if now < self.next {
+            return self.next - now;
+        }
+        self.next = now + SAMPLE_INTERVAL;
+        if let Some(n) = position().filter(|n| *n > self.last && *n <= self.item.total) {
+            // One nonblocking write below PIPE_BUF. Never block archive I/O
+            // for an unavailable display or append a partial worker frame.
+            let frame = format!("\r\x1e{};\r", self.item.event(n, "progress"));
+            if self.output.write(frame.as_bytes()).ok() == Some(frame.len()) {
+                self.last = n;
+            }
+        }
+        SAMPLE_INTERVAL
+    }
+}
+struct FileSamples<'a> {
+    source: File,
+    samples: ArchiveSamples<'a>,
+}
+impl FileSamples<'_> {
+    fn next_frame(&mut self) -> Duration {
+        self.samples.tick(|| self.source.stream_position().ok())
+    }
 }
 fn result(validator: i32, writer: u8, gated: bool) -> u8 {
     if matches!(writer, 74 | 130) {
@@ -602,13 +751,26 @@ fn header(input: &mut impl Read) -> bool {
     input.read_exact(&mut buf).is_ok() && buf == MARK
 }
 pub(super) fn cancelled() -> bool {
-    let run = crate::native_ui::env("SPEEDBACKUP_RUN_TMPDIR");
+    let run = crate::session_config::current().run_tmpdir.clone();
     !run.is_empty()
         && (!Path::new(&run).is_dir() || marked(&Path::new(&run).join(".restore-stream-cancel")))
 }
-fn limit(mut source: File, mut sink: io::PipeWriter, size: u64) -> u8 {
-    let sent = io::copy(&mut Read::by_ref(&mut source).take(size), &mut sink)
-        .trace("extract.copy", "tar-pipe");
+fn limit(mut source: File, mut sink: io::PipeWriter, size: u64, mut samples: Option<ArchiveSamples<'_>>) -> u8 {
+    let mut copy = || -> io::Result<u64> {
+        let mut sent = 0;
+        while sent < size {
+            let left = size - sent;
+            // Keep the native File::take -> pipe io::copy path. No extra
+            // relay, reader wrapper, timer thread, or per-buffer accounting.
+            let chunk = if samples.is_some() { left.min(1024 * 1024) } else { left };
+            let n = io::copy(&mut Read::by_ref(&mut source).take(chunk), &mut sink)?;
+            sent += n;
+            if n != chunk { break; }
+            if let Some(m) = &mut samples { m.tick(|| Some(sent)); }
+        }
+        Ok(sent)
+    };
+    let sent = copy().trace("extract.copy", "tar-pipe");
     drop(sink);
     let extra = io::copy(&mut source, &mut io::sink());
     match (sent, extra) {
@@ -640,7 +802,8 @@ impl Payload<'_> {
             .trace("extract.decode", "zstd")
             .unwrap_or(67)
     }
-    fn write(&self, mut stream: File, lease: Option<&FrozenWrite>) -> Result {
+    fn write(&self, mut stream: File, lease: Option<&FrozenWrite>, root:Option<&File>,
+        created:&mut Option<crate::speedscan::private_extract::Creation>, mut samples: Option<FileSamples<'_>>) -> Result {
         let mut writer = speedbackup_native_rs::archive_command("tar")?;
         if let Some(local) = &self.local {
             writer.env("SPEEDBACKUP_TAR_PROGRESS_EXTRACT_TOTAL", local.total);
@@ -651,6 +814,15 @@ impl Payload<'_> {
             writer.args(["-b", "128"]);
         }
         writer.args(["-C", self.dest]).stdout(Stdio::null());
+        writer.env_remove("SPEEDBACKUP_PRIVATE_LABEL").env_remove("SPEEDBACKUP_PRIVATE_PIPE");
+        if let Some(fd) = root {
+            if let Ok(uid) = inventory::lookup_value(self.tmp,"uid",self.scope) {
+                if let Ok(uid) = uid.parse() {
+                    *created=crate::speedscan::private_extract::prepare(&mut writer,fd,
+                        &Path::new(self.dest).join(self.scope),uid).ok();
+                }
+            }
+        }
         parent_guard(&mut writer);
         let limit = archive_pipeline::timeout();
         let status = if let Some(lease) = lease {
@@ -674,7 +846,9 @@ impl Payload<'_> {
                 let relay = std::thread::Builder::new().spawn_scoped(threads, move || {
                     io::copy(&mut stream, &mut input).trace("extract.copy", "decoder-pipe")
                 })?;
-                let status = wait_checked(&mut child, limit, || Ok(()));
+                let status = wait_with_tick(&mut child, limit, &[], || Ok(()), || {
+                    samples.as_mut().map_or(Duration::MAX, FileSamples::next_frame)
+                });
                 drop(child);
                 relay.join().map_err(|_| invalid())??;
                 status
@@ -692,15 +866,14 @@ impl Payload<'_> {
             if let Some(m) = monitor.as_mut() {
                 m.attach(child.id());
             }
-            crate::speedscan::command_lifecycle::wait_with_tick(
+            wait_with_tick(
                 &mut child,
                 limit,
                 &[],
                 || Ok(()),
                 || {
-                    monitor
-                        .as_mut()
-                        .map_or(std::time::Duration::MAX, Monitor::next_frame)
+                    monitor.as_mut().map_or(Duration::MAX, Monitor::next_frame)
+                        .min(samples.as_mut().map_or(Duration::MAX, FileSamples::next_frame))
                 },
             )?
         };
@@ -709,7 +882,8 @@ impl Payload<'_> {
         }
         Ok(())
     }
-    fn sink(&self, mut stream: File, original: &mut Option<(File, u32, u32)>) -> Result<u8> {
+    fn sink(&self, mut stream: File, original: &mut Option<(File, u32, u32)>,
+        created: &mut Option<crate::speedscan::private_extract::Creation>, samples: Option<FileSamples<'_>>) -> Result<u8> {
         let mut lease = None;
         let mut quiet: Option<QuietIme> = None;
         let mut checkpoint = None;
@@ -727,45 +901,66 @@ impl Payload<'_> {
             }
             let (user, label) = match &self.local {
                 Some(local) => (local.user.to_owned(), local.label.to_owned()),
-                None => (env("SB_EXTRACT_USER"), env("SB_EXTRACT_LABEL")),
+                None => (crate::session_config::options().opt_sb_extract_user().to_owned(), crate::session_config::options().opt_sb_extract_label().to_owned()),
             };
             let initial = match verify(None, false, "restore_admission") {
                 Ok(v) => v,
                 Err(_) => return Ok(74),
             };
-            let socket = match guard::writer_policy(
-                self.tmp, self.debug, &user, self.scope, &label, self.entry,
+            let mut socket = match guard::writer_policy(
+                self.tmp, self.debug, &user, self.scope, &label, self.entry, None,
             ) {
                 Ok(value) => value,
                 Err(e) => {
-                    eprintln!("restore admission: {e}");
+                    log::error!("restore admission: {e}");
                     return Ok(74);
                 }
             };
+            if let guard::WriterPolicy::QuietIme(path, token) = socket {
+                let mut q = QuietIme {
+                    socket: path,
+                    token,
+                    user: user.clone(),
+                    pkg: self.scope,
+                    nonce: fs::read_to_string("/proc/sys/kernel/random/uuid")?
+                        .trim()
+                        .to_owned(),
+                };
+                match q.verify("start") {
+                    Ok(true) => {
+                        quiet = Some(q);
+                        socket = guard::WriterPolicy::Normal;
+                    }
+                    Ok(false) => {
+                        q.nonce.clear();
+                        socket = match guard::writer_policy(
+                            self.tmp, self.debug, &user, self.scope, &label, self.entry, Some(&q.token),
+                        ) {
+                            Ok(v @ guard::WriterPolicy::Frozen(_, Some(_))) => v,
+                            Ok(guard::WriterPolicy::QuietIme(path, stamp))
+                                if path == q.socket && stamp == q.token => {
+                                q.nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim().to_owned();
+                                if !matches!(q.verify("start"), Ok(true)) { return Ok(74); }
+                                quiet = Some(q);
+                                guard::WriterPolicy::Normal
+                            }
+                            _ => return Ok(74),
+                        };
+                    }
+                    Err(_) => return Ok(74),
+                }
+            }
             match socket {
                 guard::WriterPolicy::Normal => (),
-                guard::WriterPolicy::QuietIme(socket, token) => {
-                    let q = QuietIme {
-                        socket,
-                        token,
-                        user: user.clone(),
-                        pkg: self.scope,
-                        nonce: fs::read_to_string("/proc/sys/kernel/random/uuid")?
-                            .trim()
-                            .to_owned(),
-                    };
-                    if q.verify("start").is_err() {
-                        return Ok(74);
-                    }
-                    quiet = Some(q);
-                }
-                guard::WriterPolicy::Frozen(mode) => {
+                guard::WriterPolicy::QuietIme(..) => return Ok(74),
+                guard::WriterPolicy::Frozen(mode, role) => {
                     lease = match FrozenWrite::begin(
                         mode,
                         self.scope,
                         self.prefix,
                         user.clone(),
                         label.clone(),
+                        role,
                         None,
                     ) {
                         Ok(v) => Some(v),
@@ -798,6 +993,9 @@ impl Payload<'_> {
                 Ok(v) if v.admits_clear(initial, held) => v,
                 _ => return Ok(74),
             };
+            if quiet.as_ref().is_some_and(|q| !matches!(q.verify("check"), Ok(true))) {
+                return Ok(74);
+            }
             checkpoint = Some((before_clear, held));
             match clear_target(
                 self,
@@ -806,10 +1004,11 @@ impl Payload<'_> {
                 self.dest,
                 lease.is_some(),
                 self.external,
+                before_clear,
                 |uid, token, identity| {
                     if !held || lease.is_some() || quiet.is_some() { return Err(invalid()); }
                     let socket = guard::promote_writer(&user, self.scope, uid, token)?;
-                    lease = Some(FrozenWrite::begin(socket, self.scope, self.prefix, user.clone(), label.clone(), Some((uid, token, identity)))?);
+                    lease = Some(FrozenWrite::begin(socket, self.scope, self.prefix, user.clone(), label.clone(), None, Some((uid, token, identity)))?);
                     if !verify(Some(before_clear), true, "restore_promoted_clear")?
                         .accepts_after_write(before_clear, true) { return Err(invalid()); }
                     Ok(())
@@ -818,7 +1017,7 @@ impl Payload<'_> {
                 Ok(0) => (),
                 Ok(code) => return Ok(code),
                 Err(e) => {
-                    eprintln!("restore admission: {e}");
+                    log::error!("restore admission: {e}");
                     return Ok(74);
                 }
             }
@@ -854,10 +1053,10 @@ impl Payload<'_> {
         if quiet.as_ref().is_some_and(|q| q.verify("check").is_err()) {
             return Ok(74);
         }
-        let mut code = match self.write(stream, lease.as_ref()) {
+        let mut code = match self.write(stream, lease.as_ref(), original.as_ref().map(|v| &v.0),created, samples) {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("restore writer: {e}");
+                log::error!("restore writer: {e}");
                 if lease.is_some() {
                     74
                 } else {
@@ -878,7 +1077,7 @@ impl Payload<'_> {
             if !deferred {
                 let start = std::time::Instant::now();
                 let result = map.repair();
-                let _=log(&format!("RESTORE_EXTERNAL_FINISH_TIMING package={} repairAndSelinuxMs={} command=dex-rust-unix rc={}",self.scope,start.elapsed().as_millis(),u8::from(result.is_err())));
+                let _=log(crate::sblog::outcome(result.is_ok()), &format!("RESTORE_EXTERNAL_FINISH_TIMING package={} repairAndSelinuxMs={} command=dex-rust-unix rc={}",self.scope,start.elapsed().as_millis(),u8::from(result.is_err())));
                 if let Err(e) = result {
                     let _ = external::failure(&e);
                     if code == 0 {
@@ -910,18 +1109,34 @@ impl Payload<'_> {
         Ok(code)
     }
     fn extract(&self, src: File) -> Result<u8> {
+        if self.gated && matches!(self.entry, "user" | "user_de") {
+            // A retried transfer cannot inherit the last writer's proof.
+            match fs::remove_file(format!("{}.created", self.prefix)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        // A dup shares the open file description with the raw reader or
+        // zstd's stdin. Never retain a stream pipe here: that would mask EOF.
+        let samples = self.eta.filter(|_| !self.remote || self.staged).and_then(|item| {
+            Some(FileSamples { samples: item.watch()?, source: src.try_clone().ok()? })
+        });
         let (input, output) = io::pipe()?;
         std::thread::scope(|threads| {
             let validator = std::thread::Builder::new().spawn_scoped(threads, move || {
                 self.validate(src, File::from(OwnedFd::from(output)))
             })?;
             let mut original = None;
-            let writer = self.sink(File::from(OwnedFd::from(input)), &mut original);
+            let mut created=None;
+            let writer = self.sink(File::from(OwnedFd::from(input)), &mut original,&mut created, samples);
             let outcome = validator
                 .join()
                 .map_err(|_| invalid())
                 .and_then(|check| writer.map(|rc| result(check, rc, self.gated)));
-            if !matches!(outcome, Ok(0)) {
+            if matches!(outcome, Ok(0)) {
+                if let Some(proof)=created { let _=proof.publish(self.prefix); }
+            } else {
                 if let Some((fd, uid, gid)) = original {
                     use std::os::unix::fs::{fchown, MetadataExt};
                     // Never replace the primary validation / cancellation result
@@ -933,7 +1148,7 @@ impl Payload<'_> {
                         }
                         Ok(false)
                     });
-                    eprintln!("RESTORE_ROOT_OWNER_ROLLBACK pkg={} uid={uid} gid={gid} original={outcome:?} repaired={repair:?}",self.scope);
+                    log::error!("RESTORE_ROOT_OWNER_ROLLBACK pkg={} uid={uid} gid={gid} original={outcome:?} repaired={repair:?}",self.scope);
                 }
             }
             outcome
@@ -944,7 +1159,7 @@ impl Payload<'_> {
             let (input, output) = io::pipe()?;
             return std::thread::scope(|threads| {
                 let counter = std::thread::Builder::new()
-                    .spawn_scoped(threads, move || limit(source, output, n))?;
+                    .spawn_scoped(threads, move || limit(source, output, n, self.eta.and_then(ArchiveIo::watch)))?;
                 let sink = self.extract(File::from(OwnedFd::from(input)))?;
                 Ok((counter.join().map_err(|_| invalid())?, sink))
             });
@@ -1058,7 +1273,7 @@ impl Payload<'_> {
     }
 }
 fn debug_file(name: &str) -> Option<File> {
-    let debug = env("SPEED_DEBUG_RUN_DIR");
+    let debug = crate::session_config::current().speed_debug_run_dir.clone();
     let dir = Path::new(&debug);
     if !dir.is_absolute() || !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return None;
@@ -1120,10 +1335,11 @@ impl Item<'_> {
             return Err(invalid());
         }
         let file = workflow::read_regular(Path::new(src))?;
-        let size = file.metadata()?.len().to_string();
+        let stored = file.metadata()?.len();
+        let size = stored.to_string();
         let total = progress_bytes(compressed, &size, planned);
         let tag = if apk { "apk" } else { "data" };
-        let worker = env("LOCAL_POOL_JOB_DIR");
+        let worker = job.config.local_pool_job_dir.clone();
         let name = match Path::new(&worker).file_name().and_then(|n| n.to_str()) {
             Some(v) => format!("extract_worker_{v}.log"),
             None => "extract.log".to_owned(),
@@ -1171,11 +1387,14 @@ impl Item<'_> {
             staged: false,
             expected: None,
             local: Some(local),
+            eta: ArchiveIo::new(job.restore_docs.eta_index.get(),
+                if self.display.is_empty() { self.entry } else { "@media" }, stored),
         };
+        let attempt = ArchiveAttempt::begin(payload.eta);
         let rc = match payload.extract(file) {
             Ok(value) => value,
             Err(e) => {
-                eprintln!("local extraction: {e}");
+                log::error!("local extraction: {e}");
                 if self.gated {
                     74
                 } else {
@@ -1183,6 +1402,7 @@ impl Item<'_> {
                 }
             }
         };
+        attempt.finish(rc);
         let ms = start.elapsed().as_millis();
         let tail = format!("kind={tag} dest={dest}");
         line(
@@ -1201,7 +1421,7 @@ impl Item<'_> {
         } else {
             "payload_extract"
         };
-        let _=log(&format!("RESTORE_PERF_TIMING tag={stage} elapsedMs={ms} app={} package={} payload={} stream=0 file={src} size={size} rc={rc} dest={dest}",self.label,self.pkg,self.entry));
+        let _=log(crate::sblog::outcome(rc == 0), &format!("RESTORE_PERF_TIMING tag={stage} elapsedMs={ms} app={} package={} payload={} stream=0 file={src} size={size} rc={rc} dest={dest}",self.label,self.pkg,self.entry));
         if !self.display.is_empty() {
             let mode = if self.display == self.actual {
                 "original"
@@ -1213,7 +1433,7 @@ impl Item<'_> {
             } else {
                 &job.protocol
             };
-            let _ = log(&crate::speedscan::restore_report::report(
+            let _ = log(crate::sblog::outcome(rc == 0), &crate::speedscan::restore_report::report(
                 job.debug,
                 &[
                     "restore",
@@ -1274,7 +1494,7 @@ fn writer_channel(input: impl Read, mut output: impl Write) -> Result<u8> {
             let [level, msg] = args.as_slice() else {
                 return Err(invalid());
             };
-            emit_display(level, msg, false)?;
+            emit_display(level.as_ref(), msg, false)?;
             (0, String::new())
         } else {
             let [url, _, _, share] = args.as_slice() else {
@@ -1342,6 +1562,27 @@ impl Item<'_> {
             (self.src, self.dest, self.entry, self.label, self.pkg);
         let link = Endpoint::current()?;
         let staged = !apk && (media || matches!(entry, "hma" | "thanox")) && !link.pin.is_empty();
+        // Resolve the existing writer's listing once, from the same transfer
+        // context. The receipt's planned bytes (especially APK) can be decoded
+        // bytes. They must never be used for stream length validation.
+        let index = job.restore_docs.eta_index.get();
+        let listed = if index != 0 && !link.media_index.is_empty() {
+            super::listed_size(src)?.parse::<u64>().ok()
+        } else {
+            None
+        };
+        // Metadata-only estimates may drive begin/end but never the limiter.
+        let expected = listed.map(|n| n.to_string()).unwrap_or_default();
+        // Keep the original GET -> decoder pipe. Without a length-checking
+        // relay, tar percent estimates the live fraction of this archive.
+        let planned = if media || index == 0 || listed.is_some() { None } else {
+            let path = Path::new(src);
+            path.parent().and_then(Path::file_name).and_then(|parent| {
+                let key = format!("{}/{}", parent.to_str()?, path.file_name()?.to_str()?);
+                job.restore_docs.eta_inputs.borrow().get(&key).copied()
+            })
+        };
+        let eta = ArchiveIo::remote(index, if media { "@media" } else { entry }, listed, planned);
         let tag = format!("stream_extract_{entry}");
         let ext = src.rsplit('.').next().unwrap_or("");
         let mode = if self.display == self.actual {
@@ -1357,7 +1598,7 @@ impl Item<'_> {
         let start = wall_ms();
         let t0 = start.to_string();
         if !apk {
-            log(&report(
+            log(log::Level::Info, &report(
                 job.debug,
                 &["begin", label, pkg, entry, src, bytes, dest, ext, mode],
             ))?;
@@ -1397,7 +1638,7 @@ impl Item<'_> {
             self.flags,
             if self.gated { "1" } else { "0" },
             pkg,
-            "",
+            &expected,
             root,
             tail,
             enabled,
@@ -1416,10 +1657,14 @@ impl Item<'_> {
         .env("SPEEDBACKUP_TAR_PROGRESS_EXTRACT_TOTAL", total)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
+        if let Some(item) = eta.filter(|_| listed.is_some()) {
+            cmd.arg(format!("{}:{}", item.index, item.attempt));
+        }
         if let Some(file) = &raw {
             cmd.stderr(file.try_clone()?);
         }
         parent_guard(&mut cmd);
+        let attempt = ArchiveAttempt::begin(eta);
         let mut child = OwnedChild::spawn(&mut cmd)?;
         drop(cmd);
         let pid = child.id();
@@ -1446,10 +1691,11 @@ impl Item<'_> {
         if job.failed_transfer()? {
             rc = 126
         }
+        attempt.finish(rc);
         let elapsed = wall_ms().saturating_sub(start);
         let t3 = wall_ms().to_string();
         let code = rc.to_string();
-        log(&format!(
+        log(crate::sblog::outcome(watch == 0), &format!(
             "REMOTE_STREAM_WAIT tag={tag} pid={pid} watcherRc={watch}"
         ))?;
         if let Some(file) = raw.as_mut() {
@@ -1466,7 +1712,7 @@ impl Item<'_> {
             );
         }
         if !apk {
-            log(&report(
+            log(log::Level::Info, &report(
                 job.debug,
                 &[
                     "RESTORE_STREAM_PERF_STAGES",
@@ -1482,7 +1728,7 @@ impl Item<'_> {
                     &t3,
                 ],
             ))?;
-            log(&report(
+            log(crate::sblog::outcome(rc == 0), &report(
                 job.debug,
                 &[
                     "end", &t3, &t0, &code, label, pkg, entry, src, bytes, dest, ext, mode,
@@ -1490,7 +1736,7 @@ impl Item<'_> {
             ))?;
         }
         if media {
-            log(&report(
+            log(crate::sblog::outcome(rc == 0), &report(
                 job.debug,
                 &[
                     "restore",
@@ -1514,7 +1760,7 @@ impl Item<'_> {
         } else {
             "payload_extract"
         };
-        log(&format!("RESTORE_PERF_TIMING tag={stage} elapsedMs={elapsed} app={label} package={pkg} payload={entry} stream=1 src={src} size={bytes} rc={rc} dest={dest} trueStream={} staged={}",u8::from(!staged),u8::from(staged)))?;
+        log(crate::sblog::outcome(rc == 0), &format!("RESTORE_PERF_TIMING tag={stage} elapsedMs={elapsed} app={label} package={pkg} payload={entry} stream=1 src={src} size={bytes} rc={rc} dest={dest} trueStream={} staged={}",u8::from(!staged),u8::from(staged)))?;
         Ok(rc)
     }
 }
@@ -1550,6 +1796,7 @@ pub(super) fn prepare(
         compressed: src.ends_with(".zst"),
         progress,
         staged: false,
+        eta: None,
         expected: if size.is_empty() {
             None
         } else {
@@ -1576,6 +1823,12 @@ pub(super) fn prepare(
     Ok(())
 }
 pub(super) fn run(j: &Session, args: &[String]) -> Result {
+    let (args, index, attempt) = if args.len() == 13 {
+        let (id, seq) = args[12].split_once(':').ok_or_else(invalid)?;
+        (&args[..12], id.parse::<usize>().map_err(io::Error::other)?, seq.parse::<i64>().map_err(io::Error::other)?)
+    } else {
+        (args, 0, 0)
+    };
     let [mode, src, dest, prefix, top, flags, gate, pkg, expected, root, tail, progress] = args
     else {
         return Err(invalid());
@@ -1600,13 +1853,18 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
     } else {
         expected
     };
-    let wire = env("SB_EXTRACT_EXTERNAL");
+    let wire = crate::session_config::options().opt_sb_extract_external().to_owned();
     let mapping = if gated && !wire.is_empty() {
         Some(external::Mapping::decode(&wire)?)
     } else {
         None
     };
-    let entry = env("SB_EXTRACT_ENTRY");
+    let entry = crate::session_config::options().opt_sb_extract_entry().to_owned();
+    let expected = if expected.is_empty() {
+        None
+    } else {
+        Some(expected.parse().map_err(io::Error::other)?)
+    };
     let payload = Payload {
         entry: &entry,
         tmp: j.tmp,
@@ -1624,11 +1882,10 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
         compressed,
         progress: progress == "1",
         staged: mode == "staged",
-        expected: if expected.is_empty() {
-            None
-        } else {
-            Some(expected.parse().map_err(io::Error::other)?)
-        },
+        eta: expected.and_then(|total| ArchiveIo::new(index,
+            if pkg.is_empty() && top != "@apk" { "@media" } else { &entry }, total))
+            .map(|item| ArchiveIo { attempt, ..item }),
+        expected,
     };
     let rc = payload.execute(j, root, tail)?;
     if rc != 0 {
@@ -1639,6 +1896,70 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restore_eta_uses_the_decoder_input_offset_without_moving_it() -> io::Result<()> {
+        let scope = Scope::child(&std::env::temp_dir(), "eta-source")?;
+        let path = scope.0.join("user.tar.zst");
+        fs::write(&path, b"abcdefgh")?;
+        let mut decoder = File::open(path)?;
+        let item = ArchiveIo::new(3, "user", decoder.metadata()?.len()).unwrap();
+        assert_eq!(item.event(0, "begin"), format!("WEBUI_EVENT ETA_IO\trestore\t3:{}\tuser\t0\t8\tbegin", item.attempt));
+        let (mut reader, output) = io::pipe()?;
+        let mut clock = FileSamples {
+            source: decoder.try_clone()?,
+            samples: ArchiveSamples {
+                item, output: File::from(OwnedFd::from(output)), last: 0, next: Instant::now(),
+            },
+        };
+        decoder.read_exact(&mut [0; 3])?;
+        clock.next_frame();
+        clock.samples.next = Instant::now();
+        clock.next_frame();
+        let mut suffix = String::new();
+        decoder.read_to_string(&mut suffix)?;
+        assert_eq!(suffix, "defgh");
+        drop(clock);
+        let mut frame = String::new();
+        reader.read_to_string(&mut frame)?;
+        assert_eq!(frame, format!("\r\x1eWEBUI_EVENT ETA_IO\trestore\t3:{}\tuser\t3\t8\tprogress;\r", item.attempt));
+        assert!(ArchiveIo::new(0, "user", 8).is_none());
+        assert!(ArchiveIo::new(1, "apk", 0).is_none());
+        assert!(ArchiveIo::new(2, "media\tend", 8).is_none());
+        assert!(ArchiveIo::remote(2, "apk", None, None).is_none());
+        assert_eq!(ArchiveIo::remote(2, "apk", Some(512), Some(8192)).unwrap().total, 512);
+        assert_eq!(ArchiveIo::remote(2, "data", None, Some(1024)).unwrap().total, 1024);
+        assert!(ArchiveIo::remote(2, "data", None, None).is_none());
+        assert!(ArchiveIo::remote(0, "media", Some(100), None).is_none());
+        Ok(())
+    }
+    #[test]
+    fn restore_eta_stream_still_rejects_short_and_extra_input() -> io::Result<()> {
+        for (bytes, rc) in [(b"abc".as_slice(), 75), (b"abcd", 0), (b"abcde", 75)] {
+            let (source, mut upstream) = io::pipe()?;
+            upstream.write_all(bytes)?;
+            drop(upstream);
+            let (mut target, sink) = io::pipe()?;
+            let (mut events, output) = io::pipe()?;
+            let samples = ArchiveSamples {
+                item: ArchiveIo::new(7, "apk", 4).unwrap(),
+                output: File::from(OwnedFd::from(output)),
+                last: 0,
+                next: Instant::now(),
+            };
+            let attempt = samples.item.attempt;
+            assert_eq!(limit(File::from(OwnedFd::from(source)), sink, 4, Some(samples)), rc);
+            let mut sent = Vec::new();
+            target.read_to_end(&mut sent)?;
+            assert_eq!(sent, &bytes[..bytes.len().min(4)]);
+            let mut frame = String::new();
+            events.read_to_string(&mut frame)?;
+            if bytes.len() >= 4 {
+                assert_eq!(frame, format!("\r\x1eWEBUI_EVENT ETA_IO\trestore\t7:{attempt}\tapk\t4\t4\tprogress;\r"));
+            }
+            assert!(!frame.contains("\tend"));
+        }
+        Ok(())
+    }
     #[test]
     fn package_marker_is_exact_and_does_not_consume_tar() {
         let mut valid = b"SB-PACKAGE-OK\narchive".as_slice();

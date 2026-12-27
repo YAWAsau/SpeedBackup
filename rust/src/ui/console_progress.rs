@@ -1,6 +1,9 @@
 //! Authoritative backend progress & high-precision ETA tracker for web_console.
 //! Survives APK background kills, restarts, and log tail truncation.
 use std::collections::{HashSet, VecDeque};
+#[path = "console_eta.rs"]
+mod console_eta;
+use console_eta::Estimate;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JobMode {
@@ -62,10 +65,45 @@ struct Frame {
     creating: bool,
 }
 
+// Owned by the backend job, not by an APK connection, log window or ETA stage.
+struct RunSnapshot {
+    started_ms: u64,
+    ended_ms: u64,
+    counts: Option<[u32; 4]>,
+}
+
+fn run_counts(fields: &str) -> Option<[u32; 4]> {
+    let mut counts = [None; 4];
+    for token in fields.split_ascii_whitespace() {
+        let (name, value) = token.split_once('=')?;
+        let slot = match name {
+            "succeeded" => 0,
+            "failed" => 1,
+            "skipped" => 2,
+            "total" => 3,
+            _ => return None,
+        };
+        if counts[slot].is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        counts[slot] = Some(value.parse::<u32>().ok().filter(|n| *n <= i32::MAX as u32)?);
+    }
+    let [s, f, k, t] = counts;
+    let counts = [s?, f?, k?, t?];
+    let total = u64::from(counts[3]);
+    let accounted = counts[..3].iter().copied().map(u64::from).sum::<u64>();
+    // Interrupted jobs can still have unprocessed entries.
+    (total > 0 && accounted <= total).then_some(counts)
+}
+
 pub(super) struct ConsoleProgress {
+    run: Option<RunSnapshot>,
     line_buf: Vec<u8>,
     discard_line: bool,
     mode: JobMode,
+    backup_cost: Estimate,
+    restore_cost: Estimate,
+    media_cost: Estimate,
     // Current display snapshot (survives APK kill / tail truncation)
     pub kind: String,
     pub pkg: String,
@@ -81,6 +119,7 @@ pub(super) struct ConsoleProgress {
     // Backup byte-accurate estimator (ARCHIVE_PLAN + ARCHIVE_ENTRY + live tar)
     b_start: f64,
     b_last_event: f64,
+    b_remote: Option<bool>,
     b_total: u64,
     b_count: u64,
     b_finished: u64,
@@ -110,6 +149,7 @@ pub(super) struct ConsoleProgress {
     r_last_cur: u32,
     r_last_advance: f64,
     r_planned_apps: u32,
+    r_local_bytes: bool,
     parallel_restore_done: Option<u32>,
     r_planned_tail: u32,
     r_tail_done: u32,
@@ -132,9 +172,13 @@ pub(super) struct ConsoleProgress {
 impl Default for ConsoleProgress {
     fn default() -> Self {
         Self {
+            run: None,
             line_buf: Vec::new(),
             discard_line: false,
             mode: JobMode::Unknown,
+            backup_cost: Estimate::default(),
+            restore_cost: Estimate::default(),
+            media_cost: Estimate::default(),
             kind: "app".into(),
             pkg: String::new(),
             app: String::new(),
@@ -147,6 +191,7 @@ impl Default for ConsoleProgress {
             fallback_overall: None,
             b_start: 0.0,
             b_last_event: 0.0,
+            b_remote: None,
             b_total: 0,
             b_count: 0,
             b_finished: 0,
@@ -172,6 +217,7 @@ impl Default for ConsoleProgress {
             r_last_cur: 0,
             r_last_advance: 0.0,
             r_planned_apps: 0,
+            r_local_bytes: false,
             parallel_restore_done: None,
             r_planned_tail: 0,
             r_tail_done: 0,
@@ -306,6 +352,32 @@ pub(super) fn proc_uptime_secs() -> f64 {
 }
 
 impl ConsoleProgress {
+    pub(super) fn start_run(&mut self, started_ms: u64) {
+        self.run = Some(RunSnapshot { started_ms, ended_ms: 0, counts: None });
+    }
+
+    pub(super) fn finish_run(&mut self, now: u64) {
+        if let Some(run) = self.run.as_mut() {
+            if run.ended_ms == 0 && run.started_ms > 0 && now >= run.started_ms {
+                run.ended_ms = now;
+            }
+        }
+    }
+
+    pub(super) fn clear_run(&mut self) {
+        self.run = None;
+    }
+
+    pub(super) fn run_fields_json(&self) -> String {
+        let (start, end, counts) = self.run.as_ref()
+            .map(|r| (r.started_ms, r.ended_ms, r.counts))
+            .unwrap_or_default();
+        let summary = counts.map_or_else(|| "null".to_owned(), |[s, f, k, t]| {
+            format!(r#"{{"succeeded":{s},"failed":{f},"skipped":{k},"total":{t}}}"#)
+        });
+        format!(r#""runStartedAtMs":{start},"runEndedAtMs":{end},"runSummary":{summary}"#)
+    }
+
     pub(super) fn reset(&mut self) {
         let revision = self.icon_revision.wrapping_add(1);
         *self = Self::default();
@@ -328,8 +400,10 @@ impl ConsoleProgress {
     }
 
     fn reset_backup(&mut self) {
+        self.backup_cost = Estimate::default();
         self.b_start = 0.0;
         self.b_last_event = 0.0;
+        self.b_remote = None;
         self.b_total = 0;
         self.b_count = 0;
         self.b_finished = 0;
@@ -416,17 +490,100 @@ impl ConsoleProgress {
         }
     }
 
+    fn eta_event(&mut self, event: &str, now: f64) -> bool {
+        let fields: Vec<_> = event.split('\t').take(9).collect();
+        match fields.as_slice() {
+            ["ETA_LOCATION", "backup", start, location @ ("local" | "remote")]
+                if self.mode == JobMode::Backup
+                    && self.b_remote.is_none()
+                    && self.b_total > 0
+                    && start.parse::<f64>().ok() == Some(self.b_start) =>
+            {
+                self.b_remote = Some(*location == "remote");
+                true
+            }
+            ["ETA_PLAN", kind, count, bytes, location @ ..] if location.len() <= 1 => {
+                let Ok(n @ 1..=1_000_000) = count.parse::<u32>() else {
+                    return false;
+                };
+                let total = bytes.parse::<u64>().unwrap_or(0);
+                let remote = location.first() == Some(&"remote");
+                match *kind {
+                    "restore" => {
+                        self.r_local_bytes = total > 0
+                            && n == self.r_planned_apps
+                            && location.first() == Some(&"local");
+                        self.restore_cost = Estimate::plan(n, total, true, remote);
+                        self.restore_cost.local_decoder = self.r_local_bytes;
+                    }
+                    "media_backup" | "media_restore" | "media_input" => {
+                        let restore = *kind != "media_backup";
+                        self.mode = if restore {
+                            JobMode::Restore
+                        } else {
+                            JobMode::Backup
+                        };
+                        self.media_cost = Estimate::plan(n, total, restore, remote);
+                    }
+                    _ => return false,
+                }
+                true
+            }
+            ["ETA_ITEM", kind, index, budget, phase] => {
+                let (Ok(id), Ok(bytes)) = (index.parse::<u32>(), budget.parse::<u64>()) else {
+                    return false;
+                };
+                let plan = match *kind {
+                    "restore" => &mut self.restore_cost,
+                    "media_backup" if self.mode == JobMode::Backup => &mut self.media_cost,
+                    "media_restore" | "media_input" if self.mode == JobMode::Restore => {
+                        &mut self.media_cost
+                    }
+                    _ => return false,
+                };
+                plan.item_event(id, bytes, phase, now);
+                true
+            }
+            ["ETA_MEDIA_IO", phase] if self.kind == "media" => self.media_cost.media_io(phase, now),
+            ["ETA_IO", "restore", index, key, bytes, total, phase] => {
+                let (index, attempt) = index.split_once(':').unwrap_or((index, "0"));
+                let Ok(attempt @ 0..) = attempt.parse::<i64>() else {
+                    return false;
+                };
+                let (Ok(id), Ok(n), Ok(b)) = (index.parse(), bytes.parse(), total.parse()) else {
+                    return false;
+                };
+                let plan = if *key == "@media" {
+                    &mut self.media_cost
+                } else {
+                    &mut self.restore_cost
+                };
+                plan.stream(id, key, attempt, phase, n, b, now)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn ingest_line(&mut self, line: &str, now: f64) {
         if let Some(rest) = line.strip_prefix("WEBUI_EVENT ") {
-            if let Some(fields) = rest.strip_prefix("LOCAL_WORKER\t") {
+            if let Some(fields) = rest.strip_prefix("RUN_SUMMARY ") {
+                // stdout can still drain after the terminal RESULT RPC.
+                if let Some(run) = self.run.as_mut() {
+                    if let Some(counts) = run_counts(fields) {
+                        run.counts = Some(counts);
+                    }
+                }
+            } else if rest.starts_with("ETA_") {
+                self.eta_event(rest, now);
+            } else if let Some(fields) = rest.strip_prefix("LOCAL_WORKER\t") {
                 if let Some((old, user)) = fields
                     .rsplit_once('\t')
                     .filter(|(old, _)| old.split('\t').count() == 9)
                 {
                     self.icon_user = user.parse::<u32>().ok().filter(|u| *u <= 99999);
-                    self.worker_event(old);
+                    self.worker_event(old, now);
                 } else {
-                    self.worker_event(fields);
+                    self.worker_event(fields, now);
                 }
             } else if let Some(op) = rest.strip_prefix("LOCAL_WORKERS_END\t") {
                 self.workers.retain(|w| w.op != op);
@@ -539,6 +696,8 @@ impl ConsoleProgress {
                 if !(3..=320).contains(&key.len()) || self.b_settled.contains(key) {
                     return;
                 }
+                self.backup_cost
+                    .archive_event(key, attempt, state, budget, t);
                 match state {
                     "begin" | "failed" if self.parallel_backup => return,
                     "begin" => {
@@ -606,7 +765,9 @@ impl ConsoleProgress {
                     let tail = f[1].parse::<u32>().unwrap_or(0);
                     if apps != 0 || tail != 0 {
                         self.mode = JobMode::Restore;
+                        self.restore_cost = Estimate::default();
                         self.r_planned_apps = apps;
+                        self.r_local_bytes = false;
                         self.parallel_restore_done = None;
                         self.r_planned_tail = tail;
                         self.r_tail_done = 0;
@@ -655,6 +816,20 @@ impl ConsoleProgress {
                         if let Some((a, b)) = cnt.split_once('/') {
                             if let (Ok(cur), Ok(tot)) = (a.parse::<u32>(), b.parse::<u32>()) {
                                 if tot > 0 && cur <= tot {
+                                    if self.kind == "app" && self.b_total > 0 {
+                                        if self.backup_cost.items() != tot {
+                                            let remote = self.b_remote.unwrap_or_else(|| {
+                                                let config = crate::session_config::inputs();
+                                                matches!(config.text_remote_type().as_deref(), Ok("webdav" | "smb"))
+                                                    && config.text_backup_location().as_deref() != Ok("local")
+                                            });
+                                            self.backup_cost =
+                                                Estimate::plan(tot, self.b_total, false, remote);
+                                        }
+                                        if !self.parallel_backup && cur > 0 {
+                                            self.backup_cost.serial_app(cur, pkg, now);
+                                        }
+                                    }
                                     if self.kind == "tail" {
                                         if self.r_planned_tail == 0 {
                                             self.r_planned_tail = tot;
@@ -803,7 +978,7 @@ impl ConsoleProgress {
         }
     }
 
-    fn worker_event(&mut self, body: &str) {
+    fn worker_event(&mut self, body: &str, now: f64) {
         let mut f = body.split('\t');
         let (
             Some(op),
@@ -852,6 +1027,9 @@ impl ConsoleProgress {
             .position(|w| w.index == index && w.op == op && w.pkg == pkg);
         match stage {
             "start" if at.is_none() && self.workers.len() < 3 => {
+                if op == "backup" {
+                    self.backup_cost.begin(index, 0, pkg, now);
+                }
                 self.workers.push(WorkerProgress {
                     op: op.into(),
                     index,
@@ -881,6 +1059,9 @@ impl ConsoleProgress {
             }
             "done" | "failed" => {
                 if let Some(i) = at {
+                    if op == "backup" {
+                        self.backup_cost.finish(index, now);
+                    }
                     self.workers.remove(i);
                 }
             }
@@ -889,6 +1070,14 @@ impl ConsoleProgress {
     }
 
     pub(super) fn ingest_worker_frame(&mut self, raw: &str) -> bool {
+        if let Some(event) = raw
+            .strip_prefix("WEBUI_EVENT ")
+            .and_then(|s| s.strip_suffix(';'))
+        {
+            return event.starts_with("ETA_IO\trestore\t")
+                && event.ends_with("\tprogress")
+                && self.eta_event(event, proc_uptime_secs());
+        }
         // The FIFO reader may show a partial final line. Only a complete frame
         // for the active package AND payload can update a live row.
         let Some(body) = raw
@@ -928,6 +1117,10 @@ impl ConsoleProgress {
         if w.sample == sample {
             return false;
         }
+        if op == "backup" && self.parallel_backup {
+            self.backup_cost
+                .archive_progress(index, entry, bytes, proc_uptime_secs());
+        }
         w.sample = sample;
         true
     }
@@ -950,6 +1143,13 @@ impl ConsoleProgress {
         let Some(frame) = parse_frame(line) else {
             return;
         };
+        if self.kind == "media" && frame.creating == (self.mode == JobMode::Backup) {
+            self.media_cost.media_progress(frame.bytes as u64, now);
+        } else if self.kind == "restore_app" && !frame.creating {
+            if let Some(pct) = frame.percent {
+                self.restore_cost.decoder_fraction(pct, now);
+            }
+        }
         self.speed = frame.speed;
         self.size = format_bytes_short(frame.bytes);
         if frame.creating {
@@ -972,6 +1172,16 @@ impl ConsoleProgress {
                         } else if prev.is_some_and(|p| frame.bytes > p) {
                             self.b_live = frame.bytes.clamp(0.0, item.budget as f64);
                             self.b_last_frame_at = now;
+                            if let Some((pkg, entry)) = item.key.split_once('/') {
+                                if let Some(index) = self.backup_cost.app_index(pkg) {
+                                    self.backup_cost.archive_progress(
+                                        index,
+                                        entry,
+                                        self.b_live as u64,
+                                        now,
+                                    );
+                                }
+                            }
                             self.b_last_advance = now;
                             let done = self.b_finished as f64 + self.b_live;
                             self.push_backup_point(now, done);
@@ -998,6 +1208,14 @@ impl ConsoleProgress {
     fn backup_tail_rem_sec(&self, now: f64) -> f64 {
         if self.b_tail_planned == 0 {
             return 0.0;
+        }
+        // Local archive runs end about half a second after the last receipt.
+        // There is no index upload. Charge optional Wi-Fi/communications work
+        // only if it actually starts. Keep the legacy estimate for unmarked plans.
+        if self.b_remote == Some(false)
+            && (!self.b_tail_started || self.b_tail_done >= self.b_tail_planned.saturating_sub(1))
+        {
+            return 0.5;
         }
         let rem_steps = self.b_tail_planned.saturating_sub(self.b_tail_done).max(1) as f64;
         if !self.b_tail_started {
@@ -1061,14 +1279,66 @@ impl ConsoleProgress {
 
     fn backup_eta_raw(&self, now: f64) -> Option<f64> {
         let tail_rem = self.backup_tail_rem_sec(now);
-        if self.b_tail_started {
-            return Some(tail_rem.max(1.0));
-        }
         if self.kind == "media" && self.r_kind == "media" && self.r_total > 0 {
             let post_tail = if self.b_total > 0 { tail_rem } else { 0.0 };
+            if self.media_cost.warming() {
+                return None;
+            }
+            if let Some(eta) = self.media_cost.estimate(now, post_tail, None) {
+                return Some(eta);
+            }
             return self
                 .item_eta_raw(now, post_tail)
                 .or_else(|| (post_tail > 0.0).then_some(post_tail.max(1.0)));
+        }
+        if self.b_tail_started {
+            return Some(tail_rem.max(1.0));
+        }
+        let completed = if self.r_kind == "app" {
+            self.r_completed
+        } else {
+            0
+        };
+        let mixed_local = self.b_remote == Some(false) && !self.parallel_backup
+            && self.backup_cost.items() > 0 && self.b_count > self.backup_cost.items() as u64
+            && self.b_skipped == 0 && completed == 0;
+        if mixed_local && self.b_settled.is_empty()
+            && self.b_active.as_ref().is_some_and(|a| a.budget > 0 && a.budget <= self.b_total / 4)
+            && self.backup_cost.initial_apk(now)
+        {
+            return None;
+        }
+        if self.backup_cost.ready() {
+            let live = if self.parallel_backup {
+                self.backup_cost.archive_live()
+            } else {
+                self.b_live as u64
+            };
+            let remaining = self
+                .b_total
+                .saturating_sub(self.b_skipped)
+                .saturating_sub(self.b_finished)
+                .saturating_sub(live);
+            if let Some(eta) =
+                self.backup_cost
+                    .estimate(now, tail_rem, Some((remaining, completed)))
+            {
+                let eta = if mixed_local && self.b_settled.len() == 1
+                    && self.b_finished > 0 && self.b_finished <= self.b_total / 4
+                {
+                    eta + self.backup_cost.mixed_io_reserve(remaining)
+                } else { eta };
+                if self.b_remote == Some(false)
+                    && !self.parallel_backup
+                    && self.b_prev_frame.is_none()
+                {
+                    if let Some(active) = &self.b_active {
+                        let elapsed = self.backup_cost.unreported_io(now, remaining, active.attempt);
+                        return Some((eta - elapsed).max(1.0));
+                    }
+                }
+                return Some(eta);
+            }
         }
         if self.b_total > 0
             && now >= self.b_last_event
@@ -1105,8 +1375,18 @@ impl ConsoleProgress {
             } else {
                 0.0
             };
+            let rate = if self.backup_cost.items() > 0 {
+                self.backup_cost
+                    .fallback_rate(done, total_elapsed, completed)
+                    .unwrap_or(rate)
+            } else {
+                rate
+            };
             if rate > 0.0 && rate.is_finite() {
-                let rem_sec = (remaining / rate - pause.min(15.0)).max(1.0) + tail_rem;
+                let rem_sec = (remaining / rate + self.backup_cost.fixed(completed)
+                    - pause.min(15.0))
+                .max(1.0)
+                    + tail_rem;
                 if rem_sec.is_finite() && rem_sec < u64::MAX as f64 {
                     return Some(rem_sec.max(1.0));
                 }
@@ -1153,6 +1433,12 @@ impl ConsoleProgress {
     fn tail_rem_sec(&self, now: f64) -> f64 {
         if self.r_planned_tail == 0 {
             return 0.0;
+        }
+        // Local app-only batches have two mandatory passes (apply state and
+        // release/check guards). Together they took about a second. Optional
+        // media, Wi-Fi or communications steps keep the existing estimator.
+        if self.r_local_bytes && self.r_planned_tail == 2 {
+            return 1.0;
         }
         let rem_steps = self.r_planned_tail.saturating_sub(self.r_tail_done).max(1) as f64;
         if !self.r_tail_started {
@@ -1249,12 +1535,32 @@ impl ConsoleProgress {
             } else {
                 0.0
             };
+            if self.kind == "media" {
+                if self.media_cost.warming() {
+                    return None;
+                }
+                if let Some(eta) = self.media_cost.estimate(now, post_tail, None) {
+                    return Some(eta);
+                }
+            }
             return self
                 .item_eta_raw(now, post_tail)
                 .or_else(|| (post_tail > 0.0).then_some(post_tail.max(1.0)));
         }
         if self.r_tail_started && self.r_planned_tail > 0 {
             return Some(tail_rem.max(1.0));
+        }
+        if self.kind == "restore_app" {
+            // Avoid seeding smooth() with a tail-only estimate while waiting
+            // for the first measured input. Missing plans keep item-rate ETA.
+            if self.restore_cost.warming()
+                || (self.r_local_bytes && self.restore_cost.awaiting_interval())
+            {
+                return None;
+            }
+            if let Some(eta) = self.restore_cost.estimate(now, tail_rem, None) {
+                return Some(eta);
+            }
         }
         self.item_eta_raw(now, tail_rem)
     }
@@ -1379,6 +1685,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn run_summary_survives_split_delivery_and_unprocessed_entries() {
+        let mut p = ConsoleProgress::default();
+        let summary = b"WEBUI_EVENT RUN_SUMMARY succeeded=3 failed=1 skipped=2 total=12\r\n";
+        for split in 0..=summary.len() {
+            p.reset();
+            p.start_run(10_000);
+            p.ingest_bytes(&summary[..split], 11.0);
+            p.finish_run(25_500);
+            p.ingest_bytes(&summary[split..], 26.0);
+            p.finish_run(99_000);
+            assert_eq!(
+                p.run_fields_json(),
+                r#""runStartedAtMs":10000,"runEndedAtMs":25500,"runSummary":{"succeeded":3,"failed":1,"skipped":2,"total":12}"#
+            );
+        }
+        p.clear_run();
+        p.ingest_bytes(summary, 101.0);
+        assert!(p.run_fields_json().contains(r#""runSummary":null"#));
+        p.start_run(102_000);
+        assert_eq!(
+            p.run_fields_json(),
+            r#""runStartedAtMs":102000,"runEndedAtMs":0,"runSummary":null"#
+        );
+    }
+
+    #[test]
+    fn run_summary_zero_attempts_and_invalid_replacements() {
+        assert_eq!(run_counts("succeeded=0 failed=0 skipped=5 total=5"), Some([0,0,5,5]));
+        assert_eq!(run_counts("total=5 failed=0 skipped=0 succeeded=0"), Some([0,0,0,5]));
+        let mut p = ConsoleProgress::default();
+        p.start_run(1);
+        p.ingest_line("WEBUI_EVENT RUN_SUMMARY succeeded=0 failed=0 skipped=5 total=5", 1.0);
+        for fields in [
+            "succeeded=0 failed=0 skipped=0 total=0",
+            "succeeded=4 failed=1 skipped=1 total=5",
+            "succeeded=0 failed=-1 skipped=0 total=1",
+            "succeeded=0 failed=0 skipped=0 total=2147483648",
+            "succeeded=2147483647 failed=2147483647 skipped=1 total=2147483647",
+            "succeeded=1 failed=0 skipped=0",
+            "succeeded=1 failed=0 skipped=0 total=1 total=2",
+        ] {
+            assert_eq!(run_counts(fields), None);
+            p.ingest_line(&format!("WEBUI_EVENT RUN_SUMMARY {fields}"), 2.0);
+            assert_eq!(p.run.as_ref().unwrap().counts, Some([0,0,5,5]));
+        }
+        p.reset();
+        assert!(p.run.is_none());
+    }
+
+    #[test]
     fn validation_counts_reset_between_phases() {
         let mut p = ConsoleProgress::default();
         for (kind, count, pct) in [
@@ -1485,6 +1841,100 @@ mod tests {
         assert_eq!(p.restore_pct(220.0), Some(97));
         let tail_eta = p.restore_eta_raw(220.0).unwrap();
         assert!(tail_eta >= 25.0 && tail_eta <= 26.0, "got {tail_eta}");
+    }
+
+    #[test]
+    fn local_restore_does_not_seed_eta_from_one_decoder_read() {
+        let mut p = ConsoleProgress::default();
+        p.ingest_bytes(
+            b"WEBUI_EVENT RESTORE_PLAN\t3\t2\nWEBUI_EVENT ETA_PLAN\trestore\t3\t755039560\tlocal\nWEBUI_EVENT ETA_ITEM\trestore\t1\t488456603\tbegin\nWEBUI_EVENT OVERLAY_ITEM\trestore_app\t1/3\tcom.a\tA\n",
+            1.0,
+        );
+        p.ingest_line("WEBUI_EVENT ETA_IO\trestore\t1:1\tuser\t0\t488456333\tbegin", 1.32);
+        p.ingest_line("WEBUI_EVENT ETA_IO\trestore\t1:1\tuser\t1966125\t488456333\tprogress", 1.83);
+        assert!(p.snapshot_json(1.93, false).contains("\"etaSec\":null"));
+        assert!(p.smooth_eta.is_none());
+        p.ingest_line("WEBUI_EVENT ETA_IO\trestore\t1:1\tuser\t56362250\t488456333\tprogress", 2.08);
+        assert!(p.restore_eta_raw(2.18).is_some_and(|v| (8.0..10.0).contains(&v)));
+
+        let mut q = ConsoleProgress::default();
+        q.ingest_bytes(b"WEBUI_EVENT RESTORE_PLAN\t2\t2\nWEBUI_EVENT ETA_PLAN\trestore\t2\t2000\tlocal\nWEBUI_EVENT ETA_ITEM\trestore\t1\t1000\tbegin\nWEBUI_EVENT OVERLAY_ITEM\trestore_app\t1/2\tcom.a\tA\n", 1.0);
+        q.ingest_line("WEBUI_EVENT ETA_IO\trestore\t1\tuser\t0\t1000\tbegin", 1.2);
+        q.ingest_line("WEBUI_EVENT ETA_IO\trestore\t1\tuser\t1000\t1000\tend", 1.8);
+        assert!(q.restore_eta_raw(1.8).is_some());
+    }
+
+    #[test]
+    fn local_restore_tail_requires_app_only_plan_with_known_bytes() {
+        for (count, bytes, location, steps, expected) in [
+            (3, "4000", "\tlocal", 2, 1.0),
+            (3, "4000", "\tremote", 2, 10.0),
+            (3, "4000", "", 2, 10.0),
+            (3, "-", "\tlocal", 2, 10.0),
+            (3, "0", "\tlocal", 2, 10.0),
+            (2, "4000", "\tlocal", 2, 10.0),
+            (3, "4000", "\tlocal", 3, 15.0),
+        ] {
+            let mut p = ConsoleProgress::default();
+            p.ingest_line(&format!("WEBUI_EVENT RESTORE_PLAN\t3\t{steps}"), 1.0);
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_PLAN\trestore\t{count}\t{bytes}{location}"),
+                2.0,
+            );
+            assert_eq!(p.tail_rem_sec(3.0), expected);
+            p.ingest_line(&format!("WEBUI_EVENT OVERLAY_ITEM\ttail\t1/{steps}\t-\tstate"), 8.0);
+            assert_eq!(p.restore_eta_raw(8.0), Some(expected));
+            p.ingest_line("WEBUI_EVENT RESTORE_PLAN\t3\t2", 15.0);
+            assert_eq!(p.tail_rem_sec(15.0), 10.0);
+        }
+    }
+
+    #[test]
+    fn mixed_backup_does_not_seed_from_the_first_apk_burst() {
+        let mut p = ConsoleProgress::default();
+        p.ingest_line("WEBUI_EVENT ARCHIVE_PLAN\t1\t3710003200\t12", 1.0);
+        p.ingest_line("WEBUI_EVENT ETA_LOCATION\tbackup\t1\tlocal", 1.0);
+        p.ingest_line("WEBUI_EVENT OVERLAY_ITEM\tapp\t1/3\tcom.a\tA", 1.0);
+        p.ingest_line("WEBUI_EVENT ARCHIVE_ENTRY\t1\t1.5\tcom.a/apk\tbegin\t387819520\t1", 1.5);
+        p.backup_cost.archive_progress(1, "apk", 27000000, 1.7);
+        assert!(p.backup_eta_raw(1.7).is_none());
+        assert!(p.backup_eta_raw(7.6).is_some());
+        p.ingest_line("WEBUI_EVENT ARCHIVE_ENTRY\t1\t7.7\tcom.a/apk\tsuccess\t387819520\t1", 7.7);
+        assert!(p.backup_eta_raw(7.7).is_some_and(|s| s > 75.0 && s < 100.0));
+        p.ingest_line("WEBUI_EVENT ARCHIVE_ENTRY\t1\t8\tcom.a/data\tbegin\t1766184960\t2", 8.0);
+        p.backup_cost.archive_progress(1, "data", 400000000, 18.0);
+        assert_eq!(p.backup_cost.mixed_io_reserve(4000000), 0.0);
+    }
+
+    #[test]
+    fn backup_tail_only_shortens_for_the_matching_local_archive_plan() {
+        let mut p = ConsoleProgress::default();
+        p.ingest_line("WEBUI_EVENT ARCHIVE_PLAN\t1\t2000\t2", 1.0);
+        for bad in ["0\tlocal", "1\tunknown", "1\tlocal\textra"] {
+            p.ingest_line(&format!("WEBUI_EVENT ETA_LOCATION\tbackup\t{bad}"), 1.0);
+            assert_eq!(p.backup_tail_rem_sec(1.0), 16.0);
+        }
+        p.ingest_bytes(b"WEBUI_EVENT ETA_LOCATION\tbackup\t1\tlocal\n", 1.0);
+        p.ingest_line("WEBUI_EVENT OVERLAY_ITEM\tapp\t1/1\tcom.a\tA", 1.0);
+        p.ingest_line("WEBUI_EVENT ARCHIVE_ENTRY\t1\t1.5\tcom.a/apk\tbegin\t1000\t1", 1.5);
+        p.ingest_line("WEBUI_EVENT ARCHIVE_ENTRY\t1\t11.5\tcom.a/apk\tsuccess\t1000\t1", 11.5);
+        p.ingest_line("WEBUI_EVENT ARCHIVE_ENTRY\t1\t12\tcom.a/user\tbegin\t1000\t2", 12.0);
+        assert_eq!(p.backup_eta_raw(12.0), Some(10.5));
+        assert_eq!(p.backup_eta_raw(19.0), Some(3.5));
+        assert_eq!(p.backup_pct(19.0), Some(47));
+        p.ingest_line("WEBUI_EVENT ARCHIVE_ENTRY\t1\t22\tcom.a/user\tsuccess\t1000\t2", 22.0);
+        assert_eq!(p.backup_eta_raw(22.0), Some(1.0));
+        p.ingest_line("WEBUI_EVENT OVERLAY_ITEM\twifi\t-\t-\tWi-Fi", 22.2);
+        assert!(p.backup_tail_rem_sec(22.2) > 1.0);
+        p.ingest_line("最終檔案計數核驗", 24.0);
+        assert_eq!(p.backup_eta_raw(24.0), Some(1.0));
+        p.ingest_line("WEBUI_EVENT ARCHIVE_PLAN\t25\t2000\t2", 25.0);
+        assert_eq!(p.backup_tail_rem_sec(25.0), 16.0);
+        p.ingest_bytes(b"WEBUI_EVENT ETA_LOCATION\tbackup\t25\tremote\nWEBUI_EVENT ETA_LOCATION\tbackup\t25\tlocal\n", 25.0);
+        assert_eq!(p.backup_tail_rem_sec(25.0), 16.0);
+        p.reset();
+        p.ingest_line("WEBUI_EVENT ETA_LOCATION\tbackup\t0\tlocal", 26.0);
+        assert_eq!(p.backup_tail_rem_sec(26.0), 16.0);
     }
 
     #[test]
@@ -1684,5 +2134,212 @@ mod tests {
         assert!(!p.ingest_worker_frame("SBWF1\trestore/2/com.b/user\t60\t100\t10;"));
         p.ingest_line("WEBUI_EVENT LOCAL_WORKERS_END\trestore", 4.2);
         assert!(p.workers.is_empty());
+    }
+    #[test]
+    fn eta_restore_mixed_sizes_excludes_install_and_tracks_live_input() {
+        let mut p = ConsoleProgress::default();
+        let mb = 1u64 << 20;
+        let small = 10 * mb;
+        let big = 10240 * mb;
+        p.ingest_line("WEBUI_EVENT RESTORE_PLAN\t21\t0", 1.0);
+        p.ingest_line(
+            &format!("WEBUI_EVENT ETA_PLAN\trestore\t21\t{}", 20 * small + big),
+            1.0,
+        );
+        for i in 1..=20 {
+            let t = 1.0 + (i - 1) as f64 * 2.0;
+            p.ingest_line(
+                &format!("WEBUI_EVENT OVERLAY_ITEM\trestore_app\t{i}/21\tcom.a\tA"),
+                t,
+            );
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_ITEM\trestore\t{i}\t{small}\tbegin"),
+                t,
+            );
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_IO\trestore\t{i}\tuser\t0\t{small}\tbegin"),
+                t + 1.8,
+            );
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_IO\trestore\t{i}\tuser\t{small}\t{small}\tend"),
+                t + 2.0,
+            );
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_ITEM\trestore\t{i}\t{small}\tend"),
+                t + 2.0,
+            );
+        }
+        p.ingest_line(
+            "WEBUI_EVENT OVERLAY_ITEM\trestore_app\t21/21\tcom.b\tB",
+            41.0,
+        );
+        p.ingest_line(
+            &format!("WEBUI_EVENT ETA_ITEM\trestore\t21\t{big}\tbegin"),
+            41.0,
+        );
+        let eta = p.restore_eta_raw(41.0).unwrap();
+        assert!((204.0..210.0).contains(&eta), "got {eta}");
+        p.ingest_line(
+            &format!("WEBUI_EVENT ETA_IO\trestore\t21\tuser\t0\t{big}\tbegin"),
+            42.8,
+        );
+        p.ingest_line(
+            &format!(
+                "WEBUI_EVENT ETA_IO\trestore\t21\tuser\t{}\t{big}\tprogress",
+                big / 2
+            ),
+            145.2,
+        );
+        assert_eq!(p.restore_cost.live_bytes(), big / 2);
+        assert!((101.0..104.0).contains(&p.restore_eta_raw(145.2).unwrap()));
+    }
+
+    #[test]
+    fn eta_backup_keeps_eighty_app_switches_after_large_archive() {
+        let mut p = ConsoleProgress::default();
+        let big = 20u64 << 30;
+        let total = big + 80 * (5 << 20);
+        p.ingest_line(&format!("WEBUI_EVENT ARCHIVE_PLAN\t1\t{total}\t81"), 1.0);
+        p.b_tail_planned = 0;
+        p.ingest_line("WEBUI_EVENT OVERLAY_ITEM\tapp\t1/81\tcom.a\tA", 1.0);
+        p.ingest_line(
+            &format!("WEBUI_EVENT ARCHIVE_ENTRY\t1\t1.25\tcom.a/user\tbegin\t{big}\t1"),
+            1.25,
+        );
+        p.ingest_line(
+            &format!("WEBUI_EVENT ARCHIVE_ENTRY\t1\t21.25\tcom.a/user\tsuccess\t{big}\t1"),
+            21.25,
+        );
+        p.ingest_line("WEBUI_EVENT OVERLAY_ITEM\tapp\t2/81\tcom.b\tB", 21.25);
+        let eta = p.backup_eta_raw(21.25).unwrap();
+        assert!((20.0..21.0).contains(&eta), "got {eta}");
+        assert!(p.snapshot_json(21.25, false).contains("\"etaSec\":21"));
+    }
+
+    #[test]
+    fn eta_media_uses_bytes_for_both_directions_and_falls_back_on_unknown() {
+        for (kind, verb) in [("media_backup", "封裝"), ("media_restore", "解包")] {
+            let mut p = ConsoleProgress::default();
+            let big = 35u64 << 30;
+            let small = 20u64 << 20;
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_PLAN\t{kind}\t2\t{}\tlocal", big + small),
+                1.0,
+            );
+            p.ingest_line("WEBUI_EVENT OVERLAY_ITEM\tmedia\t1/2\t-\tDCIM", 1.0);
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_ITEM\t{kind}\t1\t{big}\tbegin"),
+                1.0,
+            );
+            p.ingest_line("WEBUI_EVENT ETA_MEDIA_IO\tbegin", 1.0);
+            p.ingest_progress(&format!("{verb}約 28.6% 已處理約 10 GB 100 MB/s"), 101.0);
+            let read = |p: &ConsoleProgress, t| {
+                if kind == "media_backup" {
+                    p.backup_eta_raw(t)
+                } else {
+                    p.restore_eta_raw(t)
+                }
+            };
+            let eta = read(&p, 101.0).unwrap();
+            assert!((249.0..260.0).contains(&eta), "got {eta}");
+            p.ingest_line("WEBUI_EVENT ETA_MEDIA_IO\tend", 351.0);
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_ITEM\t{kind}\t1\t{big}\tend"),
+                351.0,
+            );
+            p.ingest_line("WEBUI_EVENT OVERLAY_ITEM\tmedia\t2/2\t-\tDocuments", 351.0);
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_ITEM\t{kind}\t2\t{small}\tbegin"),
+                351.0,
+            );
+            assert!(read(&p, 351.0).unwrap() < 4.0);
+            p.reset();
+            p.ingest_line(&format!("WEBUI_EVENT ETA_PLAN\t{kind}\t2\t-\tlocal"), 1.0);
+            p.ingest_line("WEBUI_EVENT OVERLAY_ITEM\tmedia\t1/2\t-\tA", 1.0);
+            p.ingest_line("WEBUI_EVENT OVERLAY_ITEM\tmedia\t2/2\t-\tB", 21.0);
+            assert_eq!(read(&p, 21.0), p.item_eta_raw(21.0, 0.0));
+            assert_eq!(read(&p, 21.0), Some(20.0));
+        }
+    }
+
+    #[test]
+    fn eta_parallel_restore_counts_wall_time_once_and_rejects_stale_frames() {
+        let mut p = ConsoleProgress::default();
+        p.ingest_line("WEBUI_EVENT RESTORE_PLAN\t4\t0", 1.0);
+        p.ingest_line("WEBUI_EVENT ETA_PLAN\trestore\t4\t4000", 1.0);
+        p.ingest_line("WEBUI_EVENT LOCAL_RESTORE_COUNT\t0\t4", 1.0);
+        for id in [1, 2] {
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_ITEM\trestore\t{id}\t1000\tbegin"),
+                1.0,
+            );
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_IO\trestore\t{id}\tuser\t0\t1000\tbegin"),
+                3.0,
+            );
+        }
+        for id in [2, 1] {
+            let receipt = format!("WEBUI_EVENT ETA_IO\trestore\t{id}\tuser\t1000\t1000\tend");
+            p.ingest_line(&receipt, 13.0);
+            p.ingest_line(&receipt, 13.0);
+            p.ingest_line(
+                &format!("WEBUI_EVENT ETA_ITEM\trestore\t{id}\t1000\tend"),
+                13.0,
+            );
+        }
+        assert!(
+            !p.ingest_worker_frame("WEBUI_EVENT ETA_IO\trestore\t1\tuser\t500\t1000\tprogress;")
+        );
+        assert_eq!(p.restore_cost.live_bytes(), 0);
+        let eta = p.restore_eta_raw(13.0).unwrap();
+        assert!((11.0..13.0).contains(&eta), "got {eta}");
+    }
+
+    #[test]
+    fn eta_restore_frames_ignore_late_attempts_and_skips_without_priming_smooth() {
+        let mut p = ConsoleProgress::default();
+        p.ingest_bytes(b"WEBUI_EVENT RESTORE_PLAN\t3\t2\nWEBUI_EVENT ETA_PLAN\trestore\t3\t102000\nWEBUI_EVENT OVERLAY_ITEM\trestore_app\t1/3\tcom.a\tA\nWEBUI_EVENT ETA_ITEM\trestore\t1\t1000\tbegin\n", 1.0);
+        p.ingest_bytes(b"WEBUI_EVENT ETA_ITEM\trestore\t1\t1000\tend\nWEBUI_EVENT OVERLAY_ITEM\trestore_app\t2/3\tcom.b\tB\nWEBUI_EVENT ETA_ITEM\trestore\t2\t1000\tbegin\n",1.7);
+        assert_eq!(p.r_planned_tail, 2);
+        assert!(p.snapshot_json(1.7, false).contains("\"etaSec\":null"));
+        p.ingest_bytes(b"WEBUI_EVENT ETA_IO\trestore\t2:1\tuser\t0\t1000\tbegin\nWEBUI_EVENT ETA_IO\trestore\t2:1\tuser\t0\t1000\tfailed\nWEBUI_EVENT ETA_IO\trestore\t2:2\tuser\t0\t1000\tbegin\n", 2.0);
+        assert!(
+            !p.ingest_worker_frame("WEBUI_EVENT ETA_IO\trestore\t2:1\tuser\t800\t1000\tprogress;")
+        );
+        p.ingest_line(
+            "WEBUI_EVENT ETA_IO\trestore\t2:2\tuser\t1000\t1000\tend",
+            4.0,
+        );
+        let value: serde_json::Value = serde_json::from_str(&p.snapshot_json(4.0, false)).unwrap();
+        assert!(value["etaSec"].as_u64().unwrap() >= 200);
+    }
+
+    #[test]
+    fn eta_restore_unknown_is_item_rate_and_media_input_is_never_decoded_twice() {
+        let mut p = ConsoleProgress::default();
+        p.ingest_bytes(b"WEBUI_EVENT RESTORE_PLAN\t2\t0\nWEBUI_EVENT ETA_PLAN\trestore\t2\t-\nWEBUI_EVENT OVERLAY_ITEM\trestore_app\t1/2\tcom.a\tA\n",1.0);
+        p.ingest_line("WEBUI_EVENT OVERLAY_ITEM\trestore_app\t2/2\tcom.b\tB", 8.0);
+        assert_eq!(p.restore_eta_raw(8.0), Some(7.0));
+        p.ingest_bytes(b"WEBUI_EVENT ETA_PLAN\tmedia_input\t2\t1024\tremote\nWEBUI_EVENT OVERLAY_ITEM\tmedia\t1/2\t-\tA\nWEBUI_EVENT ETA_ITEM\tmedia_input\t1\t1000\tbegin\nWEBUI_EVENT ETA_IO\trestore\t1:3\t@media\t0\t1000\tbegin\n",10.0);
+        p.ingest_line(
+            "WEBUI_EVENT ETA_IO\trestore\t1:3\t@media\t500\t1000\tprogress",
+            20.0,
+        );
+        p.ingest_progress("解包約 90.0% 已處理約 900 B 100 MB/s", 20.0);
+        assert_eq!(p.media_cost.live_bytes(), 500);
+        assert!((12.0..15.0).contains(&p.restore_eta_raw(20.0).unwrap()));
+    }
+
+    #[test]
+    fn eta_remote_unmetered_pipe_uses_only_fraction_of_listed_length() {
+        let mut p = ConsoleProgress::default();
+        p.ingest_bytes(b"WEBUI_EVENT RESTORE_PLAN\t2\t0\nWEBUI_EVENT ETA_PLAN\trestore\t2\t2000\nWEBUI_EVENT OVERLAY_ITEM\trestore_app\t1/2\tcom.a\tA\nWEBUI_EVENT ETA_ITEM\trestore\t1\t1000\tbegin\nWEBUI_EVENT ETA_IO\trestore\t1:9\tuser\t0\t1000\tstream\n", 1.0);
+        p.ingest_progress("解包約 25.0% 已處理約 1 GB 100 MB/s", 3.0);
+        assert_eq!(p.restore_cost.live_bytes(), 250);
+        p.ingest_line(
+            "WEBUI_EVENT ETA_IO\trestore\t1:9\tuser\t1000\t1000\tend",
+            9.0,
+        );
+        assert_eq!(p.restore_cost.live_bytes(), 1000);
     }
 }

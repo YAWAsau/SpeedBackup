@@ -3,7 +3,7 @@ use super::*;
 use crate::native_ui::{archive_event, env, plain, session_notify};
 
 pub(in super::super) fn overlay(kind: &str, index: usize, total: usize, pkg: &str, label: &str) {
-    let user = env("SB_ROOT_USER");
+    let user = crate::session_config::current().sb_root_user.clone();
     if user.is_empty()
         || !user.bytes().all(|b| b.is_ascii_digit())
         || pkg.contains(['\t', '\n', '\r'])
@@ -63,6 +63,7 @@ pub(super) fn report(j: &Session, updated: &str, same: &str, added: &str, total:
     let _ = plain(&total_time("應用備份"));
     let _ = crate::native_ui::console_line(
         false,
+        log::Level::Info,
         "3",
         &format!("{heading}\n{changed}\n{}\n{new}", tr(" 新增的備份....")),
         log,
@@ -81,7 +82,7 @@ pub(super) fn before(path: &Path) -> u64 {
 pub(super) fn size(path: &Path, previous: u64) -> Result {
     let root = text(path)?;
     let Some(row) =
-        crate::speedscan::backup_storage::run(&["total".into(), root.into(), previous.to_string()])
+        crate::speedscan::backup_storage::total(root, &previous.to_string())
     else {
         return Ok(());
     };
@@ -90,6 +91,7 @@ pub(super) fn size(path: &Path, previous: u64) -> Result {
     };
     let _ = crate::native_ui::console_line(
         false,
+        log::Level::Info,
         "",
         &format!("{}\n {root}", tr("備份資料夾路徑↓↓↓")),
         log,
@@ -98,7 +100,7 @@ pub(super) fn size(path: &Path, previous: u64) -> Result {
     ui_raw("", &tr(delta))
 }
 pub(super) fn item_begin(index: usize, total: usize, pkg: &str, label: &str) -> Result {
-    if env("LOCAL_POOL_JOB_DIR").is_empty() {
+    if crate::session_config::current().local_pool_job_dir.is_empty() {
         let message = format!(
             "備份第{index}/{total}個應用 剩下{}個",
             total.saturating_sub(index)
@@ -129,7 +131,7 @@ pub(super) fn item_end(
         &format!("{label} {}", tr("備份")),
         start.elapsed().as_secs(),
     ));
-    if env("LOCAL_POOL_JOB_DIR").is_empty() {
+    if crate::session_config::current().local_pool_job_dir.is_empty() {
         let mode = if env("SPEEDBACKUP_CONSOLE_DIR").is_empty() {
             "full"
         } else {

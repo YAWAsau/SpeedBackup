@@ -1,10 +1,14 @@
+# 建置前核對
+
+修改八語系來源 `i18n/*.json` 後，依序執行 `python -X utf8 ci/sync_i18n.py --generate`、`python -X utf8 ci/sync_i18n.py --check` 及 `python -X utf8 tests/i18n_coverage_test.py`。只改生成檔會在同步時被覆寫。外置 GNU tar 和 Samba 的重建方式見[來源範圍](docs/UPSTREAM_SOURCES.md)。
+
 # 從原始碼建置
 
 完整專案已包含 APK／Dex／Rust 所需上游來源、依賴、建置腳本與 patch；不需要另外下載或還原上游 ZIP。來源範圍見 [內附上游說明](docs/UPSTREAM_SOURCES.md)。
 
 ## 環境與建置
 
-Windows：PowerShell、Python 3.13、JDK 21+、Android SDK 37.2／Build Tools 37.0.0、NDK r30 `30.0.16248370`、Rust 1.100.1 與 `aarch64-linux-android` target。工具鏈版本見 `ci/toolchain.json` 與 `rust-toolchain.toml`。首次建置仍可能下載 Gradle 與 Android 平台依賴。
+Windows：PowerShell、Python 3.13、JDK 21+、Android SDK 37.2／Build Tools 37.0.0、NDK r30 `30.0.16248370`、Rust 1.101.0 與 `aarch64-linux-android` target。工具鏈版本見 `ci/toolchain.json` 與 `rust-toolchain.toml`。首次建置仍可能下載 Gradle 與 Android 平台依賴。
 
 ```powershell
 ./build.ps1 -JavaHome 'C:/path/to/jdk-21' -SdkRoot 'C:/path/to/Android/Sdk' -Ndk 'C:/path/to/ndk/30.0.16248370'

@@ -85,6 +85,18 @@ pub(crate) fn reason(marker: &Path) -> io::Result<String> {
     let raw = fs::read_to_string(marker)?;
     Ok(field(&raw, "reason=").unwrap_or_default().to_owned())
 }
+pub(crate) fn reset(base: &Path) -> io::Result<()> {
+    let marker = base.join(".remote_stream_fatal");
+    for path in [marker, base.join(".remote_stream_fatal_notice")] {
+        if let Err(e) = fs::remove_file(path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
+    }
+    File::open(base)?.sync_all()?;
+    Ok(())
+}
 fn fatal(args: &[String]) -> io::Result<i32> {
     let [op, dir, rest @ ..] = args else {
         return Ok(2);
@@ -101,14 +113,7 @@ fn fatal(args: &[String]) -> io::Result<i32> {
             }
         }
         "reset" => {
-            for path in [marker, base.join(".remote_stream_fatal_notice")] {
-                if let Err(e) = fs::remove_file(path) {
-                    if e.kind() != io::ErrorKind::NotFound {
-                        return Err(e);
-                    }
-                }
-            }
-            File::open(base)?.sync_all()?;
+            reset(base)?;
         }
         "reason" | "summary" => {
             let text = fs::read_to_string(marker)?;
@@ -131,7 +136,11 @@ fn clients(args: &[String]) -> io::Result<i32> {
         return Ok(2);
     };
     let dir = Path::new(base);
-    if op == "stop" {
+    if op == "stop" { return stop_clients(dir); }
+    let [id, tag, time] = rest else { return Ok(2) };
+    register(dir, id, tag, time)
+}
+pub(crate) fn stop_clients(dir: &Path) -> io::Result<i32> {
         if !dir.try_exists()? {
             return Ok(0);
         }
@@ -160,7 +169,7 @@ fn clients(args: &[String]) -> io::Result<i32> {
             if field(&text, "pid=") != Some(pid) {
                 continue;
             }
-            let rc = stream_wait::run(&["terminate-job".into(), pid.into(), identity.into()]);
+            let rc = stream_wait::terminate(pid, identity).err().unwrap_or(0);
             if !matches!(rc, 0 | 73) {
                 failed = true;
                 continue;
@@ -178,9 +187,9 @@ fn clients(args: &[String]) -> io::Result<i32> {
                 let _ = fs::remove_file(entry.path());
             }
         }
-        return Ok(if failed { 75 } else { 0 });
-    }
-    let [id, tag, time] = rest else { return Ok(2) };
+        Ok(if failed { 75 } else { 0 })
+}
+pub(crate) fn register(dir: &Path, id: &str, tag: &str, time: &str) -> io::Result<i32> {
     let Some(pid) = id.parse::<i32>().ok().filter(|p| *p > 1) else {
         return Ok(2);
     };

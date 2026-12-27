@@ -23,6 +23,9 @@ pub(super) fn start_guard(
     require(
         (id > 0 || id == -1) && owner.starts_with("processObserver-") && !owner.contains("-watch-"),
     )?;
+    // NOOP may race a newly installed primary. Never issue a second
+    // authority for an existing package or a poisoned coordinator.
+    require(!state.poisoned && state.active(user, pkg, -1).is_empty())?;
     // The native start transaction persists this association before returning
     // the receipt. No follow-up registration request can be lost.
     let owner = if id > 0 {

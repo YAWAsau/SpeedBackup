@@ -12,6 +12,7 @@ private val binarySettingDefaults = mapOf(
     "recovery_mode" to "0",
     "pc_auto_shutdown" to "0",
     "notification_enable" to "1",
+    "skip_playing_audio" to "1",
     "backup_media" to "0",
     "backup_messages" to "1",
     "backup_calllogs" to "1",
@@ -60,11 +61,12 @@ internal class NativeSettingsForm(context:Context,private val catalog:NativeCata
         "Custom_path" to 102,
         "backup_messages" to 103,
         "backup_calllogs" to 104,
-        "Background_apps_ignore" to 105,
         "blacklist_mode" to 106,
         "blacklist" to 107,
         "whitelist" to 108,
         "system" to 109,
+        "Background_apps_ignore" to 150,
+        "skip_playing_audio" to 151,
         // 3. 恢復設定
         "recovery_mode" to 200,
         "media_recovery" to 201,
@@ -95,6 +97,7 @@ internal class NativeSettingsForm(context:Context,private val catalog:NativeCata
     private val sectionOrder=mapOf(
         "儲存與遠端連線" to 10,
         "備份範圍" to 20,
+        "備份與恢復" to 25,
         "恢復設定" to 30,
         "通知、螢幕與執行" to 40,
         "壓縮與封裝" to 50,
@@ -151,6 +154,7 @@ internal class NativeSettingsForm(context:Context,private val catalog:NativeCata
         val groups=linkedMapOf<String,MutableList<JSONObject>>()
         val advancedGroups=linkedMapOf<String,MutableList<JSONObject>>()
         val protocol=fields.firstOrNull{it.optString("key")=="remote_type"}?.optString("value").orEmpty()
+        val streaming=fields.firstOrNull{it.optString("key")=="remote_stream"}?.let{binarySettingValue("remote_stream",it.optString("value"))=="1"}==true
         val compact=connectionSetup&&protocol in setOf("smb","webdav")
         val showSearch=!connectionSetup&&fields.size>10
         val rawQuery=if(showSearch)searchQuery.trim().lowercase(java.util.Locale.ROOT) else ""
@@ -161,6 +165,7 @@ internal class NativeSettingsForm(context:Context,private val catalog:NativeCata
         for(f in visible){
             val key=f.getString("key");if(key in internalFields)continue;val preference=if(key=="remote_address_mode")fields.firstOrNull{it.optString("key")=="remote_tracking_preference"} else null
             val value=(preference?:f).getString("value");val label=catalog.label(key)
+            if(key=="remote_keep_local" && (streaming || protocol.isEmpty()))continue
             if(!compact&&query.isEmpty()){
                 if(key.startsWith("smb_")&&protocol!="smb")continue
                 if(key.startsWith("webdav_")&&protocol!="webdav")continue
@@ -168,6 +173,7 @@ internal class NativeSettingsForm(context:Context,private val catalog:NativeCata
             }
             val category=when{
                 key.startsWith("smb_") || key.startsWith("webdav_") || key in remoteFields || key.startsWith("remote_")->"儲存與遠端連線"
+                key=="Background_apps_ignore" || key=="skip_playing_audio"->"備份與恢復"
                 key in screenFields->"通知、螢幕與執行"
                 key in executionFields->"執行設定"
                 key in paletteFields->"執行日誌配色（ANSI）"
@@ -180,7 +186,7 @@ internal class NativeSettingsForm(context:Context,private val catalog:NativeCata
             if(query.isNotEmpty()){
                 val source=listOf(label,category,catalog.help(key))
                 val lang=NativeLanguage.get()
-                val searchable=if(lang=="en"||lang=="ru") source+key+source.map{catalog.text(it,lang)} else source+key
+                val searchable=if(NativeLanguage.isChinese(lang)) source+key else source+key+source.map{catalog.text(it,lang)}
                 if(searchable.none{it.lowercase(java.util.Locale.ROOT).contains(rawQuery)||searchKey(it).contains(query)})continue
             }
             val targetGroups=if(!compact&&query.isEmpty()&&key in advancedFields)advancedGroups else groups
@@ -233,7 +239,7 @@ internal class NativeSettingsForm(context:Context,private val catalog:NativeCata
             rows.add(c.group("$id:row","setting",listOf(child),label).put("iconKey",key).put("detail",(if(compact)if(key.endsWith("_url"))if(protocol=="smb")"填入伺服器地址與共用資料夾路徑。" else "確認伺服器地址與 WebDAV 路徑。" else "" else catalog.help(key)) + if(preference!=null&&value=="auto"&&protocol in setOf("smb","webdav")&&f.optString("value")!="auto"){
                 if(fields.any{it.optString("key")=="${protocol}_url"&&it.optString("value").isNotBlank()})"\n目前使用固定地址。重新搜尋並驗證設備識別後即可追蹤。" else "\n尚未連線，請搜尋並驗證設備。"
             }else "").put("translateDetail",true).put("literalDetailSuffix",if(key in paths&&value.isNotEmpty())"\n$value" else "").put("first",true).put("last",true))
-            if(key=="remote_type") rows.add(c.group("$id:discovery","setting",listOf(c.button("$id:discover","自動發現電腦／NAS",!lanAvailable,action=discover).put("standard",true).put("navigation",true)),"區域網路服務").put("iconKey","discovery").put("detail",if(lanAvailable)"搜尋 WebDAV／SMB 服務並選擇地址；也可繼續手動填寫下方欄位。" else networkMessage).put("translateDetail",true))
+            if(key=="remote_type" && protocol in setOf("smb","webdav")) rows.add(c.group("$id:discovery","setting",listOf(c.button("$id:discover","自動發現電腦／NAS",!lanAvailable,action=discover).put("standard",true).put("navigation",true)),"區域網路服務").put("iconKey","discovery").put("detail",if(lanAvailable)"搜尋 WebDAV／SMB 服務並選擇地址；也可繼續手動填寫下方欄位。" else networkMessage).put("translateDetail",true))
             if(key=="webdav_remote_pass"&&!compact) {
                 val urlField=fields.firstOrNull{it.optString("key")=="webdav_url"}
                 if(urlField!=null){

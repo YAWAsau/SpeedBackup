@@ -1,6 +1,6 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md)
+[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
 
 Android 应用与数据备份工具，提供原生 App 界面、本地备份及 SMB／WebDAV 远程备份。
 
@@ -27,10 +27,10 @@ Android 应用与数据备份工具，提供原生 App 界面、本地备份及 
 - **应用状态与安全守护**：支持 SSAID、权限、AppOps 与电池策略备份还原；采用 Rust 守护进程的独占 UID 冻结保护与 `SettingsProvider` 安装验证策略。
 - **本机与远程**：支持 SMB／WebDAV、局域网设备探索、流式备份与恢复，以及附带运行条件的定时备份。
 - **跳过未变更项目**：依版本、大小与状态记录判断是否需要重新备份；异常中断遗留的临时归档文件支持后台自动清理。
-- **四种语言、两套界面**：可切换繁体中文、简体中文、英文及俄语，选用 Material 3 或 Miuix，支持深浅色与自定义壁纸。
+- **八种语言、两套界面** — 在设置中选择界面语言及 Miuix 或 Material 风格。主题页可调整配色、对比度及壁纸。
 - **悬浮窗与跨版本接回**：提供系统悬浮窗实时进度和预计剩余时间；切到后台或升级后重新打开应用，都能接续正在运行的任务，并自动封存异常诊断包。
 
-目前版本：**v1683**。本次添加与修复见 [发行说明](RELEASE_NOTES.md) 或 [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest)。
+目前版本：**v1760**。本次添加与修复见 [发行说明](RELEASE_NOTES.md) 或 [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest)。
 
 ## 开始使用
 
@@ -38,11 +38,33 @@ Android 应用与数据备份工具，提供原生 App 界面、本地备份及 
 
 1. 从 [Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest) 下载并安装 `SpeedBackup-v*.apk`。
 2. 打开 SpeedBackup，依引导授予 Root 权限后即自动进入主界面。
-3. 在「设置 → 备份设置」选择备份位置与项目，保存后到「功能」页开始备份或恢复。
+3. 长按功能页的连接状态，选择本地、SMB／WebDAV 或已挂载的 OTG。
 
 > **旧版脚本用户迁移**：直接下载安装新版独立 APK 即可使用，先保留原备份，确认新版能读取既有目录后再开始还原，无须通过旧版脚本运行在线更新。
 
 GitHub 自动产生的 **Source code** 压缩档为源代码，并非可安装的手机运行包。完整操作说明见 [使用指南](docs/USER_GUIDE.md)。
+
+## 备份、恢复与管理
+
+先选用户和位置，再勾选应用、短信或通话记录。恢复会覆盖数据，请先另存副本。更改远程账号或密码后需要重新验证。
+
+**备份与恢复位置** — OTG 只在当前会话中生效，管理和统计使用同一位置。建议使用 exFAT，工作期间请勿拔出。FAT32 只能浏览。
+
+**定时备份** — 默认跳过正在播放音频的应用。定时备份可设置补跑与 Live Updates (Android 16+)。查看历史记录可确认推迟原因，结束后请核对失败和未完成项。 如果本次也要备份播放器，请先暂停播放。磁盘中途断开时，重新连接并检查日志后再重试。
+
+## 设置与排查
+
+关闭动态配色并使用普通背景即可自定义主题色。纯黑 OLED 需要普通深色外观。在关于页面可以查看后台服务和组件版本。
+
+- 功能 → 备份 → 备份应用
+- 功能 → 恢复 / 本地恢复 → 恢复备份
+- 功能 → 备份管理
+- 功能 → 定时备份 → 显示 Live Updates
+- 设置 → 界面语言
+- 设置 → 主题
+- 设置 → 关于 → 后台服务状态
+- 设置 → 关于 → 事件驱动状态
+- 设置 → 关于 → 内置组件版本
 
 ## 远程登录与还原
 
@@ -66,7 +88,7 @@ GitHub 自动产生的 **Source code** 压缩档为源代码，并非可安装�
 
 本项目已附带 APK／Dex／Rust 所需的上游来源与依赖。依 [构建指南](BUILDING.md) 备妥工具后，直接运行 `./build.ps1`，即可依序构建 Dex、Rust 与 APK；Fork 可产生自己的签名，无须另外还原上游包。
 
-项目保留 `tools/` 所需的可执行文件。busybox、zstd 和 tar 的构建源代码单独管理，详见[来源范围](docs/UPSTREAM_SOURCES.md)。
+[GNU tar](third_party/gnu-tar/README.md) · [zstd / tools](docs/UPSTREAM_SOURCES.md)
 
 [Android Samba 完整源代码](third_party/samba/README.md)包含上游归档文件、重建脚本和[完整补丁](third_party/samba/speedbackup-samba.patch)。
 

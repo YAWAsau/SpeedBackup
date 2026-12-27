@@ -1397,7 +1397,7 @@ pub(crate) fn cleanup_owned(run_id: &str, tmpdir: &str) -> i32 {
     }
     // Rust's Unix directory removal uses directory-relative operations and
     // does not recursively follow symlinks encountered inside the tree.
-    let rc = if fs::remove_dir_all(run).is_ok() {
+    let rc = if crate::speedscan::retire_owned(run, run_id).is_ok() {
         0
     } else {
         1

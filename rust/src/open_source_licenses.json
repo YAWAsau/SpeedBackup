@@ -69,7 +69,7 @@
       "version": "fa0a0f74a1fc",
       "license": "GPL-3.0-only",
       "url": "https://github.com/XayahSuSuSu/Android-DataBackup",
-      "description": "ExternalRestorePolicy 的外部資料恢復策略來源。已核對最新 1ba03fabd13f：引用的 RestoreExternalDataHelper.kt 無變更。",
+      "description": "ExternalRestorePolicy 的外部資料恢復策略來源。本專案沿用逐項守護與寫入前後核對。",
       "components": [
         "Dex",
         "原始碼引用"
@@ -82,7 +82,7 @@
           "version": "fa0a0f74a1fc",
           "license": "GPL-3.0-only",
           "url": "https://github.com/XayahSuSuSu/Android-DataBackup",
-          "description": "ExternalRestorePolicy 的外部資料恢復策略來源。已核對最新 1ba03fabd13f：引用的 RestoreExternalDataHelper.kt 無變更。",
+          "description": "ExternalRestorePolicy 的外部資料恢復策略來源。本專案沿用逐項守護與寫入前後核對。",
           "components": [
             "Dex",
             "原始碼引用"
@@ -121,96 +121,96 @@
       "coordinates": []
     },
     {
-      "id": "androidx.activity:activity:1.13.0",
+      "id": "androidx.activity:activity:1.13.1",
       "name": "AndroidX Activity",
       "author": "The Android Open Source Project",
-      "version": "1.13.0",
+      "version": "1.13.1",
       "license": "The Apache Software License, Version 2.0",
-      "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.0",
+      "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.1",
       "description": "Provides the base Activity subclass and the relevant hooks to build a composable structure on top.",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "androidx.activity:activity:1.13.0",
+      "coordinate": "androidx.activity:activity:1.13.1",
       "members": [
         {
-          "id": "androidx.activity:activity:1.13.0",
+          "id": "androidx.activity:activity:1.13.1",
           "name": "AndroidX Activity",
           "author": "The Android Open Source Project",
-          "version": "1.13.0",
+          "version": "1.13.1",
           "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.0",
+          "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.1",
           "description": "Provides the base Activity subclass and the relevant hooks to build a composable structure on top.",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "androidx.activity:activity:1.13.0"
+          "coordinate": "androidx.activity:activity:1.13.1"
         }
       ],
       "coordinates": [
-        "androidx.activity:activity:1.13.0"
+        "androidx.activity:activity:1.13.1"
       ]
     },
     {
-      "id": "androidx.activity:activity-compose:1.13.0",
+      "id": "androidx.activity:activity-compose:1.13.1",
       "name": "AndroidX Activity Compose",
       "author": "The Android Open Source Project",
-      "version": "1.13.0",
+      "version": "1.13.1",
       "license": "The Apache Software License, Version 2.0",
-      "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.0",
+      "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.1",
       "description": "Compose integration with Activity",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "androidx.activity:activity-compose:1.13.0",
+      "coordinate": "androidx.activity:activity-compose:1.13.1",
       "members": [
         {
-          "id": "androidx.activity:activity-compose:1.13.0",
+          "id": "androidx.activity:activity-compose:1.13.1",
           "name": "AndroidX Activity Compose",
           "author": "The Android Open Source Project",
-          "version": "1.13.0",
+          "version": "1.13.1",
           "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.0",
+          "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.1",
           "description": "Compose integration with Activity",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "androidx.activity:activity-compose:1.13.0"
+          "coordinate": "androidx.activity:activity-compose:1.13.1"
         }
       ],
       "coordinates": [
-        "androidx.activity:activity-compose:1.13.0"
+        "androidx.activity:activity-compose:1.13.1"
       ]
     },
     {
-      "id": "androidx.activity:activity-ktx:1.13.0",
+      "id": "androidx.activity:activity-ktx:1.13.1",
       "name": "AndroidX Activity Kotlin Extensions",
       "author": "The Android Open Source Project",
-      "version": "1.13.0",
+      "version": "1.13.1",
       "license": "The Apache Software License, Version 2.0",
-      "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.0",
+      "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.1",
       "description": "Kotlin extensions for 'activity' artifact",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "androidx.activity:activity-ktx:1.13.0",
+      "coordinate": "androidx.activity:activity-ktx:1.13.1",
       "members": [
         {
-          "id": "androidx.activity:activity-ktx:1.13.0",
+          "id": "androidx.activity:activity-ktx:1.13.1",
           "name": "AndroidX Activity Kotlin Extensions",
           "author": "The Android Open Source Project",
-          "version": "1.13.0",
+          "version": "1.13.1",
           "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.0",
+          "url": "https://developer.android.com/jetpack/androidx/releases/activity#1.13.1",
           "description": "Kotlin extensions for 'activity' artifact",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "androidx.activity:activity-ktx:1.13.0"
+          "coordinate": "androidx.activity:activity-ktx:1.13.1"
         }
       ],
       "coordinates": [
-        "androidx.activity:activity-ktx:1.13.0"
+        "androidx.activity:activity-ktx:1.13.1"
       ]
     },
     {
@@ -929,93 +929,48 @@
       ]
     },
     {
-      "id": "androidx.compose.material:material-ripple-android:1.13.0",
+      "id": "androidx.compose.material:material-ripple-android:1.13.1",
       "name": "AndroidX Compose Material Ripple",
       "author": "The Android Open Source Project",
-      "version": "1.13.0",
+      "version": "1.13.1",
       "license": "The Apache Software License, Version 2.0",
-      "url": "https://developer.android.com/jetpack/androidx/releases/compose-material#1.13.0",
+      "url": "https://developer.android.com/jetpack/androidx/releases/compose-material#1.13.1",
       "description": "Material ripple used to build interactive components",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "androidx.compose.material:material-ripple-android:1.13.0",
+      "coordinate": "androidx.compose.material:material-ripple-android:1.13.1",
       "members": [
         {
-          "id": "androidx.compose.material:material-ripple-android:1.13.0",
+          "id": "androidx.compose.material:material-ripple-android:1.13.1",
           "name": "AndroidX Compose Material Ripple",
           "author": "The Android Open Source Project",
-          "version": "1.13.0",
+          "version": "1.13.1",
           "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/compose-material#1.13.0",
+          "url": "https://developer.android.com/jetpack/androidx/releases/compose-material#1.13.1",
           "description": "Material ripple used to build interactive components",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "androidx.compose.material:material-ripple-android:1.13.0"
+          "coordinate": "androidx.compose.material:material-ripple-android:1.13.1"
         },
         {
-          "id": "androidx.compose.material:material-ripple:1.13.0",
+          "id": "androidx.compose.material:material-ripple:1.13.1",
           "name": "AndroidX Compose Material Ripple",
           "author": "The Android Open Source Project",
-          "version": "1.13.0",
+          "version": "1.13.1",
           "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/compose-material#1.13.0",
+          "url": "https://developer.android.com/jetpack/androidx/releases/compose-material#1.13.1",
           "description": "Material ripple used to build interactive components",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "androidx.compose.material:material-ripple:1.13.0"
+          "coordinate": "androidx.compose.material:material-ripple:1.13.1"
         }
       ],
       "coordinates": [
-        "androidx.compose.material:material-ripple-android:1.13.0",
-        "androidx.compose.material:material-ripple:1.13.0"
-      ]
-    },
-    {
-      "id": "androidx.compose.material:material-ripple-android:1.13.0-alpha03",
-      "name": "AndroidX Compose Material Ripple",
-      "author": "The Android Open Source Project",
-      "version": "1.13.0-alpha03",
-      "license": "The Apache Software License, Version 2.0",
-      "url": "https://developer.android.com/jetpack/androidx/releases/compose-material#1.13.0-alpha03",
-      "description": "Material ripple used to build interactive components",
-      "components": [
-        "APK／WebUI（編譯時）"
-      ],
-      "coordinate": "androidx.compose.material:material-ripple-android:1.13.0-alpha03",
-      "members": [
-        {
-          "id": "androidx.compose.material:material-ripple-android:1.13.0-alpha03",
-          "name": "AndroidX Compose Material Ripple",
-          "author": "The Android Open Source Project",
-          "version": "1.13.0-alpha03",
-          "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/compose-material#1.13.0-alpha03",
-          "description": "Material ripple used to build interactive components",
-          "components": [
-            "APK／WebUI（編譯時）"
-          ],
-          "coordinate": "androidx.compose.material:material-ripple-android:1.13.0-alpha03"
-        },
-        {
-          "id": "androidx.compose.material:material-ripple:1.13.0-alpha03",
-          "name": "AndroidX Compose Material Ripple",
-          "author": "The Android Open Source Project",
-          "version": "1.13.0-alpha03",
-          "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/compose-material#1.13.0-alpha03",
-          "description": "Material ripple used to build interactive components",
-          "components": [
-            "APK／WebUI（編譯時）"
-          ],
-          "coordinate": "androidx.compose.material:material-ripple:1.13.0-alpha03"
-        }
-      ],
-      "coordinates": [
-        "androidx.compose.material:material-ripple-android:1.13.0-alpha03",
-        "androidx.compose.material:material-ripple:1.13.0-alpha03"
+        "androidx.compose.material:material-ripple-android:1.13.1",
+        "androidx.compose.material:material-ripple:1.13.1"
       ]
     },
     {
@@ -1469,127 +1424,65 @@
       ]
     },
     {
-      "id": "androidx.core:core:1.19.1",
+      "id": "androidx.core:core:1.20.0",
       "name": "AndroidX Core",
       "author": "The Android Open Source Project",
-      "version": "1.19.1",
+      "version": "1.20.0",
       "license": "The Apache Software License, Version 2.0",
-      "url": "https://developer.android.com/jetpack/androidx/releases/core#1.19.1",
-      "description": "Provides backward-compatible implementations of Android platform APIs and features.",
-      "components": [
-        "APK／WebUI（編譯時）"
-      ],
-      "coordinate": "androidx.core:core:1.19.1",
-      "members": [
-        {
-          "id": "androidx.core:core:1.19.1",
-          "name": "AndroidX Core",
-          "author": "The Android Open Source Project",
-          "version": "1.19.1",
-          "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/core#1.19.1",
-          "description": "Provides backward-compatible implementations of Android platform APIs and features.",
-          "components": [
-            "APK／WebUI（編譯時）"
-          ],
-          "coordinate": "androidx.core:core:1.19.1"
-        }
-      ],
-      "coordinates": [
-        "androidx.core:core:1.19.1"
-      ]
-    },
-    {
-      "id": "androidx.core:core:1.20.0-SNAPSHOT",
-      "name": "AndroidX Core",
-      "author": "The Android Open Source Project",
-      "version": "1.20.0-SNAPSHOT",
-      "license": "The Apache Software License, Version 2.0",
-      "url": "https://developer.android.com/jetpack/androidx/releases/core#1.20.0-SNAPSHOT",
+      "url": "https://developer.android.com/jetpack/androidx/releases/core#1.20.0",
       "description": "Provides backward-compatible implementations of Android platform APIs and features.",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "androidx.core:core:1.20.0-SNAPSHOT",
+      "coordinate": "androidx.core:core:1.20.0",
       "members": [
         {
-          "id": "androidx.core:core:1.20.0-SNAPSHOT",
+          "id": "androidx.core:core:1.20.0",
           "name": "AndroidX Core",
           "author": "The Android Open Source Project",
-          "version": "1.20.0-SNAPSHOT",
+          "version": "1.20.0",
           "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/core#1.20.0-SNAPSHOT",
+          "url": "https://developer.android.com/jetpack/androidx/releases/core#1.20.0",
           "description": "Provides backward-compatible implementations of Android platform APIs and features.",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "androidx.core:core:1.20.0-SNAPSHOT"
+          "coordinate": "androidx.core:core:1.20.0"
         }
       ],
       "coordinates": [
-        "androidx.core:core:1.20.0-SNAPSHOT"
+        "androidx.core:core:1.20.0"
       ]
     },
     {
-      "id": "androidx.core:core-ktx:1.19.1",
+      "id": "androidx.core:core-ktx:1.20.0",
       "name": "AndroidX Core Kotlin Extensions",
       "author": "The Android Open Source Project",
-      "version": "1.19.1",
+      "version": "1.20.0",
       "license": "The Apache Software License, Version 2.0",
-      "url": "https://developer.android.com/jetpack/androidx/releases/core#1.19.1",
-      "description": "Kotlin extensions for 'core' artifact",
-      "components": [
-        "APK／WebUI（編譯時）"
-      ],
-      "coordinate": "androidx.core:core-ktx:1.19.1",
-      "members": [
-        {
-          "id": "androidx.core:core-ktx:1.19.1",
-          "name": "AndroidX Core Kotlin Extensions",
-          "author": "The Android Open Source Project",
-          "version": "1.19.1",
-          "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/core#1.19.1",
-          "description": "Kotlin extensions for 'core' artifact",
-          "components": [
-            "APK／WebUI（編譯時）"
-          ],
-          "coordinate": "androidx.core:core-ktx:1.19.1"
-        }
-      ],
-      "coordinates": [
-        "androidx.core:core-ktx:1.19.1"
-      ]
-    },
-    {
-      "id": "androidx.core:core-ktx:1.20.0-SNAPSHOT",
-      "name": "AndroidX Core Kotlin Extensions",
-      "author": "The Android Open Source Project",
-      "version": "1.20.0-SNAPSHOT",
-      "license": "The Apache Software License, Version 2.0",
-      "url": "https://developer.android.com/jetpack/androidx/releases/core#1.20.0-SNAPSHOT",
+      "url": "https://developer.android.com/jetpack/androidx/releases/core#1.20.0",
       "description": "Kotlin extensions for 'core' artifact",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "androidx.core:core-ktx:1.20.0-SNAPSHOT",
+      "coordinate": "androidx.core:core-ktx:1.20.0",
       "members": [
         {
-          "id": "androidx.core:core-ktx:1.20.0-SNAPSHOT",
+          "id": "androidx.core:core-ktx:1.20.0",
           "name": "AndroidX Core Kotlin Extensions",
           "author": "The Android Open Source Project",
-          "version": "1.20.0-SNAPSHOT",
+          "version": "1.20.0",
           "license": "The Apache Software License, Version 2.0",
-          "url": "https://developer.android.com/jetpack/androidx/releases/core#1.20.0-SNAPSHOT",
+          "url": "https://developer.android.com/jetpack/androidx/releases/core#1.20.0",
           "description": "Kotlin extensions for 'core' artifact",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "androidx.core:core-ktx:1.20.0-SNAPSHOT"
+          "coordinate": "androidx.core:core-ktx:1.20.0"
         }
       ],
       "coordinates": [
-        "androidx.core:core-ktx:1.20.0-SNAPSHOT"
+        "androidx.core:core-ktx:1.20.0"
       ]
     },
     {
@@ -3517,7 +3410,7 @@
       "version": "0.12.0 / aa0e9dc3ee01",
       "license": "MIT OR Apache-2.0",
       "url": "https://github.com/zesterer/flume",
-      "description": "Rust 依賴；精確版本與源碼提交記錄於 Cargo.lock，完整源碼及授權隨包供離線建置。",
+      "description": "以 aa0e9dc3 為基準的本機補丁。本版只啟用同步通道，保留選用功能的相依宣告。",
       "components": [
         "Rust／Cargo"
       ],
@@ -3529,7 +3422,7 @@
           "version": "0.12.0 / aa0e9dc3ee01",
           "license": "MIT OR Apache-2.0",
           "url": "https://github.com/zesterer/flume",
-          "description": "Rust 依賴；精確版本與源碼提交記錄於 Cargo.lock，完整源碼及授權隨包供離線建置。",
+          "description": "以 aa0e9dc3 為基準的本機補丁。本版只啟用同步通道，保留選用功能的相依宣告。",
           "components": [
             "Rust／Cargo"
           ]
@@ -3595,7 +3488,7 @@
       "id": "reference:tar",
       "name": "GNU tar",
       "author": "Free Software Foundation",
-      "version": "1.35.90 / 4e76fbad0b19",
+      "version": "1.35.90 / SpeedBackup v1717",
       "license": "GPL-3.0-or-later",
       "url": "https://www.gnu.org/software/tar/",
       "description": "串流封存與恢復。",
@@ -3607,7 +3500,7 @@
           "id": "reference:tar",
           "name": "GNU tar",
           "author": "Free Software Foundation",
-          "version": "1.35.90 / 4e76fbad0b19",
+          "version": "1.35.90 / SpeedBackup v1717",
           "license": "GPL-3.0-or-later",
           "url": "https://www.gnu.org/software/tar/",
           "description": "串流封存與恢復。",
@@ -4655,33 +4548,6 @@
       ]
     },
     {
-      "id": "cargo:lock_api",
-      "name": "lock_api",
-      "author": "Amanieu d'Antras <amanieu@gmail.com>",
-      "version": "0.4.14",
-      "license": "MIT OR Apache-2.0",
-      "url": "https://github.com/Amanieu/parking_lot",
-      "description": "Rust 依賴；精確版本與源碼提交記錄於 Cargo.lock，完整源碼及授權隨包供離線建置。",
-      "components": [
-        "Rust／Cargo"
-      ],
-      "members": [
-        {
-          "id": "cargo:lock_api",
-          "name": "lock_api",
-          "author": "Amanieu d'Antras <amanieu@gmail.com>",
-          "version": "0.4.14",
-          "license": "MIT OR Apache-2.0",
-          "url": "https://github.com/Amanieu/parking_lot",
-          "description": "Rust 依賴；精確版本與源碼提交記錄於 Cargo.lock，完整源碼及授權隨包供離線建置。",
-          "components": [
-            "Rust／Cargo"
-          ]
-        }
-      ],
-      "coordinates": []
-    },
-    {
       "id": "cargo:log",
       "name": "log",
       "author": "The Rust Project Developers",
@@ -4712,10 +4578,10 @@
       "id": "reference:mcu",
       "name": "Material Color Utilities",
       "author": "Google",
-      "version": "194144d75ed7 (Java/Kotlin unchanged)",
+      "version": "194144d75ed7",
       "license": "Apache-2.0",
       "url": "https://github.com/material-foundation/material-color-utilities",
-      "description": "隨附 Java 色彩演算法；明確使用 2025 規格。",
+      "description": "隨附 Java 色彩演算法；收錄的 36 個來源檔使用 2025 規格。",
       "components": [
         "Dex",
         "原始碼引用"
@@ -4725,10 +4591,10 @@
           "id": "reference:mcu",
           "name": "Material Color Utilities",
           "author": "Google",
-          "version": "194144d75ed7 (Java/Kotlin unchanged)",
+          "version": "194144d75ed7",
           "license": "Apache-2.0",
           "url": "https://github.com/material-foundation/material-color-utilities",
-          "description": "隨附 Java 色彩演算法；明確使用 2025 規格。",
+          "description": "隨附 Java 色彩演算法；收錄的 36 個來源檔使用 2025 規格。",
           "components": [
             "Dex",
             "原始碼引用"
@@ -4871,7 +4737,7 @@
       "id": "cargo:mdns-sd",
       "name": "mdns-sd",
       "author": "Han Xu <keepsimple@gmail.com>",
-      "version": "0.23.1 / bf4b7b584df0",
+      "version": "0.23.1 / 3edd1348bdb5",
       "license": "Apache-2.0 OR MIT",
       "url": "https://github.com/keepsimple1/mdns-sd",
       "description": "Rust 依賴；精確版本與源碼提交記錄於 Cargo.lock，完整源碼及授權隨包供離線建置。",
@@ -4883,7 +4749,7 @@
           "id": "cargo:mdns-sd",
           "name": "mdns-sd",
           "author": "Han Xu <keepsimple@gmail.com>",
-          "version": "0.23.1 / bf4b7b584df0",
+          "version": "0.23.1 / 3edd1348bdb5",
           "license": "Apache-2.0 OR MIT",
           "url": "https://github.com/keepsimple1/mdns-sd",
           "description": "Rust 依賴；精確版本與源碼提交記錄於 Cargo.lock，完整源碼及授權隨包供離線建置。",
@@ -4952,7 +4818,7 @@
       "id": "reference:miuix",
       "name": "Miuix",
       "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+      "version": "0.9.5-cef338e-sb6-SNAPSHOT",
       "license": "Apache-2.0",
       "url": "https://github.com/compose-miuix-ui/miuix",
       "description": "原生介面使用的 Miuix 執行期程式庫；版本亦列於解析依賴。",
@@ -4965,7 +4831,7 @@
           "id": "reference:miuix",
           "name": "Miuix",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "Apache-2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "原生介面使用的 Miuix 執行期程式庫；版本亦列於解析依賴。",
@@ -5005,48 +4871,48 @@
       "coordinates": []
     },
     {
-      "id": "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "id": "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "name": "miuix-core",
       "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+      "version": "0.9.5-cef338e-sb6-SNAPSHOT",
       "license": "The Apache Software License, Version 2.0",
       "url": "https://github.com/compose-miuix-ui/miuix",
       "description": "Core utilities for Miuix",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "coordinate": "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "members": [
         {
-          "id": "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-core",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "Core utilities for Miuix",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-cef338e-sb6-SNAPSHOT"
         },
         {
-          "id": "top.yukonga.miuix.kmp:miuix-core:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-core:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-core",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "Core utilities for Miuix",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-core:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-core:0.9.5-cef338e-sb6-SNAPSHOT"
         }
       ],
       "coordinates": [
-        "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-        "top.yukonga.miuix.kmp:miuix-core:0.9.5-797f6c2-sb5-SNAPSHOT"
+        "top.yukonga.miuix.kmp:miuix-core-android:0.9.5-cef338e-sb6-SNAPSHOT",
+        "top.yukonga.miuix.kmp:miuix-core:0.9.5-cef338e-sb6-SNAPSHOT"
       ]
     },
     {
@@ -5081,254 +4947,254 @@
       ]
     },
     {
-      "id": "top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "id": "top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "name": "miuix-icons-symbol",
       "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+      "version": "0.9.5-cef338e-sb6-SNAPSHOT",
       "license": "The Apache Software License, Version 2.0",
       "url": "https://github.com/compose-miuix-ui/miuix",
       "description": "Built-in variable symbol icon library for Miuix",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "coordinate": "top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "members": [
         {
-          "id": "top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-icons-symbol",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "Built-in variable symbol icon library for Miuix",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-cef338e-sb6-SNAPSHOT"
         },
         {
-          "id": "top.yukonga.miuix.kmp:miuix-icons-symbol:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-icons-symbol:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-icons-symbol",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "Built-in variable symbol icon library for Miuix",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-icons-symbol:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-icons-symbol:0.9.5-cef338e-sb6-SNAPSHOT"
         }
       ],
       "coordinates": [
-        "top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-        "top.yukonga.miuix.kmp:miuix-icons-symbol:0.9.5-797f6c2-sb5-SNAPSHOT"
+        "top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-cef338e-sb6-SNAPSHOT",
+        "top.yukonga.miuix.kmp:miuix-icons-symbol:0.9.5-cef338e-sb6-SNAPSHOT"
       ]
     },
     {
-      "id": "top.yukonga.miuix.kmp:miuix-material-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "id": "top.yukonga.miuix.kmp:miuix-material-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "name": "miuix-material",
       "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+      "version": "0.9.5-cef338e-sb6-SNAPSHOT",
       "license": "The Apache Software License, Version 2.0",
       "url": "https://github.com/compose-miuix-ui/miuix",
       "description": "Material and render primitives for Miuix",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-material-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "coordinate": "top.yukonga.miuix.kmp:miuix-material-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "members": [
         {
-          "id": "top.yukonga.miuix.kmp:miuix-material-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-material-android:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-material",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "Material and render primitives for Miuix",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-material-android:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-material-android:0.9.5-cef338e-sb6-SNAPSHOT"
         },
         {
-          "id": "top.yukonga.miuix.kmp:miuix-material:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-material:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-material",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "Material and render primitives for Miuix",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-material:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-material:0.9.5-cef338e-sb6-SNAPSHOT"
         }
       ],
       "coordinates": [
-        "top.yukonga.miuix.kmp:miuix-material-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-        "top.yukonga.miuix.kmp:miuix-material:0.9.5-797f6c2-sb5-SNAPSHOT"
+        "top.yukonga.miuix.kmp:miuix-material-android:0.9.5-cef338e-sb6-SNAPSHOT",
+        "top.yukonga.miuix.kmp:miuix-material:0.9.5-cef338e-sb6-SNAPSHOT"
       ]
     },
     {
-      "id": "top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "id": "top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "name": "miuix-nav",
       "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+      "version": "0.9.5-cef338e-sb6-SNAPSHOT",
       "license": "The Apache Software License, Version 2.0",
       "url": "https://github.com/compose-miuix-ui/miuix",
       "description": "Self-contained navigation runtime for Miuix",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "coordinate": "top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "members": [
         {
-          "id": "top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-nav",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "Self-contained navigation runtime for Miuix",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-cef338e-sb6-SNAPSHOT"
         }
       ],
       "coordinates": [
-        "top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-797f6c2-sb5-SNAPSHOT"
+        "top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-cef338e-sb6-SNAPSHOT"
       ]
     },
     {
-      "id": "top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "id": "top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "name": "miuix-preference",
       "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+      "version": "0.9.5-cef338e-sb6-SNAPSHOT",
       "license": "The Apache Software License, Version 2.0",
       "url": "https://github.com/compose-miuix-ui/miuix",
       "description": "Preference components for Miuix",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "coordinate": "top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "members": [
         {
-          "id": "top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-preference",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "Preference components for Miuix",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-cef338e-sb6-SNAPSHOT"
         }
       ],
       "coordinates": [
-        "top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-797f6c2-sb5-SNAPSHOT"
+        "top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-cef338e-sb6-SNAPSHOT"
       ]
     },
     {
-      "id": "top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "id": "top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "name": "miuix-squircle",
       "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+      "version": "0.9.5-cef338e-sb6-SNAPSHOT",
       "license": "The Apache Software License, Version 2.0",
       "url": "https://github.com/compose-miuix-ui/miuix",
       "description": "Squircle corner library for Miuix",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "coordinate": "top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "members": [
         {
-          "id": "top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-squircle",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "Squircle corner library for Miuix",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-cef338e-sb6-SNAPSHOT"
         },
         {
-          "id": "top.yukonga.miuix.kmp:miuix-squircle:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-squircle:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-squircle",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "Squircle corner library for Miuix",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-squircle:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-squircle:0.9.5-cef338e-sb6-SNAPSHOT"
         }
       ],
       "coordinates": [
-        "top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-        "top.yukonga.miuix.kmp:miuix-squircle:0.9.5-797f6c2-sb5-SNAPSHOT"
+        "top.yukonga.miuix.kmp:miuix-squircle-android:0.9.5-cef338e-sb6-SNAPSHOT",
+        "top.yukonga.miuix.kmp:miuix-squircle:0.9.5-cef338e-sb6-SNAPSHOT"
       ]
     },
     {
-      "id": "top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "id": "top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "name": "miuix-ui",
       "author": "compose-miuix-ui",
-      "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+      "version": "0.9.5-cef338e-sb6-SNAPSHOT",
       "license": "The Apache Software License, Version 2.0",
       "url": "https://github.com/compose-miuix-ui/miuix",
       "description": "A UI library for Compose Multiplatform",
       "components": [
         "APK／WebUI"
       ],
-      "coordinate": "top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+      "coordinate": "top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-cef338e-sb6-SNAPSHOT",
       "members": [
         {
-          "id": "top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-ui",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "A UI library for Compose Multiplatform",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-cef338e-sb6-SNAPSHOT"
         },
         {
-          "id": "top.yukonga.miuix.kmp:miuix-ui:0.9.5-797f6c2-sb5-SNAPSHOT",
+          "id": "top.yukonga.miuix.kmp:miuix-ui:0.9.5-cef338e-sb6-SNAPSHOT",
           "name": "miuix-ui",
           "author": "compose-miuix-ui",
-          "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+          "version": "0.9.5-cef338e-sb6-SNAPSHOT",
           "license": "The Apache Software License, Version 2.0",
           "url": "https://github.com/compose-miuix-ui/miuix",
           "description": "A UI library for Compose Multiplatform",
           "components": [
             "APK／WebUI"
           ],
-          "coordinate": "top.yukonga.miuix.kmp:miuix-ui:0.9.5-797f6c2-sb5-SNAPSHOT"
+          "coordinate": "top.yukonga.miuix.kmp:miuix-ui:0.9.5-cef338e-sb6-SNAPSHOT"
         }
       ],
       "coordinates": [
-        "top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-797f6c2-sb5-SNAPSHOT",
-        "top.yukonga.miuix.kmp:miuix-ui:0.9.5-797f6c2-sb5-SNAPSHOT"
+        "top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-cef338e-sb6-SNAPSHOT",
+        "top.yukonga.miuix.kmp:miuix-ui:0.9.5-cef338e-sb6-SNAPSHOT"
       ]
     },
     {
       "id": "reference:mobilemodels",
       "name": "MobileModels",
       "author": "KHwang9883 and contributors",
-      "version": "add1d43f23adc6e3e00487725eb2083a63aa0035",
+      "version": "edc8a18e215bf7f81eb50ab7285a3305312e6b54",
       "license": "CC BY-NC-SA 4.0",
-      "url": "https://github.com/KHwang9883/MobileModels/tree/add1d43f23adc6e3e00487725eb2083a63aa0035/brands",
+      "url": "https://github.com/KHwang9883/MobileModels/tree/edc8a18e215bf7f81eb50ab7285a3305312e6b54/brands",
       "description": "Additional model identifiers and online updates from MobileModels. Selected, normalized and reorganized for lookup by SpeedBackup. The adapted data remains under CC BY-NC-SA 4.0 (noncommercial use, attribution and share alike). https://creativecommons.org/licenses/by-nc-sa/4.0/",
       "components": [
         "Device model data",
@@ -5339,9 +5205,9 @@
           "id": "reference:mobilemodels",
           "name": "MobileModels",
           "author": "KHwang9883 and contributors",
-          "version": "add1d43f23adc6e3e00487725eb2083a63aa0035",
+          "version": "edc8a18e215bf7f81eb50ab7285a3305312e6b54",
           "license": "CC BY-NC-SA 4.0",
-          "url": "https://github.com/KHwang9883/MobileModels/tree/add1d43f23adc6e3e00487725eb2083a63aa0035/brands",
+          "url": "https://github.com/KHwang9883/MobileModels/tree/edc8a18e215bf7f81eb50ab7285a3305312e6b54/brands",
           "description": "Additional model identifiers and online updates from MobileModels. Selected, normalized and reorganized for lookup by SpeedBackup. The adapted data remains under CC BY-NC-SA 4.0 (noncommercial use, attribution and share alike). https://creativecommons.org/licenses/by-nc-sa/4.0/",
           "components": [
             "Rust",
@@ -5382,7 +5248,7 @@
       "id": "reference:opencc-phrases",
       "name": "OpenCC phrase dictionaries",
       "author": "BYVoid and OpenCC contributors",
-      "version": "d2d21fda6606efb7b39bcc0225a8d2e567836651",
+      "version": "342cfd2fe78c8a9c8bed0de657ca309dce8001a8",
       "license": "Apache-2.0",
       "url": "https://github.com/BYVoid/OpenCC",
       "description": "OpenCC s2twp／tw2sp 字形與地區詞彙轉換資料；APK 與 Dex 共用生成的 Java 詞庫，另保留 SpeedBackup 專案用詞修正。",
@@ -5396,7 +5262,7 @@
           "id": "reference:opencc-phrases",
           "name": "OpenCC phrase dictionaries",
           "author": "BYVoid and OpenCC contributors",
-          "version": "d2d21fda6606efb7b39bcc0225a8d2e567836651",
+          "version": "342cfd2fe78c8a9c8bed0de657ca309dce8001a8",
           "license": "Apache-2.0",
           "url": "https://github.com/BYVoid/OpenCC",
           "description": "OpenCC s2twp／tw2sp 字形與地區詞彙轉換資料；APK 與 Dex 共用生成的 Java 詞庫，另保留 SpeedBackup 專案用詞修正。",
@@ -5568,10 +5434,10 @@
       "id": "reference:rust",
       "name": "Rust Standard Library",
       "author": "The Rust Project Developers",
-      "version": "1.100.1",
+      "version": "1.101.0",
       "license": "MIT OR Apache-2.0",
       "url": "https://github.com/rust-lang/rust",
-      "description": "使用既有官方 Rust 1.99.1；Cargo 外部依賴另列，未切換自編工具鏈。",
+      "description": "使用官方 Rust 標準函式庫。Cargo 外部依賴另列。",
       "components": [
         "Rust"
       ],
@@ -5580,10 +5446,10 @@
           "id": "reference:rust",
           "name": "Rust Standard Library",
           "author": "The Rust Project Developers",
-          "version": "1.100.1",
+          "version": "1.101.0",
           "license": "MIT OR Apache-2.0",
           "url": "https://github.com/rust-lang/rust",
-          "description": "使用既有官方 Rust 1.99.1；Cargo 外部依賴另列，未切換自編工具鏈。",
+          "description": "使用官方 Rust 標準函式庫。Cargo 外部依賴另列。",
           "components": [
             "Rust"
           ]
@@ -5679,33 +5545,6 @@
       "coordinates": [
         "org.jetbrains.androidx.savedstate:savedstate-compose:1.4.0"
       ]
-    },
-    {
-      "id": "cargo:scopeguard",
-      "name": "scopeguard",
-      "author": "bluss",
-      "version": "1.2.0 / bb988222848d",
-      "license": "MIT OR Apache-2.0",
-      "url": "https://github.com/bluss/scopeguard",
-      "description": "Rust 依賴；精確版本與源碼提交記錄於 Cargo.lock，完整源碼及授權隨包供離線建置。",
-      "components": [
-        "Rust／Cargo"
-      ],
-      "members": [
-        {
-          "id": "cargo:scopeguard",
-          "name": "scopeguard",
-          "author": "bluss",
-          "version": "1.2.0 / bb988222848d",
-          "license": "MIT OR Apache-2.0",
-          "url": "https://github.com/bluss/scopeguard",
-          "description": "Rust 依賴；精確版本與源碼提交記錄於 Cargo.lock，完整源碼及授權隨包供離線建置。",
-          "components": [
-            "Rust／Cargo"
-          ]
-        }
-      ],
-      "coordinates": []
     },
     {
       "id": "cargo:serde",
@@ -5915,33 +5754,6 @@
       "coordinates": []
     },
     {
-      "id": "cargo:spin",
-      "name": "spin",
-      "author": "Mathijs van de Nes <git@mathijs.vd-nes.nl>, John Ericson <git@JohnEricson.me>, Joshua Barretto <joshua.s.barretto@gmail.com>",
-      "version": "0.12.3",
-      "license": "MIT",
-      "url": "https://codeberg.org/zesterer/spin",
-      "description": "Rust 依賴；精確版本與源碼提交記錄於 Cargo.lock，完整源碼及授權隨包供離線建置。",
-      "components": [
-        "Rust／Cargo"
-      ],
-      "members": [
-        {
-          "id": "cargo:spin",
-          "name": "spin",
-          "author": "Mathijs van de Nes <git@mathijs.vd-nes.nl>, John Ericson <git@JohnEricson.me>, Joshua Barretto <joshua.s.barretto@gmail.com>",
-          "version": "0.12.3",
-          "license": "MIT",
-          "url": "https://codeberg.org/zesterer/spin",
-          "description": "Rust 依賴；精確版本與源碼提交記錄於 Cargo.lock，完整源碼及授權隨包供離線建置。",
-          "components": [
-            "Rust／Cargo"
-          ]
-        }
-      ],
-      "coordinates": []
-    },
-    {
       "id": "cargo:syn",
       "name": "syn",
       "author": "David Tolnay <dtolnay@gmail.com>",
@@ -6136,7 +5948,7 @@
       "id": "reference:zstd",
       "name": "Zstandard",
       "author": "Meta Platforms, Inc. and affiliates",
-      "version": "1.6.0-dev / 5a241e6255d909e5bb914839a075976ed8ac224c",
+      "version": "1.6.0-dev / 9943ea1f2693dc150750b9b90ab728544431091d",
       "license": "BSD-3-Clause OR GPL-2.0",
       "url": "https://github.com/facebook/zstd",
       "description": "串流壓縮與解壓縮。",
@@ -6148,7 +5960,7 @@
           "id": "reference:zstd",
           "name": "Zstandard",
           "author": "Meta Platforms, Inc. and affiliates",
-          "version": "1.6.0-dev / 5a241e6255d909e5bb914839a075976ed8ac224c",
+          "version": "1.6.0-dev / 9943ea1f2693dc150750b9b90ab728544431091d",
           "license": "BSD-3-Clause OR GPL-2.0",
           "url": "https://github.com/facebook/zstd",
           "description": "串流壓縮與解壓縮。",

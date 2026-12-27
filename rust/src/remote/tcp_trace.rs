@@ -95,13 +95,7 @@ impl Trace {
         port: u16,
     ) -> Option<Self> {
         let dir = instance(owner, id)?;
-        let code = run(&[
-            "start".into(),
-            owner.into(),
-            id.into(),
-            kind.into(),
-            port.to_string(),
-        ]);
+        let code = start_trace(&dir, port, kind).err().unwrap_or(0);
         Some(Self {
             dir,
             kind: kind.to_owned(),
@@ -132,6 +126,12 @@ impl Drop for Trace {
     }
 }
 
+fn start_trace(dir: &Path, port: u16, kind: &str) -> Result<(), i32> {
+    if port == 0 || !matches!(kind, "webdav" | "smb") { return Err(5); }
+    if !Path::new(BASE).is_dir() { return Err(6); }
+    fs::create_dir(dir).map_err(|_| 1)?;
+    configure(dir, port, kind == "webdav").map_err(|rc| if remove(dir).is_ok() { rc } else { 4 })
+}
 pub(super) fn run(args: &[String]) -> i32 {
     let [action, owner, id, kind, value] = args else {
         return 5;
@@ -140,23 +140,7 @@ pub(super) fn run(args: &[String]) -> i32 {
         return 5;
     };
     match action.as_str() {
-        "start" => {
-            let Ok(port @ 1..) = value.parse::<u16>() else {
-                return 5;
-            };
-            if !matches!(kind.as_str(), "webdav" | "smb") {
-                return 5;
-            }
-            if !Path::new(BASE).is_dir() {
-                return 6;
-            }
-            if fs::create_dir(&dir).is_err() {
-                return 1;
-            }
-            if let Err(rc) = configure(&dir, port, kind == "webdav") {
-                return if remove(&dir).is_ok() { rc } else { 4 };
-            }
-        }
+        "start" => return value.parse::<u16>().map_or(5, |port| start_trace(&dir, port, kind).err().unwrap_or(0)),
         "stop" => return i32::from(remove(&dir).is_err()),
         "report" => {
             println!("{}", report(&dir, kind, value));

@@ -264,9 +264,9 @@ internal fun nativeEventDriverStatusNodes(
     }
 
     addSection("kernel", "Linux 內核事件驅動", kernelRows)
+    nodes += controls.node("evdrv:strategy", "heading", "程序退出監聽策略").put("settingCategory", true)
     nodes += controls.group(
         "evdrv:policy", "card", listOf(
-            controls.node("evdrv:strategy", "heading", "程序退出監聽策略"),
             controls.node("evdrv:child", "text", "直接子程序可用 waitid(WNOWAIT) 阻塞等待，保留退出碼供回收。"),
             controls.node("evdrv:parent", "text", "遠端健康監看用 PR_SET_PDEATHSIG 接收直接父程序退出訊號。"),
             controls.node("evdrv:peer", "text", "其他程序優先使用 pidfd，無法使用時嘗試 perf 事件。兩者都不可用時保留安全檢查。")

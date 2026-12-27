@@ -81,6 +81,9 @@ import top.yukonga.miuix.kmp.icon.extended.Close2
 internal data class NativeUiStyle(val titleSize:Int,val titleWeight:FontWeight,val buttonRadius:Int)
 internal val nativeListSideMargin=12.dp
 internal fun nativeHeaderInset(material:Boolean)=if(material)16.dp else top.yukonga.miuix.kmp.basic.TopAppBarDefaults.TitlePadding-nativeListSideMargin
+// Miuix SmallTitleDefaults.InsideMargin is 28.dp (12.dp card margin + 16.dp card inner padding).
+internal fun nativeSectionInset(material:Boolean)=16.dp
+internal fun nativeBackButtonOffset(material:Boolean)=if(material)(-12).dp else (-19).dp
 internal fun nativeUiStyle()=NativeUiStyle(32,FontWeight.Normal,24)
 
 private val nativePageRevision=java.util.concurrent.atomic.AtomicLong()
@@ -93,7 +96,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
     for(k in listOf("title","eyebrow","subtitle","status","cancel"))text(menu,k)
     menu.optJSONObject("addressChangeNotice")?.let{n->text(n,"id");text(n,"protocol");text(n,"oldIp");text(n,"newIp")}
     menu.optJSONObject("connection")?.takeIf{it.length()>0}?.let{c->
-        text(c,"label");require(c.getString("id").matches(Regex("control-[0-9]{1,12}")))
+        text(c,"label");require(c.getString("id").matches(nativeControlId))
         require(c.getString("state") in setOf("local","ready","checking","offline","discovering","setup"))
         c.optJSONArray("daemons")?.let{rows->require(rows.length()<=2);for(r in rows.objects()){text(r,"label");require(r.getString("state") in setOf("idle","ready","checking","offline"))}}
         c.optJSONArray("rows")?.let{rows->require(rows.length()<=6);for(r in rows.objects()){text(r,"label");text(r,"caption")}}
@@ -106,8 +109,8 @@ internal fun validateNativeMenu(menu:JSONObject?) {
     for(k in listOf("choices","appearance"))require(menu.getJSONArray(k).objects().filter{it.has("id")}.map{it.getString("id")}.let{it.size==it.distinct().size})
     for(k in listOf("choices","appearance"))for(r in menu.getJSONArray(k).objects()) {
         text(r,"label")
-        require(r.getString("kind") in if(k=="choices")setOf("button","heading") else setOf("note","select","checkbox","range","button"))
-        if(k=="choices"||r.optString("kind")!="note")require(r.getString("id").matches(Regex("control-[0-9]{1,12}")))
+        require(r.getString("kind") in if(k=="choices")setOf("button","heading") else setOf("note","select","checkbox","range","button","color"))
+        if(k=="choices"||r.optString("kind")!="note")require(r.getString("id").matches(nativeControlId))
         if(r.optString("kind")=="range") {
             require(r.getString("key") in setOf("glass-blur-strength","glass-light","glass-transparency","glass-refraction","monitor-transparency"))
             require(r.getString("value").toInt() in 0..100)
@@ -455,6 +458,103 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                   }
               }
               "checkbox" -> NativeSwitchPreference(r.getString("label"),"",r.optBoolean("checked"),controlText,tint,controlStyle(17),!r.optBoolean("disabled")){value->if(value!=r.optBoolean("checked"))send("toggle",r.getString("id"))}
+              "color" -> {
+                  val colorRowId=r.getString("id")
+                  val hex=r.optString("value")
+                  val enabled=!r.optBoolean("disabled")
+                  val parsed=NativeMaterialColors.parseSeedColor(hex)
+                  val previewColor=parsed?:if(material) NativeMaterialColors.FIXED_MATERIAL_SEED else tint
+                  val ctx=androidx.compose.ui.platform.LocalContext.current
+                  val valueLabel=if(hex.isNotEmpty()) hex else NativeLanguage.text(ctx,"預設")
+                  val openDialog=choosing=="color:$colorRowId"
+                  if(!material) {
+                      val mc=top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
+                      val actionColor=if(enabled) mc.onSurfaceVariantActions else mc.disabledOnSecondaryVariant
+                      NativePreferenceScale {
+                          top.yukonga.miuix.kmp.basic.BasicComponent(
+                              title=r.getString("label"),
+                              summary=r.optString("description").ifBlank{null},
+                              enabled=enabled,
+                              insideMargin=PaddingValues(vertical=16.dp),
+                              startAction=nativeSettingIconSlot(enabled),
+                              endActions={
+                                  Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                      Box(Modifier.size(20.dp).clip(CircleShape).background(previewColor.copy(alpha=if(enabled) 1f else .38f))
+                                          .border(1.dp,controlText.copy(alpha=if(enabled) .22f else .12f),CircleShape))
+                                      top.yukonga.miuix.kmp.basic.Text(valueLabel,fontSize=top.yukonga.miuix.kmp.theme.MiuixTheme.textStyles.body2.fontSize,color=actionColor)
+                                      NativePreferenceArrow(false,actionColor)
+                                  }
+                              },
+                              onClick={ if(enabled) choosing="color:$colorRowId" }
+                          )
+                      }
+                  } else {
+                      Row(Modifier.fillMaxWidth().clickable(enabled=enabled){choosing="color:$colorRowId"}.padding(horizontal=16.dp,vertical=16.dp),
+                          verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp)) {
+                          NativeSettingIcon(enabled=enabled)
+                          Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(2.dp)) {
+                              BasicText(r.getString("label"),style=controlStyle(17,false).copy(color=controlText.copy(alpha=if(enabled) 1f else .38f)))
+                              if(r.optString("description").isNotEmpty())
+                                  BasicText(r.optString("description"),style=controlStyle(13,false,true).copy(color=controlMuted.copy(alpha=if(enabled) 1f else .38f)))
+                          }
+                          Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                              Box(Modifier.size(22.dp).clip(CircleShape).background(previewColor.copy(alpha=if(enabled) 1f else .38f))
+                                  .border(1.dp,controlText.copy(alpha=if(enabled) .22f else .12f),CircleShape))
+                              BasicText(valueLabel,style=controlStyle(13,false,true).copy(color=controlMuted.copy(alpha=if(enabled) 1f else .38f)))
+                              NativePreferenceArrow(false,controlMuted.copy(alpha=if(enabled) 1f else .38f))
+                          }
+                      }
+                  }
+                  var retainPicker by remember(colorRowId){mutableStateOf(false)}
+                  if(openDialog)SideEffect{retainPicker=true}
+                  if(openDialog||retainPicker) {
+                      var draft by remember(colorRowId,hex) { mutableStateOf(previewColor) }
+                      var pickerTab by remember(colorRowId) { mutableIntStateOf(0) }
+                      val dialogBg=if(material) androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerHigh else top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.surfaceContainer
+                      val chipIdleBg=if(material) androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerHighest else controlText.copy(alpha=.07f)
+                      val chipActiveBg=if(material) androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer else tint.copy(alpha=.16f)
+                      val chipActiveFg=if(material) androidx.compose.material3.MaterialTheme.colorScheme.onPrimaryContainer else tint
+                      val fieldBg=if(material) androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerHighest else Color(data.optLong("fieldColor",0xff2d2d2dL).toInt())
+                      val primaryFg=if(material) androidx.compose.material3.MaterialTheme.colorScheme.onPrimary else top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.onPrimary
+                      NativeComponentDialog(show=openDialog,style=data.optString("uiStyle"),background=dialogBg,text=controlText,
+                          onDismissRequest={if(openDialog)choosing=null},onDismissFinished={retainPicker=false}) {
+                          Column(Modifier.fillMaxWidth().background(dialogBg,RoundedCornerShape(if(material)24.dp else 20.dp)).padding(20.dp),
+                              verticalArrangement=Arrangement.spacedBy(14.dp)) {
+                              Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween) {
+                                  BasicText(r.getString("label"),style=controlStyle(18,true))
+                                  Row(Modifier.clip(RoundedCornerShape(999.dp)).background(chipIdleBg).padding(horizontal=10.dp,vertical=5.dp),
+                                      verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                                      Box(Modifier.size(14.dp).clip(CircleShape).background(draft).border(1.dp,controlText.copy(alpha=.2f),CircleShape))
+                                      BasicText(NativeMaterialColors.formatSeedColor(draft),style=controlStyle(12,true))
+                                  }
+                              }
+                              Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                  listOf(0 to NativeLanguage.text(ctx,"調色盤"),1 to NativeLanguage.text(ctx,"自訂滑桿")).forEach { (idx,tabLabel) ->
+                                      val sel=pickerTab==idx
+                                      val tabShape=RoundedCornerShape(12.dp)
+                                      Box(Modifier.weight(1f).clip(tabShape).background(if(sel) chipActiveBg else chipIdleBg)
+                                          .then(if(sel) Modifier.border(1.dp,tint,tabShape) else Modifier)
+                                          .clickable{pickerTab=idx}.padding(vertical=9.dp),contentAlignment=Alignment.Center) {
+                                          BasicText(tabLabel,style=controlStyle(13,sel).copy(color=if(sel) chipActiveFg else controlText.copy(alpha=.85f)))
+                                      }
+                                  }
+                              }
+                              NativeSeedPicker(draft,pickerTab==1){draft=it}
+                              Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
+                                  NativeDialogButton(NativeLanguage.text(ctx,"重設預設"),data.optString("uiStyle"),controlText,fieldBg,controlStyle(14),openDialog,Modifier.weight(1f)) {
+                                      if(send("value",colorRowId,"")) choosing=null
+                                  }
+                                  NativeDialogButton(NativeLanguage.text(ctx,"取消"),data.optString("uiStyle"),controlText,fieldBg,controlStyle(14),openDialog,Modifier.weight(1f)) {
+                                      choosing=null
+                                  }
+                                  NativeDialogButton(NativeLanguage.text(ctx,"套用"),data.optString("uiStyle"),primaryFg,tint,controlStyle(14,true).copy(color=primaryFg),openDialog,Modifier.weight(1f)) {
+                                      if(send("value",colorRowId,NativeMaterialColors.formatSeedColor(draft))) choosing=null
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
           }
           } }
     }
@@ -563,7 +663,11 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                 }
                             }
                         }
-                        val offlineNotes=entries.filter{it.optString("state") !in setOf("local","idle","ready","checking","discovering")}.map{it.getString("label")} + listOfNotNull(networkNote.takeIf{it.isNotBlank()})
+                        val errorText=connection.optString("failure")
+                        if(errorText.isNotBlank()){
+                            BasicText(errorText,style=style(12).copy(color=if(isDark)Color(0xFFFCA5A5) else Color(0xFFB91C1C)))
+                        }
+                        val offlineNotes=entries.drop(if(errorText.isNotBlank())1 else 0).filter{it.optString("state") !in setOf("local","idle","ready","checking","discovering")}.map{it.getString("label")} + listOfNotNull(networkNote.takeIf{it.isNotBlank()})
                         if(offlineNotes.isNotEmpty()){
                             Box(Modifier.fillMaxWidth().height(1.dp).background(controlInk.copy(alpha=.08f)))
                             BasicText(offlineNotes.distinct().joinToString("\n"),style=style(12).copy(color=secondaryInk))
@@ -590,25 +694,18 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                             groupLabel.contains("工具")||groupLabel.contains("tools",ignoreCase=true) -> NativeLanguage.text(feedbackContext,"壓縮檔完整性檢查與維護功能")
                             else -> ""
                         }
-                        Column(Modifier.fillMaxWidth().padding(horizontal=headerInset),verticalArrangement=Arrangement.spacedBy(2.dp)){
-                            Row(Modifier.fillMaxWidth().offset(x=(-12).dp),verticalAlignment=Alignment.CenterVertically){
-                                NativeBackButton(submenuBack.getString("label"),text){send("click",submenuBack.getString("id"))}
-                                BasicText(pageTitle,Modifier.weight(1f).semantics{heading()},style=style(uiStyle.titleSize).copy(fontWeight=uiStyle.titleWeight))
-                            }
-                            if(groupSub.isNotEmpty()){
-                                BasicText(groupSub,style=style(15).copy(color=text.copy(alpha=.62f)))
-                            }
+                        Column(Modifier.fillMaxWidth().padding(horizontal=headerInset),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                            NativeBackButton(submenuBack.getString("label"),text,Modifier.offset(x=nativeBackButtonOffset(material))){send("click",submenuBack.getString("id"))}
+                            NativePageHeading(pageTitle,text,scale,subtitle=groupSub)
                         }
                     }else if(themeBackObj!=null){
-                        Row(Modifier.fillMaxWidth().padding(horizontal=headerInset).offset(x=(-12).dp),verticalAlignment=Alignment.CenterVertically){
-                            NativeBackButton(themeBackObj.getString("label"),text){send("click",themeBackObj.getString("id"))}
-                            BasicText(pageTitle,Modifier.weight(1f).semantics{heading()},
-                                style=style(uiStyle.titleSize).copy(fontWeight=uiStyle.titleWeight))
+                        Column(Modifier.fillMaxWidth().padding(horizontal=headerInset),verticalArrangement=Arrangement.spacedBy(4.dp)){
+                            NativeBackButton(themeBackObj.getString("label"),text,Modifier.offset(x=nativeBackButtonOffset(material))){send("click",themeBackObj.getString("id"))}
+                            NativePageHeading(pageTitle,text,scale)
                         }
                     }else{
                         Row(Modifier.fillMaxWidth().padding(horizontal=headerInset),verticalAlignment=Alignment.CenterVertically){
-                            BasicText(pageTitle,Modifier.weight(1f).semantics{heading()},
-                                style=style(uiStyle.titleSize).copy(fontWeight=uiStyle.titleWeight))
+                            NativePageHeading(pageTitle,text,scale,Modifier.weight(1f))
                             if(!themePage) ApkReleaseBadge(apkRelease){ showApkUpdateDialog=true }
                         }
                     }
@@ -616,14 +713,11 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                 if(!themePage && page==0)item("header"){
                     Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
                         val wifiRows=remember(menu){menu.optJSONObject("connection")?.optJSONArray("rows")?.objects().orEmpty()}
-                        val titleStyle=style(uiStyle.titleSize).copy(fontWeight=uiStyle.titleWeight)
                         val titleInset=nativeHeaderInset(material)
                         @Composable fun heading(){Column(Modifier.padding(horizontal=titleInset),verticalArrangement=Arrangement.spacedBy(0.dp)){
-                            Row(verticalAlignment=Alignment.CenterVertically) {
-                                BasicText(menu.getString("title"),Modifier.weight(1f),style=titleStyle)
+                            NativePageHeading(menu.getString("title"),text,scale,subtitle=menu.getString("subtitle")){
                                 ApkReleaseBadge(apkRelease){ showApkUpdateDialog=true }
                             }
-                            menu.getString("subtitle").takeIf{it.isNotBlank()}?.let{BasicText(it,style=style(16))}
                             if(menu.getString("status").isNotBlank()){
                                 if(menu.optBoolean("statusLoading"))NativeLoadingStatus(menu.getString("status"),data.optString("uiStyle"),text,tint,style(),rememberNativeResumed()&&!data.optBoolean("reducedMotion"))
                                 else BasicText(menu.getString("status"),style=style())
@@ -654,7 +748,8 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                 } else if(page==1) {
                     val topLevel=!menu.has("actionGroup")
                     val stats=menu.optJSONObject("backupStats")?.takeIf{topLevel && it.length()>0}
-                    val backupSourceLabel=stats?.optString("label").orEmpty()
+                    val backupSourceLabel=if(menu.optJSONObject("connection")?.optBoolean("otg")==true)
+                        otgSourceLabel(stats?.optString("label").orEmpty()) else stats?.optString("label").orEmpty()
                     if(stats!=null)item("backup-stats-overview"){
                         val cardColor=Color(data.optLong("cardColor",0xff242424L).toInt())
                         val materialContainer=if(material)androidx.compose.material3.MaterialTheme.colorScheme.surfaceBright else Color.Unspecified
@@ -671,29 +766,37 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                         }else if(isRemote)(if(isDark)Color(0xFF22D3EE) else Color(0xFF0E7490)) else (if(isDark)Color(0xFF60A5FA) else Color(0xFF2563EB))
                         val loadingStats=stats.optBoolean("loading")
                         val statsOk=stats.optBoolean("ok")
+                        val detailId=stats.optString("detailId")
                         val refreshId=stats.optString("refreshId")
                         val selectId=stats.optString("selectId")
                         val connection=menu.optJSONObject("connection")?.takeIf{it.has("label")}
                         val canSwitchMode=connection?.optBoolean("modeSwitch")==true
                         val canSelect=!statsOk&&selectId.isNotEmpty()&&!loadingStats
+                        // A same-target refresh can keep showing the last complete summary.
+                        // Only the live model supplies an authorized detail action.
+                        val canDetail=statsOk&&detailId.isNotEmpty()
                         val canRefresh=refreshId.isNotEmpty()&&!loadingStats
                         NativeComponentCard(if(material)"material" else "miuix",cardColor,controlInk,materialContainer=materialContainer,miuixRadius=top.yukonga.miuix.kmp.basic.CardDefaults.CornerRadius){
                             Column(Modifier.fillMaxWidth().combinedClickable(
-                                enabled=canSelect||canRefresh||canSwitchMode,
+                                enabled=canSelect||canDetail||canRefresh||canSwitchMode,
                                 onLongClickLabel=if(canSwitchMode)NativeLanguage.text(feedbackContext,"選擇備份位置") else null,
                                 onLongClick=if(canSwitchMode)({send("long",connection!!.getString("id"));Unit}) else null,
-                                onClick={if(canSelect)send("click",selectId) else if(canRefresh)send("click",refreshId)}
+                                onClick={if(canSelect)send("click",selectId) else if(canDetail)send("click",detailId) else if(canRefresh)send("click",refreshId)}
                             ).padding(start=16.dp,end=16.dp,top=16.dp,bottom=14.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
                                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){
                                     BasicText(NativeLanguage.text(feedbackContext,"目錄備份統計"),Modifier.weight(1f),style=style(13,true).copy(color=secondaryInk),maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                     Box(Modifier.clip(RoundedCornerShape(999.dp)).background(pillBg).padding(horizontal=9.dp,vertical=3.dp)){
                                         BasicText(backupSourceLabel,style=style(11,true).copy(color=pillFg),maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                     }
+                                    if(statsOk && stats.optBoolean("hasDetail",canDetail)){
+                                        val enabled=stats.optBoolean("detailAllowed",canDetail)
+                                        NativePreferenceArrow(false,secondaryInk.copy(alpha=if(enabled).7f else .32f))
+                                    }
                                 }
                                 val statsPhase=when{loadingStats&&!statsOk->"loading";!statsOk->"empty";else->"ready"}
                                 androidx.compose.animation.AnimatedContent(
                                     targetState=statsPhase,
-                                    transitionSpec={fadeIn(tween(220)) togetherWith fadeOut(tween(150))},
+                                    transitionSpec={(fadeIn(tween(150)) togetherWith fadeOut(tween(100))).using(null)},
                                     label="backupStatsPhase"
                                 ){phase->
                                 if(phase=="loading"){
@@ -740,6 +843,9 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Bottom,horizontalArrangement=Arrangement.SpaceBetween){
                                             BasicText(formatBytesShort(totalBytes),style=style(22,true).copy(color=controlInk,fontFeatureSettings="tnum"))
                                             BasicText(NativeLanguage.text(feedbackContext,"共 %s 項備份").format(totalItems)+stateSuffix,style=style(12).copy(color=secondaryInk,fontFeatureSettings="tnum"))
+                                        }
+                                        if(stats.optBoolean("sizeIncomplete")) {
+                                            BasicText(NativeLanguage.text(feedbackContext,"部分檔案大小未知，僅加總已知容量。"),style=style(12).copy(color=secondaryInk))
                                         }
                                         val denom=(appBytes+customBytes).coerceAtLeast(1L).toFloat()
                                         val appFrac=if(appBytes+customBytes>0L)(appBytes.toFloat()/denom).coerceIn(0f,1f) else 0f
@@ -812,7 +918,11 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                             connEntries.forEachIndexed{index,item->connEntryChip(index,item)}
                                         }
                                     }
-                                    for(item in connEntries)if(item.optString("state") !in setOf("local","idle","ready","checking","discovering")){
+                                    val errorText=connection.optString("failure")
+                                    if(errorText.isNotBlank()){
+                                        BasicText(errorText,Modifier.fillMaxWidth(),style=style(12).copy(color=if(isDark)Color(0xFFFCA5A5) else Color(0xFFB91C1C)))
+                                    }
+                                    for(item in connEntries.drop(if(errorText.isNotBlank())1 else 0))if(item.optString("state") !in setOf("local","idle","ready","checking","discovering")){
                                         BasicText(item.getString("label"),style=style(12).copy(color=secondaryInk))
                                     }
                                 }
@@ -826,7 +936,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                     val forwardRaw=allChoices.filterNot{it.optBoolean("backNavigation") || it.getString("kind")=="heading"}
                     val headingChoices=allChoices.filter{it.getString("kind")=="heading"}
                     for(h in headingChoices)item(h.getString("id")){
-                        BasicText(h.getString("label"),Modifier.padding(horizontal=nativeHeaderInset(material)),style=style(20,true))
+                        NativeSectionHeading(h.getString("label"),text,scale)
                     }
                     fun resolveIconKey(choiceId:String,choiceLabel:String,rawKey:String):String = if (rawKey == "list-location") "list_location" else rawKey.ifEmpty{
                         when{
@@ -834,6 +944,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                             choiceId=="group:id:restore" || choiceLabel=="恢復" || choiceLabel=="恢复" -> "restore"
                             choiceId=="group:id:tools" || choiceLabel=="工具" -> "tools"
                             choiceId=="group:id:network" || choiceLabel=="網路連線" || choiceLabel=="网络连接" -> "remote_type"
+                            choiceLabel.contains("速度測試")||choiceLabel.contains("速度测试")||choiceLabel.contains("Speed test",ignoreCase=true) -> "Zstd_level"
                             choiceLabel.contains("進階網路")||choiceLabel.contains("进阶网络")||choiceLabel.contains("診斷")||choiceLabel.contains("诊断") -> "discovery"
                             choiceLabel.contains("上傳")||choiceLabel.contains("上传") -> "remote_upload_per_app"
                             choiceLabel.contains("刪除遠端")||choiceLabel.contains("删除远端") -> "blacklist"
@@ -881,6 +992,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                         choiceLabel.contains("ssaid",ignoreCase=true) -> NativeLanguage.text(feedbackContext,"針對含 SSAID 的應用完整還原套件與數據")
                         choiceLabel.contains("恢復")&&choiceLabel.contains("資料夾") || choiceLabel.contains("恢复")&&choiceLabel.contains("文件夹") || (choiceLabel.contains("Restore",true)&&choiceLabel.contains("folder",true)) -> NativeLanguage.text(feedbackContext,"還原先前封存的自訂資料夾與媒體檔案")
                         choiceLabel.contains("恢復")&&choiceLabel.contains("wifi",ignoreCase=true) || choiceLabel.contains("恢复")&&choiceLabel.contains("wifi",ignoreCase=true) || (choiceLabel.contains("Restore",true)&&(choiceLabel.contains("Wi-Fi",true)||choiceLabel.contains("WiFi",true))) -> NativeLanguage.text(feedbackContext,"還原封存檔內的 Wi-Fi 無線網路連線設定")
+                        choiceLabel.contains("速度測試")||choiceLabel.contains("速度测试")||choiceLabel.contains("Speed test",ignoreCase=true) -> NativeLanguage.text(feedbackContext,"測試本機儲存與遠端串流讀寫速度")
                         choiceLabel.contains("進階網路")||choiceLabel.contains("进阶网络")||choiceLabel.contains("Advanced network",true) -> NativeLanguage.text(feedbackContext,"遠端串流上下行測速、自訂網段與埠掃描")
                         choiceLabel.contains("編輯遠端")||choiceLabel.contains("编辑远端")||choiceLabel.contains("Edit remote",true) -> NativeLanguage.text(feedbackContext,"多選刪除遠端備份項目或重新整理圖示")
                         choiceLabel.contains("刪除遠端")||choiceLabel.contains("删除远端")||choiceLabel.contains("Delete remote",true)||choiceLabel.contains("Clean remote",true) -> NativeLanguage.text(feedbackContext,"比對本機已移除應用，一鍵清理遠端舊備份")
@@ -952,6 +1064,11 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                     val secondaryBento=if(topLevel && orderedChoices.size>=4) orderedChoices.subList(2,4) else emptyList()
                     val listChoices=orderedChoices.drop(heroChoices.size + secondaryBento.size)
 
+                    fun displayChoiceLabel(raw:String):String = when {
+                        raw.startsWith("重生現有備份JSON(") || raw.startsWith("重生现有备份JSON(") || raw.startsWith("Rebuild backup JSON (",ignoreCase=true) ->
+                            NativeLanguage.text(feedbackContext,"重建備份索引 JSON")
+                        else -> raw
+                    }
                     if(heroChoices.isNotEmpty())item("actions-card-heroes-${menu.optJSONObject("actionGroup")?.optString("label")?:"root"}"){
                         val controlText=if(material)androidx.compose.material3.MaterialTheme.colorScheme.onSurface else Color(data.optLong("controlForeground",data.optLong("foreground")).toInt())
                         val controlMuted=if(material)androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant else Color(data.optLong("controlMuted",data.optLong("mutedColor")).toInt())
@@ -961,6 +1078,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                             for(r in heroChoices){
                                 val choiceId=r.getString("id")
                                 val choiceLabel=r.getString("label")
+                                val shownLabel=displayChoiceLabel(choiceLabel)
                                 val iconKey=resolveIconKey(choiceId,actionLabel(r,choiceLabel),r.optString("iconKey"))
                                 val sub=rowSubtitle(r,choiceId,choiceLabel)
                                 val enabled=!r.optBoolean("disabled")
@@ -988,7 +1106,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                         Spacer(Modifier.height(14.dp))
                                         Column(verticalArrangement=Arrangement.spacedBy(3.dp)){
                                             BasicText(
-                                                choiceLabel,
+                                                shownLabel,
                                                 style=style(15,true).copy(fontWeight=FontWeight.Bold,color=controlText.copy(alpha=if(enabled)1f else .4f)),
                                                 maxLines=2,
                                                 overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis
@@ -1053,11 +1171,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                     }
 
                     if(heroChoices.isNotEmpty() && listChoices.isNotEmpty())item("actions-more-heading"){
-                        BasicText(
-                            NativeLanguage.text(feedbackContext,"更多功能"),
-                            Modifier.padding(start=nativeHeaderInset(material),top=2.dp).semantics{heading()},
-                            style=style(13,true).copy(color=text.copy(alpha=.62f))
-                        )
+                        NativeSectionHeading(NativeLanguage.text(feedbackContext,"更多功能"),text,scale)
                     }
 
                     if(listChoices.isNotEmpty())item("actions-card-${menu.optJSONObject("actionGroup")?.optString("label")?:"root"}"){
@@ -1078,7 +1192,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                                         NativeSettingSegment(i,count){
                                             CompositionLocalProvider(LocalNativeSettingIcon provides iconKey){
                                                 val enabled=!r.optBoolean("disabled")
-                                                NativePreferenceRow(choiceLabel,"",subtitle,false,controlText,rowStyle(17),enabled,enabled){send("click",choiceId)}
+                                                NativePreferenceRow(displayChoiceLabel(choiceLabel),"",subtitle,false,controlText,rowStyle(17),enabled,enabled){send("click",choiceId)}
                                             }
                                         }
                                     }
@@ -1152,6 +1266,54 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                         }
                         }
                     }
+                    if(themePage)item("theme-palette-preview"){
+                        val controlText=if(material)androidx.compose.material3.MaterialTheme.colorScheme.onSurface else Color(data.optLong("controlForeground",data.optLong("foreground")).toInt())
+                        val controlMuted=if(material)androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant else Color(data.optLong("controlMuted",data.optLong("mutedColor")).toInt())
+                        val cardColor=Color(data.optLong("cardColor",0xff242424L).toInt())
+                        val pri=if(material)androidx.compose.material3.MaterialTheme.colorScheme.primary else top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.primary
+                        val onPri=if(material)androidx.compose.material3.MaterialTheme.colorScheme.onPrimary else top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.onPrimary
+                        val priC=if(material)androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer else pri.copy(alpha=.16f)
+                        val onPriC=if(material)androidx.compose.material3.MaterialTheme.colorScheme.onPrimaryContainer else pri
+                        val usesPalette=material || data.optBoolean("miuixDynamic")
+                        val darkPreview=data.optBoolean("controlDark")
+                        val amoledOn=data.optBoolean("amoled") && darkPreview
+                        val contrastTag=when(data.optString("contrastLevel","default")){
+                            "medium"->NativeLanguage.text(feedbackContext,"中對比")
+                            "high"->NativeLanguage.text(feedbackContext,"高對比")
+                            else->NativeLanguage.text(feedbackContext,"標準")
+                        }
+                        val metaLine=listOfNotNull(
+                            if(usesPalette) data.optString("materialPalette","TonalSpot") else "MIUIX",
+                            if(amoledOn) NativeLanguage.text(feedbackContext,"純黑 OLED")
+                            else NativeLanguage.text(feedbackContext,if(darkPreview)"深色" else "淺色"),
+                            contrastTag.takeIf { usesPalette }
+                        ).joinToString(" · ")
+                        NativeSettingsCard(if(material)"material" else "miuix",cardColor,controlText,backdrop=backdrop){
+                            Column(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=14.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
+                                    Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(2.dp)){
+                                        BasicText(NativeLanguage.text(feedbackContext,"即時配色預覽"),style=style(14,true).copy(color=controlText),maxLines=1)
+                                        BasicText(metaLine,style=style(11).copy(color=controlMuted),maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                    }
+                                    Box(Modifier.clip(RoundedCornerShape(999.dp)).background(priC).padding(horizontal=10.dp,vertical=4.dp)){
+                                        BasicText("68%",style=style(11,true).copy(color=onPriC),maxLines=1)
+                                    }
+                                }
+                                Box(Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(999.dp)).background(controlText.copy(alpha=.09f))){
+                                    Box(Modifier.fillMaxWidth(.68f).fillMaxHeight().clip(RoundedCornerShape(999.dp)).background(pri))
+                                }
+                                // Paired text/background swatches, not action buttons.
+                                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))){
+                                    Box(Modifier.weight(1f).background(pri).padding(8.dp),contentAlignment=Alignment.CenterStart){
+                                        BasicText("Aa",style=style(16,true).copy(color=onPri),maxLines=1)
+                                    }
+                                    Box(Modifier.weight(1f).background(priC).padding(8.dp),contentAlignment=Alignment.CenterStart){
+                                        BasicText("Aa",style=style(16,true).copy(color=onPriC),maxLines=1)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     val groups=appearanceRows.groupBy{it.optString("cardGroup","backup")}.toMutableMap()
                     if(!themePage&&!groups.containsKey("about"))groups["about"]=emptyList()
                     for((group,rows) in groups){
@@ -1162,8 +1324,7 @@ internal fun validateNativeMenu(menu:JSONObject?) {
                             else -> ""
                         }
                         if(groupHeading.isNotEmpty()&&rows.isNotEmpty())item("appearance-heading-$group"){
-                            BasicText(groupHeading,Modifier.padding(start=nativeHeaderInset(material),top=4.dp).semantics{heading()},
-                                style=style(13,true).copy(color=text.copy(alpha=.62f)))
+                            NativeSectionHeading(groupHeading,text,scale)
                         }
                         item("appearance-card-$group"){
                             val count=rows.size

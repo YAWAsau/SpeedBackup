@@ -69,6 +69,9 @@ def collect(with_upstream: bool = True) -> tuple[dict[str, bytes], dict[str, str
     require(len(names) == len({n.casefold() for n in names}), "Duplicate source path")
     required = {
         "ci/runtime-sha256.txt", "ci/runtime_hashes.py",
+        # check_repository.py compiles these policy tests from the source tree.
+        "ci/tests/AppOpModePolicyTest.java", "ci/tests/InstallVerificationPolicyTest.java",
+        "ci/tests/StopPolicyTest.java",
         INVENTORY, "package_source.py", "package_source.ps1", "BUILDING.md", "LICENSE",
         "build.ps1", "read_versions.ps1", "sync_version.ps1", "sync_artifacts.ps1",
         "VERSION", "versions.properties",

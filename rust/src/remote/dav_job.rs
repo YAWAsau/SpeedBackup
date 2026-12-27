@@ -126,6 +126,7 @@ impl Job {
         let (receipt, control) = UnixStream::pair()?;
         receipt.set_read_timeout(Some(Duration::from_secs(2)))?;
         let (host, port) = crate::speedscan::remote_control::endpoint("webdav", url)?;
+        crate::cpu_affinity::work_event();
         let mut cmd = Command::new("/proc/self/exe");
         cmd.arg0("unixsock")
             .args([
@@ -152,11 +153,11 @@ impl Job {
             .stdin(input)
             .stdout(out)
             .stderr(err);
-        let active = crate::native_ui::env("SPEED_DEBUG_ENABLE") == "1"
-            && crate::native_ui::env("SPEED_DEBUG_PACKED") != "1"
-            && crate::native_ui::env("SPEED_DEBUG_RUN_DIR_REMOVED") != "1"
+        let active = crate::session_config::current().speed_debug_enable == "1"
+            && crate::session_config::options().opt_speed_debug_packed() != "1"
+            && crate::session_config::options().opt_speed_debug_run_dir_removed() != "1"
             && j.debug.is_absolute()
-            && j.debug == Path::new(&crate::native_ui::env("SPEED_DEBUG_RUN_DIR"))
+            && j.debug == Path::new(&crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default())
             && j.debug.symlink_metadata().is_ok_and(|m| m.is_dir());
         for (field, name) in [
             ("SB_DAV_INFO_LOG", "webdav_daemon_info.log"),
@@ -330,8 +331,8 @@ pub(in super::super) fn wifi(j: &Session, stage: &Path) -> Result<bool> {
     } else {
         0
     };
-    let _ = debug_archive::remote_log(j.debug, "stream_upload_detail.log", &body);
-    log(&format!(
+    let _ = debug_archive::remote_log(crate::sblog::outcome(rc == 0), j.debug, "stream_upload_detail.log", &body);
+    log(crate::sblog::outcome(rc == 0), &format!(
         "WEBDAV_LOCAL_BATCH_SUMMARY label=wifi rc={rc} confirmed={count} subdir={base}"
     ))?;
     Ok(rc == 0 && count == files.len())
@@ -376,7 +377,7 @@ pub(super) fn put(
         )?
         .finish()?;
         let output = fs::read(&diag)?;
-        let _ = debug_archive::remote_log(
+        let _ = debug_archive::remote_log(log::Level::Info,
             j.debug,
             "remote_webdav_upload_raw.log",
             &format!(

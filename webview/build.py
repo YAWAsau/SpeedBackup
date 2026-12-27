@@ -50,6 +50,15 @@ marker = f"{properties['version']} build={release}"
 if marker not in dex_strings((S.parent/'tools/classes.dex').read_bytes()):
  raise RuntimeError(f'Backend DEX does not match {marker}. Run the root build.ps1 with -JavaHome to rebuild.')
 
+def verify_catalog_assets(archive):
+ # Traditional Chinese uses the source strings. The other locales require
+ # the generated asset with its exact case, including pt-BR.
+ names=archive.namelist()
+ for locale in ('zh-CN','en','ru','id','pt-BR','es','ja'):
+  entry=f'assets/i18n/{locale}.json'
+  if names.count(entry)!=1 or archive.read(entry)!=(S/'app/src/main'/entry).read_bytes():
+   raise RuntimeError(f'Missing, duplicate or stale APK translation: {entry}')
+
 def apk_version(apk):
  badging=run([bt/'aapt2.exe','dump','badging',apk])
  match=re.search(r"^package: name='io\.github\.yawasau\.speedbackup\.webview' versionCode='([0-9]+)' versionName='([^']+)'",badging,re.M)
@@ -57,6 +66,7 @@ def apk_version(apk):
   raise RuntimeError(f'APK manifest does not match {release} ({properties["versionCode"]})')
  with zipfile.ZipFile(apk) as archive:
   verify_apk(archive, runtime_hashes)
+  verify_catalog_assets(archive)
   for entry, magic in [('baseline.prof', b'pro\0'), ('baseline.profm', b'prm\0')]:
    try:
     profile = archive.getinfo('assets/dexopt/' + entry)
@@ -98,7 +108,7 @@ import re
 pinned=re.search(r'CERT="([0-9a-f]{64})"',(S.parent/'dex/app/src/main/java/com/xayah/dex/AppListReturn.java').read_text()).group(1)
 if cert!=pinned:raise RuntimeError('Signing certificate differs from pinned Dex identity; do not publish')
 meta={'sources':source_hashes,'version':apk_version(apk),'protocol':1,'package':'io.github.yawasau.speedbackup.webview','certificate_sha256':cert,'apk_sha256':hashlib.sha256(apk.read_bytes()).hexdigest()}
-(out/'metadata.json').write_text(json.dumps(meta,indent=2)+'\n')
+(out/'metadata.json').write_text(json.dumps(meta,indent=2)+'\n',encoding='utf-8',newline='\n')
 shutil.copyfile(apk,embedded/apk.name);shutil.copyfile(out/'metadata.json',embedded/'metadata.json')
 shutil.copyfile(apk, delivery)
 print('Signed standalone APK', delivery, 'bytes', delivery.stat().st_size, 'SHA256', meta['apk_sha256'])

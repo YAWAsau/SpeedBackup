@@ -35,7 +35,10 @@ public final class ScheduleText {
         } else {
             text = translate.apply(body);
         }
-        return prefix + text + (code == null ? "" :
-                "en".equalsIgnoreCase(language) ? " (" + code + ")" : "（" + code + "）");
+        if (code == null) return prefix + text;
+        boolean narrow = "en".equalsIgnoreCase(language) || "ru".equalsIgnoreCase(language)
+                || "id".equalsIgnoreCase(language) || "pt-BR".equalsIgnoreCase(language)
+                || "es".equalsIgnoreCase(language);
+        return prefix + text + (narrow ? " (" + code + ")" : "（" + code + "）");
     }
 }

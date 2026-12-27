@@ -1,7 +1,6 @@
 //! Explicit cancellation may return to the same management view. The parent
 //! still verifies the receipt against the current source after the worker exits.
 use super::*;
-use crate::native_ui::env;
 use std::os::unix::fs::MetadataExt;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -63,15 +62,15 @@ fn publish(path: &Path, record: &str) -> Result {
     file.sync_all()
 }
 pub(super) fn finish(j: &Session) -> Result {
-    if DECISION.take() != Decision::Declined || env("SPEEDBACKUP_REMOTE_MANAGE_CANCEL_ACK") != "1" {
+    if DECISION.take() != Decision::Declined || crate::session_config::current().remote_manage_cancel_ack != "1" {
         return Ok(());
     }
-    let key = env("_main_manage_key");
-    let files = PathBuf::from(env("SPEEDBACKUP_FILES"));
+    let key = crate::session_config::current().main_manage_key.clone();
+    let files = PathBuf::from(crate::session_config::current().files.clone());
     let base = files.join(".speedbackup/debug");
-    let file = PathBuf::from(env("_SPEEDBACKUP_BG_FINISH_RECEIPT"));
+    let file = PathBuf::from(crate::session_config::options().opt_speedbackup_bg_finish_receipt().to_owned());
     if !matches!(j.protocol.as_str(), "webdav" | "smb")
-        || j.protocol != env("_main_manage_protocol")
+        || j.protocol != crate::session_config::options().opt_main_manage_protocol()
         || !digest(&key)
         || !receipt_path(&base, &file)
         || !speedbackup_native_rs::host_identity(&base)?
@@ -91,9 +90,9 @@ pub(super) fn finish(j: &Session) -> Result {
 }
 
 pub(super) fn local_enabled() -> bool {
-    env("_manage_nav_eligible") == "1"
-        && env("_main_manage_protocol") == "local"
-        && env("_selected_command") == "Edit_remote_backups --run-choice 1"
+    crate::session_config::options().opt_manage_nav_eligible() == "1"
+        && crate::session_config::options().opt_main_manage_protocol() == "local"
+        && crate::session_config::options().opt_selected_command() == "Edit_remote_backups --run-choice 1"
 }
 pub(super) fn local_receipt(source: &Path, store: &Path, work: &Path, failed: bool) -> Result {
     let decision = DECISION.take();
@@ -107,12 +106,12 @@ pub(super) fn local_receipt(source: &Path, store: &Path, work: &Path, failed: bo
     {
         return Ok(());
     }
-    let base = PathBuf::from(env("SPEEDBACKUP_FILES")).join(".speedbackup/debug");
-    let file = PathBuf::from(env("_SPEEDBACKUP_BG_FINISH_RECEIPT"));
+    let base = PathBuf::from(crate::session_config::current().files.clone()).join(".speedbackup/debug");
+    let file = PathBuf::from(crate::session_config::options().opt_speedbackup_bg_finish_receipt().to_owned());
     if !receipt_path(&base, &file) || !speedbackup_native_rs::host_identity(&base)? {
         return Ok(());
     }
-    if failed && present(Path::new(&env("_UI_FAILURE_FILE"))) {
+    if failed && present(Path::new(&crate::session_config::options().opt_ui_failure_file().to_owned())) {
         publish(&file, "local-manage-plan-failed")
     } else if !failed && decision == Decision::Declined {
         publish(&file, "local-manage-cancel")

@@ -6,7 +6,6 @@ use crate::speedscan::{
 };
 use std::{
     collections::BTreeMap,
-    env,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::{
@@ -24,11 +23,11 @@ struct Lease {
 }
 impl Lease {
     fn open() -> io::Result<Self> {
-        let path = PathBuf::from(env::var_os("SPEEDBACKUP_CLEANUP_LEASE").ok_or_else(invalid)?);
+        let path = PathBuf::from(crate::session_config::inputs().os_speedbackup_cleanup_lease().ok_or_else(invalid)?);
         let file = File::open(&path)?;
         let meta = file.metadata()?;
         if !meta.is_file()
-            || env::var("SPEEDBACKUP_CLEANUP_LEASE_ID").unwrap_or_default()
+            || crate::session_config::options().opt_speedbackup_cleanup_lease_id()
                 != format!("{}:{}", meta.dev(), meta.ino())
         {
             return Err(invalid());
@@ -329,8 +328,16 @@ fn checked_cleanup(
     std::env::set_current_dir(root)?;
     cleanup(files, root, iface, ticket)
 }
+pub(super) fn schedule_run(tmp: &str, proto: &str) -> io::Result<i32> {
+    let user = crate::session_config::options().opt_speedbackup_host_user();
+    user.parse::<u32>().map_err(io::Error::other)?;
+    let root = PathBuf::from(format!(
+        "/data/user/{user}/io.github.yawasau.speedbackup.webview/files/.speedbackup"
+    ));
+    schedule(&root, tmp, proto, user)
+}
 pub(super) fn run(args: &[String]) -> i32 {
-    let user = env::var("SPEEDBACKUP_HOST_USER").unwrap_or_default();
+    let user = crate::session_config::options().opt_speedbackup_host_user().to_owned();
     if user.parse::<u32>().is_err() {
         return 1;
     }
@@ -352,7 +359,7 @@ mod tests {
     use super::*;
     #[test]
     fn service_descriptor_reuse_invalidates_job() -> io::Result<()> {
-        let path = env::temp_dir().join(format!("sb-lease-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sb-lease-{}", std::process::id()));
         let source = File::create_new(&path)?;
         fs::remove_file(&path)?;
         let proc = PathBuf::from(format!("/proc/self/fd/{}", source.as_raw_fd()));
@@ -370,7 +377,7 @@ mod tests {
     }
     #[test]
     fn auth_has_no_directory_entry() -> io::Result<()> {
-        let tmp = env::temp_dir();
+        let tmp = std::env::temp_dir();
         let file = auth_file(&tmp, "sample", "")?.ok_or_else(invalid)?;
         assert_eq!(file.metadata()?.nlink(), 0);
         assert_eq!(file.metadata()?.mode() & 0o777, 0o600);

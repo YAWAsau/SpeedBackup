@@ -185,14 +185,103 @@ pub fn exit_fd(pid: i32) -> Option<OwnedFd> {
         .ok()
         .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
 }
+// Some old Android kernels synchronize RCU on the last perf close. Reserve
+// space *before* opening the event, including the mmap failure path. The
+// reservation covers active polls, queued descriptors and the current close.
+#[cfg(any(test, all(target_os = "android", target_arch = "aarch64")))]
+#[doc(hidden)]
+pub mod retire {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{sync_channel, SyncSender},
+        Arc,
+    };
+
+    pub struct Queue<T> {
+        tx: SyncSender<T>,
+        free: Arc<AtomicUsize>,
+        owner: u32,
+    }
+    pub struct Slot<'a, T> {
+        queue: &'a Queue<T>,
+        pub item: Option<T>,
+    }
+    impl<T: Send + 'static> Queue<T> {
+        pub fn start(capacity: usize) -> Option<Self> {
+            let (tx, rx) = sync_channel::<T>(capacity);
+            let free = Arc::new(AtomicUsize::new(capacity));
+            let slots = free.clone();
+            std::thread::Builder::new()
+                .name("sb-perf-close".into())
+                .spawn(move || {
+                    while let Ok(item) = rx.recv() {
+                        drop(item);
+                        slots.fetch_add(1, Ordering::Release);
+                    }
+                })
+                .ok()?;
+            Some(Self {
+                tx,
+                free,
+                owner: std::process::id(),
+            })
+        }
+        pub fn reserve(&self) -> Option<Slot<'_, T>> {
+            // A forked child has neither the parent's thread nor its receiver.
+            if self.owner != std::process::id() {
+                return None;
+            }
+            let mut free = self.free.load(Ordering::Relaxed);
+            loop {
+                let remaining = free.checked_sub(1)?;
+                match self.free.compare_exchange(free, remaining, Ordering::Acquire, Ordering::Relaxed) {
+                    Ok(_) => return Some(Slot { queue: self, item: None }),
+                    Err(now) => free = now,
+                }
+            }
+        }
+    }
+    impl<T> Drop for Slot<'_, T> {
+        fn drop(&mut self) {
+            if let Some(item) = self.item.take() {
+                // No other sender can consume this slot. In case the worker
+                // unexpectedly died, retain normal descriptor ownership/close.
+                if self.queue.tx.try_send(item).is_ok() {
+                    return;
+                }
+            }
+            self.queue.free.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// No polling fallback here: callers retain their identity-aware compatibility wait.
 pub fn pid_exit_event(pid: i32, timeout: Duration, boottime: bool) -> i32 {
     if pid <= 1 {
         return 2;
     }
-    let Some(fd) = crate::ExitEvent::open(pid) else {
-        return if identity(pid).is_none() { 0 } else { 125 };
-    };
+    if let Some(fd) = exit_fd(pid) {
+        return poll_exit(pid, &crate::ExitEvent::native(fd), timeout, boottime);
+    }
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    {
+        static RETIRE: std::sync::OnceLock<Option<retire::Queue<crate::ExitEvent>>> =
+            std::sync::OnceLock::new();
+        let queue = RETIRE.get_or_init(|| retire::Queue::start(8));
+        if let Some(mut slot) = queue.as_ref().and_then(retire::Queue::reserve) {
+            let hint = crate::ExitHint::open_with(pid, |fd| {
+                slot.item = Some(crate::ExitEvent::native(fd.into()));
+            });
+            if let Some(hint) = hint {
+                let event = slot.item.insert(crate::ExitEvent(crate::ExitSource::Perf(hint)));
+                return poll_exit(pid, event, timeout, boottime);
+            }
+        }
+    }
+    if identity(pid).is_none() { 0 } else { 125 }
+}
+
+fn poll_exit(pid: i32, fd: &crate::ExitEvent, timeout: Duration, boottime: bool) -> i32 {
     #[repr(C)]
     struct Timespec {
         seconds: std::os::raw::c_long,
@@ -336,6 +425,39 @@ pub fn path_pid(path: &Path, condition: &str, pid: i32, expected: &str, timeout:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn perf_close_is_bounded_until_background_drop_finishes() {
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        struct SlowClose(Sender<std::thread::ThreadId>, Receiver<()>);
+        impl Drop for SlowClose {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+                let _ = self.1.recv_timeout(Duration::from_secs(2));
+            }
+        }
+        let queue = retire::Queue::start(1).unwrap();
+        drop(queue.reserve().unwrap()); // descriptor creation failed
+        let mut permit = queue.reserve().unwrap();
+        assert!(queue.reserve().is_none());
+        let (worker, started) = channel();
+        let (resume, blocked) = channel();
+        permit.item = Some(SlowClose(worker, blocked));
+        drop(permit);
+        let id = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(id, std::thread::current().id());
+        assert!(queue.reserve().is_none());
+        resume.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while queue.reserve().is_none() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn pid_exit_event_keeps_argument_and_gone_codes() {
+        assert_eq!(pid_exit_event(1, Duration::ZERO, false), 2);
+        assert_eq!(pid_exit_event(i32::MAX, Duration::ZERO, true), 0);
+    }
     fn directory(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("sb-event-{}-{name}", std::process::id()));
         fs::create_dir_all(&p).unwrap();

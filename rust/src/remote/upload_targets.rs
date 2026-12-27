@@ -23,15 +23,46 @@ fn folder(path: &Path) -> io::Result<bool> {
         Err(e) => Err(e),
     }
 }
-fn jobs(args: &[String], input: impl BufRead) -> io::Result<Vec<Job>> {
-    let [base, full, exact, apps, media, wifi, communications] = args else {
-        return Err(invalid());
-    };
+pub(super) struct Targets<'a> {
+    pub base: &'a Path,
+    pub full: bool,
+    pub exact: &'a str,
+    pub apps: bool,
+    pub media: bool,
+    pub wifi: bool,
+    pub communications: &'a str,
+}
+impl<'a> Targets<'a> {
+    fn parse(args: &'a [String]) -> io::Result<Self> {
+        let [base, full, exact, apps, media, wifi, communications] = args else {
+            return Err(invalid());
+        };
+        Ok(Self {
+            base: Path::new(base),
+            full: full == "1",
+            exact,
+            apps: apps == "1",
+            media: media == "1",
+            wifi: wifi == "1",
+            communications,
+        })
+    }
+}
+fn jobs(plan: &Targets<'_>, input: impl BufRead) -> io::Result<Vec<Job>> {
+    let Targets {
+        base,
+        full,
+        exact,
+        apps,
+        media,
+        wifi,
+        communications,
+    } = *plan;
     let root = Path::new(base);
     if !root.is_absolute() || !folder(root)? {
         return Err(invalid());
     }
-    if full == "1" {
+    if full {
         return Ok(vec![Job {
             root: root.to_owned(),
             prefix: b"",
@@ -58,7 +89,7 @@ fn jobs(args: &[String], input: impl BufRead) -> io::Result<Vec<Job>> {
         }
         Ok(())
     };
-    if apps == "1" {
+    if apps {
         for line in input.lines() {
             let line = line?;
             let line = line.trim_matches([' ', '\t']);
@@ -71,13 +102,13 @@ fn jobs(args: &[String], input: impl BufRead) -> io::Result<Vec<Job>> {
             add(&safe, b"")?;
         }
     }
-    if media == "1" {
+    if media {
         add("Media", b"")?;
     }
-    if wifi == "1" {
+    if wifi {
         add("wifi", b"")?;
     }
-    match communications.as_str() {
+    match communications {
         "all" => add("communications", b"")?,
         "calls" => add("communications", b"calls.")?,
         "messages" => add("communications", b"messages.")?,
@@ -172,33 +203,39 @@ fn collect(jobs: &[Job], exclude: &Path, out: &mut impl Write) -> io::Result<()>
         Ok(())
     })
 }
-pub(super) fn manifest(args: &[String], input: impl BufRead, output: impl Write) -> io::Result<()> {
-    if args.len() != 10 {
-        return Err(invalid());
-    }
-    let jobs = jobs(&args[..7], input)?;
-    let exclude = if args[1] == "1" {
-        Path::new(&args[0]).join("log")
+pub(super) struct Manifest<'a> {
+    pub plan: Targets<'a>,
+    pub tmp: &'a Path,
+    pub save: bool,
+    pub bundle: &'a Path,
+}
+pub(super) fn manifest(
+    request: Manifest<'_>,
+    input: impl BufRead,
+    output: impl Write,
+) -> io::Result<()> {
+    let Manifest {
+        plan,
+        tmp,
+        save,
+        bundle,
+    } = request;
+    let jobs = jobs(&plan, input)?;
+    let exclude = if plan.full {
+        plan.base.join("log")
     } else {
         PathBuf::new()
     };
-    let mut out = super::upload_manifest::Selection::new(
-        Path::new(&args[0]),
-        BufWriter::with_capacity(65536, output),
-    );
+    let mut out =
+        super::upload_manifest::Selection::new(plan.base, BufWriter::with_capacity(65536, output));
     collect(&jobs, &exclude, &mut out)?;
-    out.finish(
-        Path::new(&args[7]),
-        args[8] == "1",
-        &args[2],
-        Path::new(&args[9]),
-    )
+    out.finish(tmp, save, plan.exact, bundle)
 }
 pub fn run(args: &[String]) -> i32 {
-    if args.len() != 10 {
-        return 2;
-    }
-    let result = manifest(args, io::stdin().lock(), io::stdout().lock());
+    let [fields @ .., tmp, save, bundle] = args else { return 2 };
+    let Ok(plan) = Targets::parse(fields) else { return 2 };
+    let request = Manifest { plan, tmp: Path::new(tmp), save: save == "1", bundle: Path::new(bundle) };
+    let result = manifest(request, io::stdin().lock(), io::stdout().lock());
     match result {
         Ok(()) => 0,
         Err(e) => {
@@ -236,7 +273,11 @@ mod tests {
         }
         std::os::unix::fs::symlink(root.join("log"), root.join("wifi/link")).unwrap();
         let mut args = [root.to_str().unwrap(), "0", "", "1", "1", "1", "calls"].map(String::from);
-        let plan = jobs(&args, b"#skip\nMedia pkg\n".as_slice()).unwrap();
+        let plan = jobs(
+            &Targets::parse(&args).unwrap(),
+            b"#skip\nMedia pkg\n".as_slice(),
+        )
+        .unwrap();
         let mut out = Vec::new();
         collect(&plan, Path::new(""), &mut out).unwrap();
         let expected = [0, 1, 2, 4]
@@ -245,11 +286,11 @@ mod tests {
             .collect::<String>();
         assert_eq!(out, expected.as_bytes());
         args[2] = "../".into();
-        assert!(jobs(&args, io::empty()).is_err());
+        assert!(jobs(&Targets::parse(&args).unwrap(), io::empty()).is_err());
         args[1] = "1".into();
         out.clear();
         collect(
-            &jobs(&args, io::empty()).unwrap(),
+            &jobs(&Targets::parse(&args).unwrap(), io::empty()).unwrap(),
             &root.join("log"),
             &mut out,
         )

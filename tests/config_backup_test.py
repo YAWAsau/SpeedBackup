@@ -20,6 +20,9 @@ fn clean(s:&str)->bool{!s.contains(['\r','\n','\0'])}
 fn text(p:&Path)->Result<&str>{p.to_str().ok_or_else(invalid)}
 """
         code += backup[backup.index("fn archive_names("):backup.index("#[cfg(test)]",backup.index("fn archive_names("))]
+        tar = (SRC.parent / "storage/tar_input.rs").read_text(encoding="utf8")
+        start = tar.index("pub(crate) fn excluded_children(")
+        code += "mod speedscan {pub mod tar_input {" + tar[start:tar.index("\n}", start) + 2] + "}}\n"
         for name in ("excluded_children(", "archive_root<", "arguments("):
             start = pack.index(f"fn {name}")
             # Top-level closing brace in rustfmt output, independent of item order.

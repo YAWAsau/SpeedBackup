@@ -1,5 +1,5 @@
 {
-  "toolchain": "1.100.1",
+  "toolchain": "1.101.0",
   "packages": [
     {
       "name": "fastrand",
@@ -11,9 +11,16 @@
     {
       "name": "flume",
       "version": "0.12.0",
-      "source": "git+https://github.com/zesterer/flume?rev=aa0e9dc3ee0134799fb2ad4b5ca60a34d2660359#aa0e9dc3ee0134799fb2ad4b5ca60a34d2660359",
       "license": "MIT OR Apache-2.0",
-      "repository": "https://github.com/zesterer/flume"
+      "repository": "https://github.com/zesterer/flume",
+      "upstream_source": "git+https://github.com/zesterer/flume?rev=aa0e9dc3ee0134799fb2ad4b5ca60a34d2660359#aa0e9dc3ee0134799fb2ad4b5ca60a34d2660359",
+      "source": "path:vendor/flume",
+      "patch": "rust/patches/flume-optional-spin.patch",
+      "upstream_sha256": {
+        "Cargo.toml": "13ea1eaa8cdad488fb1884a7d484bda00be2100b964e2d82a504cb14a2e2fadd",
+        "src/lib.rs": "e355bb1676b47e4710edb078c4174dc2c4889602d076a882efcb215c83e0452d",
+        "src/signal.rs": "02fb545199fd253a17064211d5f4b66f1098457bd2e04f3ecdbcd7f14af49f60"
+      }
     },
     {
       "name": "if-addrs",
@@ -44,13 +51,6 @@
       "repository": "https://github.com/rust-lang/libc"
     },
     {
-      "name": "lock_api",
-      "version": "0.4.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0",
-      "repository": "https://github.com/Amanieu/parking_lot"
-    },
-    {
       "name": "log",
       "version": "0.4.35",
       "source": "git+https://github.com/rust-lang/log?rev=38d4dd42bac93ebca745e1d5e935205275ae8861#38d4dd42bac93ebca745e1d5e935205275ae8861",
@@ -60,7 +60,7 @@
     {
       "name": "mdns-sd",
       "version": "0.23.1",
-      "source": "git+https://github.com/keepsimple1/mdns-sd?rev=bf4b7b584df06098d8dcffabbe666ed1745b1357#bf4b7b584df06098d8dcffabbe666ed1745b1357",
+      "source": "git+https://github.com/keepsimple1/mdns-sd?rev=3edd1348bdb5a55338294affefe9f2cca25c7b77#3edd1348bdb5a55338294affefe9f2cca25c7b77",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/keepsimple1/mdns-sd"
     },
@@ -91,13 +91,6 @@
       "source": "git+https://github.com/dtolnay/quote?rev=ce5be8628e876aae92a8fd6dcaa30ed3957450bf#ce5be8628e876aae92a8fd6dcaa30ed3957450bf",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/dtolnay/quote"
-    },
-    {
-      "name": "scopeguard",
-      "version": "1.2.0",
-      "source": "git+https://github.com/bluss/scopeguard?rev=bb988222848d39b0b9037b29da3a3a1eb05ebf4b#bb988222848d39b0b9037b29da3a3a1eb05ebf4b",
-      "license": "MIT OR Apache-2.0",
-      "repository": "https://github.com/bluss/scopeguard"
     },
     {
       "name": "serde",
@@ -140,13 +133,6 @@
       "source": "git+https://github.com/rust-lang/socket2?rev=a4aa6a5e7bb747cd27d4a323f343749965c632d6#a4aa6a5e7bb747cd27d4a323f343749965c632d6",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/rust-lang/socket2"
-    },
-    {
-      "name": "spin",
-      "version": "0.12.3",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT",
-      "repository": "https://codeberg.org/zesterer/spin"
     },
     {
       "name": "syn",
@@ -193,9 +179,8 @@
   ],
   "compatibility_notes": {
     "libc": "Latest libc-0.2 branch; main is an incompatible 1.0 alpha API not requested by downstream crates.",
-    "spin": "Resolved 0.12.3 is newer than upstream default branch 0.11.0; do not downgrade.",
-    "lock_api": "Downstream spin requires 0.4; upstream 0.5 cannot substitute for this API.",
     "windows-sys": "Windows-only target dependency uses 0.61 API; upstream default 0.100 is incompatible and not linked into Android.",
-    "wasi": "WASI-only dependency is not linked into Android."
+    "wasi": "WASI-only dependency is not linked into Android.",
+    "flume": "Local patch of aa0e9dc3. Only async, select and spin need spin1. The current synchronous channel uses std::sync::Mutex. Reapply the recorded patch and refresh the vendor checksums when updating."
   }
 }

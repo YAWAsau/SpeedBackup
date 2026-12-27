@@ -823,7 +823,7 @@ fn drain_members(job: &Path) -> io::Result<i32> {
         match rescue(job) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(e) => eprintln!("LOCAL_WORKER_RESCUE_PENDING {e}"),
+            Err(e) => log::warn!("LOCAL_WORKER_RESCUE_PENDING {e}"),
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
@@ -925,7 +925,7 @@ impl Worker {
         let parent = std::process::id().to_string();
         let fd = lease.as_raw_fd();
         let console = matches!(
-            std::env::var("SPEEDBACKUP_SESSION_OUTPUT").as_deref(),
+            crate::session_config::inputs().text_speedbackup_session_output().as_deref(),
             Ok("tty" | "console")
         );
         command

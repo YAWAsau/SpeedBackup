@@ -5,6 +5,9 @@ fn off(value: &str) -> bool {
         "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF" | "disable" | "DISABLE"
     )
 }
+pub(super) fn freezer_enabled(value: &str) -> bool {
+    !off(value) && !matches!(value, "none" | "NONE" | "disabled" | "DISABLED")
+}
 pub(super) fn listed(list: &str, pkg: &str) -> bool {
     list.split_ascii_whitespace().any(|item| item == pkg)
 }
@@ -56,6 +59,32 @@ pub(super) fn home_or_ime(p: &str) -> bool {
                 | "com.vivo.launcher"
                 | "com.google.android.inputmethod.latin"
         )
+}
+// Only exact role selections may opt into a primary backup freeze. A
+// launcher-name heuristic is insufficient. Keep stop/escalation exclusions.
+pub(super) fn selected_role(pkg: &str, home: &str, ime: &str, freeze: &str) -> bool {
+    freezer_enabled(freeze) && !critical(pkg) && !pkg.is_empty()
+        && pkg != "__unset__" && (pkg == home || pkg == ime)
+}
+// Restore-only exception for roles that require a frozen writer.
+pub(super) fn restore_writer(pkg: &str, home: &str, ime: &str, freeze: &str) -> bool {
+    freezer_enabled(freeze) && !critical(pkg) && frozen_writer(pkg, home, ime)
+}
+#[test]
+fn restore_writer_needs_role_and_freezer() {
+    for pkg in ["com.miui.home", "net.oneplus.launcher", "com.google.android.inputmethod.latin",
+        "com.baidu.input.test", "com.sohu.inputmethod.sogou"] {
+        assert!(restore_writer(pkg, "", "", "auto"));
+    }
+    for (home, ime) in [("org.home", ""), ("", "org.home")] {
+        assert!(restore_writer("org.home", home, ime, "auto"));
+        for off in ["off","none","0"] {
+            assert!(!restore_writer("org.home", home, ime, off));
+        }
+    }
+    assert!(!restore_writer("com.android.systemui","com.android.systemui","","auto"));
+    assert!(!restore_writer("org.normal","","","auto"));
+    assert!(!restore_writer("com.baidu.input.test","","org.ime","auto"));
 }
 pub(super) fn frozen_writer(pkg: &str, home: &str, ime: &str) -> bool {
     if pkg.is_empty() {
@@ -114,7 +143,24 @@ pub(super) fn classify(args: &[String]) -> Option<String> {
     else {
         return None;
     };
-    let p = pkg.as_str();
+    classify_request(PolicyInput { pkg, restore, home, ime, use_home, use_ime, extra_fast, extra_risk, freeze, net, net_policy })
+}
+pub(super) struct PolicyInput<'a> {
+    pub(super) pkg: &'a str,
+    pub(super) restore: &'a str,
+    pub(super) home: &'a str,
+    pub(super) ime: &'a str,
+    pub(super) use_home: &'a str,
+    pub(super) use_ime: &'a str,
+    pub(super) extra_fast: &'a str,
+    pub(super) extra_risk: &'a str,
+    pub(super) freeze: &'a str,
+    pub(super) net: &'a str,
+    pub(super) net_policy: &'a str,
+}
+pub(super) fn classify_request(input: PolicyInput<'_>) -> Option<String> {
+    let PolicyInput { pkg, restore, home, ime, use_home, use_ime, extra_fast, extra_risk, freeze, net, net_policy } = input;
+    let p = pkg;
     if p.is_empty()
         || !p
             .bytes()
@@ -125,6 +171,9 @@ pub(super) fn classify(args: &[String]) -> Option<String> {
     let critical = critical(p);
     let never = never(p);
     let hard = hard(p, restore == "1");
+    // Role protection must not depend on fast-settle preferences.
+    let role_backup = restore == "0" && selected_role(p, home, ime, freeze);
+    let excluded = never || p == home || p == ime || frozen_writer(p, home, ime);
     let home = p == home && !off(use_home);
     let ime = p == ime && !off(use_ime);
     let fast = p != "com.baidu.netdisk"
@@ -145,19 +194,12 @@ pub(super) fn classify(args: &[String]) -> Option<String> {
         || p.starts_with("com.sohu.inputmethod.sogou")
         || p.starts_with("com.android.launcher");
     let block = !off(net)
-        && match net_policy.as_str() {
+        && match net_policy {
             "all" | "full" | "on" | "enable" | "enabled" => true,
             "none" | "off" | "disable" | "disabled" => false,
             _ => risk,
         };
-    let permitted =
-        (!never || home || ime) && !off(freeze) && !matches!(freeze.as_str(), "none" | "disabled");
-    let global = permitted
-        && (hard
-            || matches!(
-                freeze.as_str(),
-                "all" | "full" | "on" | "enable" | "enabled" | "1" | "true" | "TRUE"
-            ));
+    let permitted = !excluded && freezer_enabled(freeze);
     let mut flags = vec!["v1"];
     for (yes, name) in [
         (critical, "critical"),
@@ -169,7 +211,9 @@ pub(super) fn classify(args: &[String]) -> Option<String> {
         (fast, "fast"),
         (protected, "protected"),
         (block, "net"),
-        (global, "global"),
+        (role_backup, "role-backup"),
+        (excluded, "excluded"),
+        (permitted, "global"),
         (permitted && fast, "scope"),
         (permitted, "escalate"),
     ] {
@@ -180,10 +224,22 @@ pub(super) fn classify(args: &[String]) -> Option<String> {
     Some(flags.join(" "))
 }
 
+pub(super) fn can_trim(toggle: &str, existing: bool, confirmed: &str, visible: &str) -> bool {
+    !off(toggle) && !existing && matches!(confirmed, "true" | "1") && visible == "1"
+}
 pub(super) fn new_install(args: &[String]) -> bool {
-    matches!(args,[toggle,stage,installed,existing,confirmed,visible] if !off(toggle) && stage=="restore_app_scope" && installed=="1" && !matches!(existing.as_str(),"1"|"true"|"TRUE"|"yes"|"YES") && matches!(confirmed.as_str(),"true"|"1") && visible=="1")
+    matches!(args,[toggle,stage,installed,existing,confirmed,visible] if stage=="restore_app_scope"
+        && installed=="1" && can_trim(toggle, matches!(existing.as_str(),"1"|"true"|"TRUE"|"yes"|"YES"), confirmed, visible))
 }
 
+#[test]
+fn trim_requires_confirmed_fresh_install() {
+    assert!(can_trim("1", false, "true", "1"));
+    assert!(!can_trim("1", true, "true", "1"));
+    assert!(!can_trim("0", false, "true", "1"));
+    assert!(!can_trim("1", false, "false", "1"));
+    assert!(!can_trim("1", false, "true", "0"));
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,7 +272,7 @@ mod tests {
         input[8] = "all".into();
         assert!(!has(&input, "global") && !has(&input, "escalate"));
         input[2] = input[0].clone();
-        assert!(has(&input, "global") && has(&input, "home"));
+        assert!(!has(&input, "global") && has(&input, "home") && has(&input, "excluded"));
         input[8] = "off".into();
         assert!(!has(&input, "scope") && !has(&input, "escalate"));
         input[0] = "com.example".into();
@@ -225,6 +281,44 @@ mod tests {
         assert!(!has(&input, "fast"));
         input[7] = "com.example".into();
         assert!(has(&input, "net") && !has(&input, "scope"));
+    }
+    #[test]
+    fn all_eligible_packages_use_freezer_without_expanding_smart_network_block() {
+        for restore in ["0", "1"] {
+            let mut a = ["org.example", restore, "my.home", "my.ime", "0", "0", "", "",
+                         "auto", "1", "smart"].map(String::from);
+            let has = |a: &[String], s| classify(a).is_some_and(|v| listed(&v, s));
+            assert!(has(&a, "global") && !has(&a, "risk") && !has(&a, "net"));
+            a[7] = a[0].clone();
+            assert!(has(&a, "global") && has(&a, "risk") && has(&a, "net"));
+            for mode in ["0", "none", "off", "disabled", "false"] {
+                a[8] = mode.into();
+                assert!(!has(&a, "global") && !has(&a, "scope") && !has(&a, "escalate"));
+            }
+            a[8] = "all".into();
+            for name in ["android", "com.android.systemui", "com.miui.home", "my.home", "my.ime"] {
+                a[0] = name.into();
+                a[7] = name.into();
+                assert!(has(&a, "excluded") && !has(&a, "global") && !has(&a, "scope") && !has(&a, "escalate"));
+            }
+        }
+    }
+    #[test]
+    fn role_backup_requires_exact_selection_and_never_escalates() {
+        for (pkg, h, i, expected) in [
+            ("com.miui.home", "com.miui.home", "", true),
+            ("org.test.keys", "", "org.test.keys", true),
+            ("com.miui.home", "org.home", "", false),
+            ("com.android.systemui", "com.android.systemui", "", false),
+            ("com.google.android.inputmethod.latin", "", "", false),
+        ] {
+            for (stage, enabled) in [("0", "auto"), ("1", "auto"), ("0", "none"), ("0", "off"), ("0", "0")] {
+                let a = [pkg, stage, h, i, "0", "0", "", "", enabled, "1", "smart"].map(String::from);
+                let flags = classify(&a).unwrap();
+                assert_eq!(listed(&flags, "role-backup"), expected && stage == "0" && enabled == "auto");
+                assert!(listed(&flags, "excluded") && !listed(&flags, "escalate"));
+            }
+        }
     }
     #[test]
     fn confirmed_fresh_install_required() {

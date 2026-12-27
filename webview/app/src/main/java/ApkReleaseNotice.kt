@@ -148,9 +148,7 @@ internal object ApkReleaseFeed {
         try {
             val found=withContext(Dispatchers.IO) { read(app, force=true) }
             val msg=if(found!=null) NativeLanguage.text(app,"發現新版本")+" v${found.build}" else NativeLanguage.text(app,"目前已是最新版本")
-            withContext(Dispatchers.Main) {
-                Toast.makeText(app,msg,Toast.LENGTH_SHORT).show()
-            }
+            NativeToastBus.show(app,msg)
         } finally {
             manualChecking.set(false)
         }

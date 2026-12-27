@@ -24,6 +24,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import top.yukonga.miuix.kmp.nav.core.*
 import top.yukonga.miuix.kmp.nav.transition.NavTransitions
+import top.yukonga.miuix.kmp.nav.transition.NavTransition
+import top.yukonga.miuix.kmp.nav.transition.NavTransitionScope
+import androidx.compose.ui.unit.LayoutDirection
+import kotlin.math.roundToInt
 
 // A predictive pop hands input ownership from one visible page to another.
 // Invalidate readers of the flag, not every composed row on both pages.
@@ -32,6 +36,13 @@ internal val LocalNativeNavigationActive=compositionLocalOf { true }
 internal val LocalNativePresentationVisible=compositionLocalOf { true }
 
 private data class NativeRoute(val id:String):NavKey
+
+private object NativeSlide : NavTransition by NavTransitions.MiuixDefault {
+    override fun Modifier.transformEntry(scope: NavTransitionScope): Modifier = graphicsLayer {
+        val sign = if (scope.layoutDirection == LayoutDirection.Rtl) -1f else 1f
+        translationX = sign * (nativeSlideFraction(scope.relativeDepth) * size.width).roundToInt()
+    }
+}
 
 /** Resolve from the actual window, never from a movable navigation entry's local. */
 @Composable
@@ -71,7 +82,7 @@ internal fun <T:Any> NativeNavHost(
     // A captured composition-local owner can itself belong to a removed entry.
     // Window ownership survives loading-document swaps and navigation host disposal.
     val appDispatcherOwner by rememberUpdatedState(nativeWindowBackOwner())
-    val stack=remember { navBackStackOf(NativeRoute(route)) }
+    val stack=remember { navBackStackOf() }
     val models=remember { mutableStateMapOf<String,T>() }
     val currentBack by rememberUpdatedState(onBack)
     val currentMotion by rememberUpdatedState(onMotion)
@@ -98,30 +109,10 @@ internal fun <T:Any> NativeNavHost(
         }
         val key=NativeRoute(route)
         if(pendingOrigin==route)return@remember true
-        if(root&&stack.firstOrNull()!=key){stack.clear();stack.add(key)}
-        // A status update (for example loading -> ready) is not navigation.
-        // Do not retarget animatedTop when Back becomes enabled on a live page.
-        val changing=stack.lastOrNull()!=key
-        val index=stack.indexOf(key)
-        if(index>=0)while(stack.size>index+1)stack.removeAt(stack.lastIndex)
-        else {
-            // Keep the root so a long navigation session still animates returning home as a pop.
-            if(stack.size>=32)stack.removeAt(1)
-            stack.add(key)
-        }
-        // Miuix drives motion from lastIndex. Resolve the actual parent in the
-        // same snapshot as the route change. A second, post-settle mutation
-        // would animate the same page again when a loading document disappears.
-        val parent=stack.indexOf(NativeRoute(backRoute))
-        if(changing&&backRoute.isNotEmpty()&&parent>=0&&parent<stack.lastIndex-1){
-            while(stack.size>parent+2)stack.removeAt(parent+1)
-        }
-        if(restoredParent!=null&&previewBack&&backRoute.isNotEmpty()&&backRoute!=route&&NativeRoute(backRoute) !in stack){
-            models[backRoute]=restoredParent
-            // A late parent replaces an unrelated preview without moving the active page.
-            if(!changing&&stack.size>1)stack[stack.lastIndex-1]=NativeRoute(backRoute)
-            else stack.add(stack.lastIndex,NativeRoute(backRoute))
-        }
+        val parent=backRoute.takeIf { it.isNotEmpty() && it!=route }?.let(::NativeRoute)
+        val restore=restoredParent!=null && previewBack && parent!=null && parent !in stack
+        if(restore)models[backRoute]=checkNotNull(restoredParent)
+        stack.acceptNativeRoute(key,root,parent,restore)
         // Bound snapshots even when a long jump skips entries that were never composed.
         if(models.size>64){
             val live=stack.map{(it as NativeRoute).id}.toSet()
@@ -132,7 +123,7 @@ internal fun <T:Any> NativeNavHost(
     val parentPresentationVisible=LocalNativePresentationVisible.current
     Box(modifier) {
     NavDisplay(backStack=stack,modifier=Modifier.fillMaxSize(),
-        transition=if(reducedMotion)NavTransitions.None else NavTransitions.MiuixDefault,
+        transition=if(reducedMotion)NavTransitions.None else NativeSlide,
         effects=NavDisplayEffects(cornerClipRadius=rememberNavSystemCornerRadius(),blockInputDuringTransition=!liveMenuInput),
         onBack={
             if(pendingOrigin==null){

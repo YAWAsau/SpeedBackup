@@ -10,7 +10,6 @@ import android.content.pm.PackageManagerHidden;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
@@ -39,7 +38,7 @@ final class UidNetworkBlockUtil {
     private static final String PROCESS_SESSION_ID = android.os.Process.myPid() + "-" + PROCESS_START_MS;
     private static final AtomicInteger NEXT_TOKEN = new AtomicInteger(DaemonBootstrap.tokenSeed(3000));
     private static final Map<Integer, NetBlockSession> SESSIONS = new HashMap<>();
-    private static final String STATE_DIR = RunStateCleanup.Resource.UID_NETWORK.statePath();
+    private static final File CONFIGURED_STATE = RunStateCleanup.configuredUidState();
     private static final long STATE_TTL_MS = 24L * 60L * 60L * 1000L;
 
 
@@ -156,7 +155,7 @@ final class UidNetworkBlockUtil {
 
     static synchronized String restorePersistedAll(String reason) {
         StringBuilder out = new StringBuilder();
-        File[] files = stateDir().listFiles();
+        File[] files = stateFiles();
         int total = 0;
         int restored = 0;
         if (files != null) {
@@ -182,7 +181,7 @@ final class UidNetworkBlockUtil {
         long ttl = ttlMs < 0L ? STATE_TTL_MS : ttlMs;
         long now = System.currentTimeMillis();
         StringBuilder out = new StringBuilder();
-        File[] files = stateDir().listFiles();
+        File[] files = stateFiles();
         int total = 0;
         int stale = 0;
         int restored = 0;
@@ -297,9 +296,10 @@ final class UidNetworkBlockUtil {
 
     private static void checkPendingOwner(int uid, File file, String readOnlyPolicy) throws IOException {
         Properties state = new Properties();
-        try (FileInputStream in = new FileInputStream(file)) {
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(
+                file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             state.load(in);
-        } catch (IOException | IllegalArgumentException | SecurityException malformed) {
+        } catch (IllegalArgumentException malformed) {
             // Properties.load can leave a valid-looking prefix on failure.
             state.clear();
         }
@@ -322,7 +322,7 @@ final class UidNetworkBlockUtil {
             if (other != target && other.uid == uid && !other.restored)
                 throw new IllegalStateException("uid-net-block-owner-active");
         }
-        for (File file : UidPolicyLock.pendingStateFiles(stateDir())) {
+        for (File file : UidPolicyLock.pendingStateFiles(CONFIGURED_STATE)) {
             if (isStateFile(file)) checkPendingOwner(uid, file, readOnlyPolicy);
         }
     }
@@ -808,10 +808,19 @@ final class UidNetworkBlockUtil {
         return s;
     }
 
+    private static File[] stateFiles() {
+        File dir = CONFIGURED_STATE;
+        if (dir == null) {
+            File own = GuardLifecycle.existingFallbackRun();
+            if (own == null) return new File[0];
+            dir = new File(own, RunStateCleanup.Resource.UID_NETWORK.basename);
+        }
+        return UidPolicyLock.currentStateFiles(dir);
+    }
+
     private static File stateDir() {
-        File dir = new File(STATE_DIR);
-        try { if (!dir.isDirectory()) dir.mkdirs(); } catch (Throwable ignored) {}
-        return dir;
+        return CONFIGURED_STATE != null ? CONFIGURED_STATE
+                : new File(RunStateCleanup.Resource.UID_NETWORK.statePath());
     }
 
     private static File stateFileFor(NetBlockSession s) {
@@ -819,7 +828,7 @@ final class UidNetworkBlockUtil {
     }
 
     private static File findStateByToken(int token, int expectedUserId, String expectedPackageName) {
-        File[] files = stateDir().listFiles();
+        File[] files = stateFiles();
         if (files == null) return null;
         File best = null;
         long bestTime = Long.MIN_VALUE;
@@ -835,7 +844,7 @@ final class UidNetworkBlockUtil {
     }
 
     private static File findStateByPackage(int userId, String packageName) {
-        File[] files = stateDir().listFiles();
+        File[] files = stateFiles();
         if (files == null) return null;
         File best = null;
         long bestTime = Long.MIN_VALUE;
@@ -867,7 +876,7 @@ final class UidNetworkBlockUtil {
     }
 
     private static boolean isStateFile(File f) {
-        return f != null && f.isFile() && f.getName().endsWith(".properties");
+        return f.getName().endsWith(".properties");
     }
 
     private static long stateUpdatedAt(Properties p, File f) {
@@ -875,8 +884,7 @@ final class UidNetworkBlockUtil {
     }
 
     private static int countPersistentStates() {
-        File[] files = stateDir().listFiles();
-        if (files == null) return 0;
+        File[] files = stateFiles();
         int count = 0;
         for (File f : files) if (isStateFile(f)) count++;
         return count;
@@ -884,8 +892,9 @@ final class UidNetworkBlockUtil {
 
     private static Properties readProperties(File file) {
         Properties p = new Properties();
-        if (file == null || !file.isFile()) return p;
-        try (FileInputStream in = new FileInputStream(file)) { p.load(in); } catch (Throwable ignored) {}
+        try (java.io.InputStream in = java.nio.file.Files.newInputStream(
+                file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) { p.load(in); }
+        catch (IOException | IllegalArgumentException | SecurityException malformed) { p.clear(); }
         return p;
     }
 

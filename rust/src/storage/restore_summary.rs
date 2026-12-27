@@ -38,6 +38,10 @@ struct Total {
     archives: usize,
     unknown: usize,
     bytes: u128,
+    // Per selected app in execution order. Never use expanded space estimates
+    // or a partial remote inventory as the number of bytes to read.
+    stored: Vec<Option<u64>>,
+    input_sizes: BTreeMap<String,u64>,
     remaining: Vec<u128>,
     required: u128,
 }
@@ -158,6 +162,7 @@ fn inventory_rows(
             continue;
         };
         total.apps += 1;
+        total.stored.push(None);
         if guarded {
             total.remaining.push(total.required);
         }
@@ -229,10 +234,17 @@ fn inventory_rows(
                 "missing remote payload inventory for {name:?}"
             )));
         }
+        let mut compressed = Some(0u64);
         for (file, stored) in payloads {
             let kind = entry(&file).ok_or_else(err)?;
             if no_data && !matches!(kind, "apk" | "raw-apk") {
                 continue;
+            }
+            compressed = compressed.and_then(|sum| sum.checked_add(u64::try_from(stored?).ok()?));
+            if remote {
+                if let Some(length) = stored.and_then(|v| u64::try_from(v).ok()) {
+                    total.input_sizes.insert(format!("{name}/{file}"), length);
+                }
             }
             let bytes = if remote || kind == "raw-apk" {
                 stored
@@ -292,6 +304,7 @@ fn inventory_rows(
             }
             total.add(bytes)?;
         }
+        total.stored[total.apps - 1] = compressed.filter(|n| *n > 0);
     }
     Ok(total)
 }
@@ -400,6 +413,7 @@ fn capacity(args: &[String]) -> io::Result<i32> {
             bytes,
             unknown,
             remaining,
+            ..
         } => {
             let mut rows = String::new();
             for size in remaining {
@@ -424,6 +438,8 @@ pub(super) enum Space {
         bytes: u128,
         unknown: usize,
         remaining: Vec<u128>,
+        stored: Vec<Option<u64>>,
+        input_sizes: BTreeMap<String,u64>,
     },
 }
 
@@ -517,6 +533,8 @@ pub(super) fn capacity_rows(
         bytes: t.bytes,
         unknown: t.unknown,
         remaining,
+        stored: t.stored,
+        input_sizes: t.input_sizes,
     })
 }
 
@@ -619,6 +637,7 @@ mod tests {
             "0".into(),
         ];
         let t = compute(&a).unwrap();
+        assert_eq!(t.stored, [Some(3 * b"not archive content".len() as u64)]);
         assert_eq!(
             (t.apps, t.archives, t.unknown, t.bytes),
             (1, 3, 1, u64::MAX as u128 + 1024)
@@ -626,6 +645,7 @@ mod tests {
         fs::write(root.join("selection"), "!play !App a.b\n").unwrap();
         let t = compute(&a).unwrap();
         assert_eq!((t.archives, t.unknown, t.bytes), (1, 0, 1024));
+        assert_eq!(t.stored, [Some(b"not archive content".len() as u64)]);
         fs::write(
             root.join("files"),
             "Backup/App/apk.tar.zst\nBackup/App/user.tar.zst\nOther/apk.tar\n",
@@ -640,6 +660,17 @@ mod tests {
         a[3] = root.join("files").to_str().unwrap().into();
         a[4] = root.join("sizes").to_str().unwrap().into();
         assert_eq!(compute(&a).unwrap().bytes, 25);
+        fs::write(root.join("selection"), "App a.b\n!App a.b\n").unwrap();
+        let plan = compute(&a).unwrap();
+        assert_eq!(plan.stored, [Some(75), Some(25)]);
+        assert_eq!(plan.input_sizes.get("App/user.tar.zst"),Some(&50));
+        assert!(!plan.input_sizes.contains_key("Other/apk.tar"));
+        fs::write(root.join("partial"), "App/apk.tar.zst\t25\n").unwrap();
+        a[4] = root.join("partial").to_str().unwrap().into();
+        assert_eq!(compute(&a).unwrap().stored, [None, Some(25)]);
+        a[4] = "-".into();
+        assert_eq!(compute(&a).unwrap().stored, [None, None]);
+        a[4] = root.join("sizes").to_str().unwrap().into();
         fs::write(root.join("selection"), "App\n").unwrap();
         assert_eq!(compute(&a).unwrap().bytes, 75);
         fs::write(root.join("installed"), "a.b\n").unwrap();
@@ -662,6 +693,7 @@ mod tests {
         a[4] = "-".into();
         let t = compute(&a).unwrap();
         assert_eq!((t.bytes, t.unknown), (0, 1));
+        assert_eq!(t.stored, [None]);
         a[3] = "-".into();
         assert_eq!(compute(&a).unwrap().unknown, 1);
         // Legacy compressed APK: obtain an exact observation before publishing any capacity rows.

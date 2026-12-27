@@ -76,7 +76,14 @@ mod uidexec;
 #[path = "bin/unixsock.rs"]
 mod unixsock;
 
+#[path = "runtime/sblog.rs"]
+mod sblog;
+#[path = "runtime/session_config.rs"]
+mod session_config;
+
 fn main() {
+    std::panic::set_hook(Box::new(sblog::panic_hook));
+    sblog::init();
     native_ui::init_timer();
     dispatch();
     std::process::exit(output_status(0));

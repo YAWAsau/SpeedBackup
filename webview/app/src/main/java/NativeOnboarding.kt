@@ -90,7 +90,7 @@ internal fun NativeOnboardingDialog(
 
     fun tr(text: String) = NativeCatalog.get(context).text(text, language)
 
-    val languages = listOf("auto" to "跟隨系統", "zh-Hant" to "繁體中文", "zh-Hans" to "简体中文", "en" to "English", "ru" to "Русский")
+    val languages = nativeLanguageOptions
     var preference by remember { mutableStateOf("auto") }
     var step by remember { mutableIntStateOf(0) }
     var useRemote by remember { mutableStateOf(false) }
@@ -178,6 +178,7 @@ internal fun NativeOnboardingDialog(
                         val langLabel = languages.firstOrNull { it.first == preference }?.second
                         Row(
                             modifier = Modifier
+                                .weight(1f, fill = false)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(surfaceBg)
                                 .clickable(enabled = !saving, role = Role.Button) { editor = "language" }
@@ -195,6 +196,7 @@ internal fun NativeOnboardingDialog(
                                 text = if (preference == "auto" || langLabel == null) tr("跟隨系統") else langLabel,
                                 style = nativeTextStyle(color = ink, fontSize = 12.sp, fontWeight = FontWeight.Medium, scale = scale),
                                 maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -514,10 +516,9 @@ private fun OnboardingTipRow(
     ink: Color,
     scale: Float,
 ) {
-    Row(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Box(
             modifier = Modifier
@@ -532,7 +533,7 @@ private fun OnboardingTipRow(
         }
         BasicText(
             text = body,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxWidth(),
             style = nativeTextStyle(color = ink, fontSize = 13.sp, scale = scale)
                 .copy(lineHeight = (18 * scale).sp),
         )
@@ -549,6 +550,7 @@ private fun OnboardingSummaryRow(
     showDivider: Boolean,
     onClick: () -> Unit,
 ) {
+    val choice = value == "✓" || value == "○"
     Column(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick).padding(vertical = 10.dp),
@@ -561,8 +563,8 @@ private fun OnboardingSummaryRow(
                 style = nativeTextStyle(color = ink.copy(alpha = 0.78f), fontSize = 13.sp, scale = scale),
             )
             BasicText(
-                text = if(value == "✓" || value == "○") value else "$value  ›",
-                modifier = Modifier.weight(1.6f),
+                text = if (choice) value else "$value  ›",
+                modifier = if (choice) Modifier else Modifier.weight(1.6f),
                 style = nativeTextStyle(color = accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, scale = scale).copy(textAlign = TextAlign.End),
             )
         }

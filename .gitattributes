@@ -24,3 +24,5 @@ webview/third_party/** -text -whitespace
 dex/third_party/** -text -whitespace
 third_party/opencc-phrases/** -text -whitespace
 third_party/ui/** -text -whitespace
+# Unified diffs encode an empty context line as one space.
+rust/patches/flume-optional-spin.patch -text whitespace=-blank-at-eol

@@ -23,9 +23,13 @@ fn commit_choice(allowed: bool, pending: Option<(Session, String)>) -> io::Resul
 // Only the asynchronous GET /api/backup-stats may abandon this response.
 // A target change or page close cancels its client during the remote scan.
 fn reply_stats(stream: &mut UiStream, json: &str) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     use speedbackup_native_rs::{poll, PollFd};
-    let mut peer = PollFd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    use std::os::fd::AsRawFd;
+    let mut peer = PollFd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
     // POLLHUP is a full disconnect; a client half-closing its write side
     // can still receive a response. Errors other than peer cancellation stay visible.
     if unsafe { poll(&mut peer, 1, 0) } > 0 && peer.revents & speedbackup_native_rs::POLLHUP != 0 {
@@ -35,8 +39,9 @@ fn reply_stats(stream: &mut UiStream, json: &str) -> io::Result<()> {
     let result = respond_inner(stream, "200 OK", "application/json", json);
     if let Err(e) = &result {
         match e.kind() {
-            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset =>
-                ui_event("stats-peer-closed", "during-reply"),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
+                ui_event("stats-peer-closed", "during-reply")
+            }
             _ => ui_transport_error("stats-write", &format!("kind={:?}", e.kind())),
         }
     }
@@ -77,7 +82,14 @@ fn is_local_set(dir: &Path) -> bool {
 }
 
 fn local_backup_sets(root: &Path) -> io::Result<Vec<String>> {
-    if is_local_set(root) {
+    backup_sets_matching(root, |dir| Ok(is_local_set(dir)))
+}
+
+fn backup_sets_matching(
+    root: &Path,
+    matches: impl Fn(&Path) -> io::Result<bool>,
+) -> io::Result<Vec<String>> {
+    if matches(root)? {
         return Ok(vec![".".into()]);
     }
     let mut names = Vec::new();
@@ -89,7 +101,7 @@ fn local_backup_sets(root: &Path) -> io::Result<Vec<String>> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !name.chars().any(char::is_control) && is_local_set(&entry.path()) {
+        if !name.chars().any(char::is_control) && matches(&entry.path())? {
             names.push(name);
         }
     }
@@ -97,246 +109,15 @@ fn local_backup_sets(root: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-#[derive(Default, Debug, PartialEq, Eq)]
-struct BackupStatsSummary {
-    app_count: u64,
-    app_bytes: u64,
-    custom_count: u64,
-    custom_bytes: u64,
-    total_bytes: u64,
-    set_count: u64,
-}
-
-fn dir_size_bounded(dir: &Path, depth: u8, deadline: Instant) -> u64 {
-    if depth == 0 || Instant::now() >= deadline {
-        return 0;
-    }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut sum = 0u64;
-    for entry in rd.flatten() {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_file() {
-            sum = sum.saturating_add(meta.len());
-        } else if meta.is_dir() {
-            sum = sum.saturating_add(dir_size_bounded(&path, depth - 1, deadline));
-        }
-    }
-    sum
-}
-
-pub(crate) fn is_custom_archive_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".tar")
-        || lower.ends_with(".tar.zst")
-        || lower.ends_with(".tar.lz4")
-        || lower.ends_with(".zst")
-        || lower.ends_with(".lz4")
-        || lower.ends_with(".gz")
-        || lower.ends_with(".xz")
-        || lower.ends_with(".tgz")
-}
-
-fn is_reserved_non_app_dir(name: &str) -> bool {
-    name.is_empty()
-        || name.starts_with('.')
-        || matches!(
-            name,
-            "Media"
-                | "tools"
-                | "wifi"
-                | "telephony"
-                | "communications"
-                | "log"
-                | "contacts"
-                | "sms"
-                | "calllog"
-        )
-}
-
-fn is_app_archive_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".apk")
-        || lower.starts_with("apk.")
-        || lower.starts_with("user.")
-        || lower.starts_with("user_de.")
-        || lower.starts_with("data.")
-        || lower.starts_with("obb.")
-        || lower.starts_with("external.")
-}
-
-fn is_app_payload_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "app_details.json"
-        || is_app_archive_name(name)
-        || lower.contains(".tar")
-        || lower.ends_with(".zst")
-        || lower.ends_with(".lz4")
-}
-
-fn valid_tar_header(buf: &[u8]) -> bool {
-    if buf.len() < 512 || buf[0] == 0 {
-        return false;
-    }
-    if &buf[257..262] == b"ustar" {
-        return true;
-    }
-    let Ok(chk_str) = std::str::from_utf8(&buf[148..156]) else {
-        return false;
-    };
-    let trimmed = chk_str.trim_matches(|c: char| c == '\0' || c == ' ');
-    let Ok(expected) = u32::from_str_radix(trimmed, 8) else {
-        return false;
-    };
-    let mut sum = 0u32;
-    for (i, &b) in buf[..512].iter().enumerate() {
-        sum += if (148..156).contains(&i) {
-            b' ' as u32
-        } else {
-            b as u32
-        };
-    }
-    sum == expected
-}
-
-fn valid_archive_header(path: &Path, name: &str) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    let len = meta.len();
-    let lower = name.to_ascii_lowercase();
-    let Ok(mut f) = File::open(path) else {
-        return false;
-    };
-    let mut buf = [0u8; 512];
-    let n = f.read(&mut buf).unwrap_or(0);
-    if lower.ends_with(".zst") {
-        len >= 12 && n >= 4 && buf[..4] == [0x28, 0xB5, 0x2F, 0xFD]
-    } else if lower.ends_with(".lz4") {
-        len >= 8 && n >= 4 && buf[..4] == [0x04, 0x22, 0x4D, 0x18]
-    } else if lower.ends_with(".gz") || lower.ends_with(".tgz") {
-        len >= 10 && n >= 2 && buf[..2] == [0x1F, 0x8B]
-    } else if lower.ends_with(".xz") {
-        len >= 12 && n >= 6 && buf[..6] == [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]
-    } else if lower.ends_with(".apk") {
-        len >= 30 && n >= 4 && buf[..4] == [0x50, 0x4B, 0x03, 0x04]
-    } else if lower.ends_with(".tar") {
-        len >= 512 && valid_tar_header(&buf[..n])
-    } else {
-        false
-    }
-}
-
-fn valid_app_details_identity(dir: &Path) -> bool {
-    let path = dir.join("app_details.json");
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
-        return false;
-    }
-    let Ok(text) = fs::read_to_string(&path) else {
-        return false;
-    };
-    super::super::orphan_metadata_package(&text).is_some()
-}
-
-fn dir_has_app_payload(dir: &Path) -> bool {
-    if backup_marker(dir, "app_details.json") && !valid_app_details_identity(dir) {
-        return false;
-    }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return false;
-    };
-    for e in rd.flatten() {
-        let name = e.file_name();
-        let name_str = name.to_string_lossy();
-        if is_app_archive_name(&name_str) && valid_archive_header(&e.path(), &name_str) {
-            return true;
-        }
-    }
-    false
-}
-
-fn scan_local_set_stats(set_dir: &Path, out: &mut BackupStatsSummary, deadline: Instant) {
-    let Ok(rd) = fs::read_dir(set_dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if meta.is_file() {
-            out.total_bytes = out.total_bytes.saturating_add(meta.len());
-            continue;
-        }
-        if !meta.is_dir() {
-            continue;
-        }
-        if name_str == "Media" {
-            if let Ok(mrd) = fs::read_dir(&path) {
-                for mentry in mrd.flatten() {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    let mpath = mentry.path();
-                    let Ok(mmeta) = fs::symlink_metadata(&mpath) else {
-                        continue;
-                    };
-                    if mmeta.file_type().is_symlink() {
-                        continue;
-                    }
-                    let mname = mentry.file_name();
-                    let mname_str = mname.to_string_lossy();
-                    if mmeta.is_file() {
-                        let sz = mmeta.len();
-                        out.total_bytes = out.total_bytes.saturating_add(sz);
-                        if is_custom_archive_name(&mname_str) {
-                            out.custom_count += 1;
-                            out.custom_bytes = out.custom_bytes.saturating_add(sz);
-                        }
-                    } else if mmeta.is_dir() {
-                        let sz = dir_size_bounded(&mpath, 3, deadline);
-                        out.total_bytes = out.total_bytes.saturating_add(sz);
-                        if sz > 0 {
-                            out.custom_count += 1;
-                            out.custom_bytes = out.custom_bytes.saturating_add(sz);
-                        }
-                    }
-                }
-            }
-        } else if !is_reserved_non_app_dir(&name_str) && dir_has_app_payload(&path) {
-            let sz = dir_size_bounded(&path, 3, deadline);
-            out.app_count += 1;
-            out.app_bytes = out.app_bytes.saturating_add(sz);
-            out.total_bytes = out.total_bytes.saturating_add(sz);
-        } else {
-            let sz = dir_size_bounded(&path, 3, deadline);
-            out.total_bytes = out.total_bytes.saturating_add(sz);
-        }
-    }
+use super::super::backup_helpers::inventory::{self, BackupStatsSummary, Inventory};
+fn scan_local_set_stats(
+    set_dir: &Path,
+    out: &mut BackupStatsSummary,
+    deadline: Instant,
+) -> io::Result<()> {
+    *out = inventory::local(set_dir, Some(deadline))?.summary;
+    out.set_count = 1;
+    Ok(())
 }
 
 fn valid_remote_cred(s: &str) -> bool {
@@ -602,10 +383,7 @@ struct SmbStatsAcc {
     confirmed_dir: bool,
     nt_status: Option<String>,
     current_dir: String,
-    app_dirs: std::collections::HashSet<String>,
-    dir_bytes: std::collections::HashMap<String, u64>,
-    saw_dir: bool,
-    out: BackupStatsSummary,
+    inventory: Inventory,
 }
 impl SmbStatsAcc {
     fn for_dir(expected_dir: &str) -> Self {
@@ -632,7 +410,6 @@ impl SmbStatsAcc {
             return;
         }
         if line.starts_with('\\') {
-            self.saw_dir = true;
             let path = line.trim().trim_matches('\\').replace('\\', "/");
             // Some smbclient builds include the confirmed cd target in recursive headers.
             let n = self.expected_dir.len();
@@ -664,44 +441,22 @@ impl SmbStatsAcc {
         if attrs.contains('D') {
             return;
         }
-        let name = parts[..attr_idx].join(" ");
+        let end = parts[attr_idx].as_ptr() as usize - trimmed.as_ptr() as usize;
+        let name = trimmed[..end].trim_end();
         if name.is_empty() {
             return;
         }
-        self.out.total_bytes = self.out.total_bytes.saturating_add(sz);
-        let top = self.current_dir.split('/').next().unwrap_or("");
-        if top == "Media" {
-            if is_custom_archive_name(&name) {
-                self.out.custom_count += 1;
-                self.out.custom_bytes = self.out.custom_bytes.saturating_add(sz);
-            }
-        } else if !is_reserved_non_app_dir(top) {
-            if is_app_payload_name(&name) {
-                self.app_dirs.insert(top.to_owned());
-            }
-            let e = self.dir_bytes.entry(top.to_owned()).or_insert(0);
-            *e = e.saturating_add(sz);
-        }
+        self.inventory
+            .add(&format!("{}/{}", self.current_dir, name), sz);
     }
-    fn finish(mut self) -> BackupStatsSummary {
-        self.out.app_count = self.app_dirs.len() as u64;
-        for d in &self.app_dirs {
-            if let Some(sz) = self.dir_bytes.get(d) {
-                self.out.app_bytes = self.out.app_bytes.saturating_add(*sz);
-            }
-        }
-        if self.out.app_count > 0 || self.out.custom_count > 0 || self.out.total_bytes > 0 {
-            self.out.set_count = 1;
-        }
-        self.out
+    fn finish(self) -> BackupStatsSummary {
+        self.inventory.summary
     }
 }
 
 #[derive(Default)]
 struct WebDavStatsAcc {
-    app_dirs: std::collections::HashSet<String>,
-    dir_bytes: std::collections::HashMap<String, u64>,
-    out: BackupStatsSummary,
+    inventory: Inventory,
 }
 impl WebDavStatsAcc {
     fn feed(&mut self, raw: &str) {
@@ -709,48 +464,25 @@ impl WebDavStatsAcc {
         let mut cols = line.split('\t');
         let kind = cols.next().unwrap_or("");
         let rel = cols.next().unwrap_or("").trim_start_matches('/');
-        let sz = cols.next().unwrap_or("0").parse::<u64>().unwrap_or(0);
+        let size = cols.next().unwrap_or_default();
         if kind == "DIR" || rel.is_empty() {
             return;
         }
-        self.out.total_bytes = self.out.total_bytes.saturating_add(sz);
-        let (parent, name) = match rel.rsplit_once('/') {
-            Some((p, n)) => (p, n),
-            None => ("", rel),
-        };
-        let top = parent.split('/').next().unwrap_or("");
-        if top == "Media" {
-            if is_custom_archive_name(name) {
-                self.out.custom_count += 1;
-                self.out.custom_bytes = self.out.custom_bytes.saturating_add(sz);
-            }
-        } else if !is_reserved_non_app_dir(top) {
-            if is_app_payload_name(name) {
-                self.app_dirs.insert(top.to_owned());
-            }
-            let e = self.dir_bytes.entry(top.to_owned()).or_insert(0);
-            *e = e.saturating_add(sz);
-        }
+        self.inventory.add_webdav(rel, size);
     }
-    fn finish(mut self) -> BackupStatsSummary {
-        self.out.app_count = self.app_dirs.len() as u64;
-        for d in &self.app_dirs {
-            if let Some(sz) = self.dir_bytes.get(d) {
-                self.out.app_bytes = self.out.app_bytes.saturating_add(*sz);
-            }
-        }
-        if self.out.app_count > 0 || self.out.custom_count > 0 || self.out.total_bytes > 0 {
-            self.out.set_count = 1;
-        }
-        self.out
+    fn finish(self) -> BackupStatsSummary {
+        self.inventory.summary
     }
 }
 
+use super::super::otg;
 fn displayed_target_key(raw: &str, leaf: &str, restore: Option<&Path>) -> String {
     if raw.len() != 64 {
         return String::new();
     }
-    serde_json::to_vec(&(raw, leaf, restore))
+    let encoded=if otg::key().is_empty(){serde_json::to_vec(&(raw,leaf,restore))}
+        else {serde_json::to_vec(&(raw,leaf,restore,otg::key()))};
+    encoded
         .ok()
         .and_then(|bytes| super::super::sha256_reader_hex(bytes.as_slice()).ok())
         .unwrap_or_default()
@@ -759,7 +491,7 @@ fn display_health(value: &mut serde_json::Value, leaf: &str, restore: Option<&Pa
     let raw = value["targetKey"].as_str().unwrap_or("");
     let key = displayed_target_key(raw, leaf, restore);
     value["targetKey"] = serde_json::json!(key);
-    if restore.is_some() {
+    if restore.is_some() || !otg::key().is_empty() {
         value["protocol"] = serde_json::json!("local");
         value["status"] = serde_json::json!("local");
         value["reason"] = serde_json::json!("");
@@ -775,21 +507,114 @@ enum LocalStatTarget {
     Empty(String),
 }
 
-fn stat_targets(root: &Path, target_name: &str) -> LocalStatTarget {
-    let sets = local_backup_sets(root).unwrap_or_default();
-    if sets.len() == 1 && sets[0] == "." {
-        let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("本地");
-        LocalStatTarget::Single(root.to_owned(), format!("本地 · {name}"))
-    } else if sets.iter().any(|s| s == target_name) {
-        LocalStatTarget::Single(root.join(target_name), format!("本地 · {target_name}"))
-    } else if sets.len() == 1 {
-        LocalStatTarget::Single(root.join(&sets[0]), format!("本地 · {}", sets[0]))
-    } else if sets.len() > 1 {
-        let lbl = format!("本地 · {} 份備份", sets.len());
-        LocalStatTarget::Ambiguous(sets, lbl)
-    } else {
-        LocalStatTarget::Empty(format!("本地 · {target_name}"))
+pub(crate) fn deep_stat_target(root: &Path, leaf: &str) -> io::Result<Option<PathBuf>> {
+    match stat_targets_until(root, leaf, Instant::now() + Duration::from_secs(30))? {
+        LocalStatTarget::Single(path, _) => Ok(Some(path)),
+        LocalStatTarget::Empty(_) => Ok(None),
+        LocalStatTarget::Ambiguous(..) => Err(err("請選擇目前備份統計所涵蓋的備份集")),
     }
+}
+
+#[cfg(test)]
+fn stat_targets(root: &Path, target_name: &str) -> LocalStatTarget {
+    stat_targets_until(root, target_name, Instant::now() + Duration::from_secs(5)).unwrap()
+}
+fn stat_targets_until(
+    root: &Path,
+    target_name: &str,
+    deadline: Instant,
+) -> io::Result<LocalStatTarget> {
+    if !root.try_exists()? {
+        return Ok(LocalStatTarget::Empty(format!("本地 · {target_name}")));
+    }
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    if !root.symlink_metadata()?.is_dir() {
+        return Err(err("invalid backup directory"));
+    }
+    let marked = |dir: &Path| -> io::Result<bool> {
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(err("invalid backup directory"));
+        }
+        for entry in fs::read_dir(dir)? {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let leaf = entry.file_name();
+            let top = leaf.to_string_lossy();
+            if inventory::ignored(&top) {
+                continue;
+            }
+            for file in fs::read_dir(entry.path())? {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let file = file?;
+                let n = file.file_name();
+                let name = n.to_string_lossy();
+                if inventory::ignored(&name) {
+                    continue;
+                }
+                if !file.file_type()?.is_file() {
+                    continue;
+                }
+                if (inventory::app_dir(&top)
+                    && (name == "app_details.json" || name.starts_with("apk.")
+                        || name.split_once('.').is_some_and(|(stem, ext)| {
+                            matches!(stem, "user" | "user_de" | "data" | "obb" | "external")
+                                && matches!(ext, "tar" | "tar.zst" | "tar.lz4" | "tar.gz" | "tar.xz")
+                        })))
+                    || (top == "Media"
+                        && (inventory::is_custom_archive_name(&name) || name == "app_details.json"))
+                    || (top == "wifi" && name == "wifi.json")
+                    || (top == "communications"
+                        && matches!(name.as_ref(), "messages.current" | "calls.current"))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    // Never let a configured leaf escape root or follow a symlink.
+    let valid_leaf = !inventory::ignored(target_name)
+        && !target_name.chars().any(char::is_control)
+        && Path::new(target_name).file_name() == Some(std::ffi::OsStr::new(target_name));
+    if valid_leaf {
+        let target = root.join(target_name);
+        if target.symlink_metadata().is_ok_and(|m| m.is_dir()) && marked(&target)? {
+            return Ok(LocalStatTarget::Single(target, format!("本地 · {target_name}")));
+        }
+    }
+    let sets = backup_sets_matching(root, |dir| {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if dir != root && dir.file_name().and_then(|v| v.to_str()).is_none_or(inventory::ignored) {
+            return Ok(false);
+        }
+        marked(dir)
+    })?;
+    Ok({
+        if sets.len() == 1 && sets[0] == "." {
+            let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("本地");
+            LocalStatTarget::Single(root.to_owned(), format!("本地 · {name}"))
+        } else if sets.iter().any(|s| s == target_name) {
+            LocalStatTarget::Single(root.join(target_name), format!("本地 · {target_name}"))
+        } else if sets.len() == 1 {
+            LocalStatTarget::Single(root.join(&sets[0]), format!("本地 · {}", sets[0]))
+        } else if sets.len() > 1 {
+            let lbl = format!("本地 · {} 份備份", sets.len());
+            LocalStatTarget::Ambiguous(sets, lbl)
+        } else {
+            LocalStatTarget::Empty(format!("本地 · {target_name}"))
+        }
+    })
 }
 
 fn collect_backup_stats(
@@ -846,9 +671,10 @@ fn collect_backup_stats(
         active_leaf,
         restore_root,
     );
-    if location == "remote" && restore_root.is_none() {
+    let drive=otg::active()?;
+    if drive.is_none() && location == "remote" && restore_root.is_none() {
         let proto = get("remote_type");
-        if let Ok(dir) = std::env::var("SPEEDBACKUP_REMOTE_HEALTH_DIR") {
+        if let Ok(dir) = crate::session_config::inputs().text_speedbackup_remote_health_dir() {
             let snap = super::super::remote_health::snapshot(conf_path, Path::new(&dir));
             let status = snap["status"].as_str().unwrap_or("offline");
             let lan_ok = snap["lanAvailable"].as_bool().unwrap_or(false);
@@ -993,11 +819,11 @@ fn collect_backup_stats(
                 );
             }
             let s = acc.finish();
-            return Ok(serde_json::json!({"ok":true,"location":"remote","protocol":"webdav","targetKey":tkey,"label":format!("WebDAV · {target_name}"),"appCount":s.app_count,"appBytes":s.app_bytes,"customCount":s.custom_count,"customBytes":s.custom_bytes,"totalBytes":s.total_bytes,"setCount":s.set_count}).to_string());
+            return Ok(serde_json::json!({"ok":true,"location":"remote","protocol":"webdav","targetKey":tkey,"label":format!("WebDAV · {target_name}"),"sizeIncomplete":s.size_incomplete,"appCount":s.app_count,"appBytes":s.app_bytes,"customCount":s.custom_count,"customBytes":s.custom_bytes,"totalBytes":s.total_bytes,"setCount":s.set_count}).to_string());
         }
     }
 
-    let op = get("Output_path");
+    let op = drive.map(|d|d.path).unwrap_or_else(||get("Output_path"));
     let work = conf_path
         .parent()
         .ok_or_else(|| err("配置路徑無效"))?
@@ -1020,12 +846,13 @@ fn collect_backup_stats(
             ),
         )
     } else {
-        stat_targets(&root, &target_name)
+        stat_targets_until(&root, &target_name, deadline)?
     };
     match target {
         LocalStatTarget::Single(dir, label) => {
-            summary.set_count = 1;
-            scan_local_set_stats(&dir, &mut summary, deadline);
+            if scan_local_set_stats(&dir, &mut summary, deadline).is_err() {
+                return Ok(serde_json::json!({"ok":false,"location":"local","protocol":"local","targetKey":tkey,"label":label,"errorKind":"stats_failed","blockedHint":"備份統計不完整。請核對檔案清單與大小後再使用這份備份。"}).to_string());
+            }
             Ok(serde_json::json!({"ok":true,"location":"local","protocol":"local","targetKey":tkey,"label":label,"appCount":summary.app_count,"appBytes":summary.app_bytes,"customCount":summary.custom_count,"customBytes":summary.custom_bytes,"totalBytes":summary.total_bytes,"setCount":summary.set_count}).to_string())
         }
         LocalStatTarget::Ambiguous(candidates, label) => {
@@ -1271,7 +1098,14 @@ impl SourceSearch {
             }
         }
         self.cursor += 1;
-        Ok(serde_json::json!({"path":root,"parent":root,"entries":rows,"next":if self.entries.is_some()||!self.pending.is_empty(){Some(self.cursor)}else{None}}).to_string())
+        let mut page = serde_json::json!({
+            "path":root, "parent":root, "entries":rows,
+            "next":if self.entries.is_some() || !self.pending.is_empty(){Some(self.cursor)}else{None}
+        });
+        if cursor == 0 {
+            page["shortcuts"] = serde_json::from_str(&format!("[{}]", picker_shortcuts()))?;
+        }
+        Ok(page.to_string())
     }
 }
 fn has_catalog_apk(dir: &Path) -> bool {
@@ -1710,6 +1544,8 @@ impl Menu {
         Ok(menu)
     }
     fn operation_source(&self, kind: &str, selected: Option<&str>) -> io::Result<Option<PathBuf>> {
+        let drive=otg::active()?;
+        if drive.is_some() && selected.is_some(){return Err(err("備份位置已變更，請重新選擇"))}
         let restore = self.health_local || kind == "restore-settings";
         let kind = if kind == "restore-settings" {
             "settings"
@@ -1736,11 +1572,15 @@ impl Menu {
                 .parent()
                 .ok_or_else(|| err("配置路徑無效"))?
                 .join("work")
-                .join(output);
+                .join(drive.as_ref().map_or(output,|d|d.path.as_str()));
             let target = if self.health_local {
                 LocalStatTarget::Single(base.to_owned(), String::new())
             } else {
-                stat_targets(&configured, &self.backup_leaf)
+                stat_targets_until(
+                    &configured,
+                    &self.backup_leaf,
+                    Instant::now() + Duration::from_millis(1500),
+                )?
             };
             let targets: Vec<PathBuf> = match target {
                 LocalStatTarget::Ambiguous(_, _) => {
@@ -1793,7 +1633,7 @@ impl Menu {
                 .find(|f| f.key == "Output_path")
                 .map(|f| f.value.as_str())
                 .unwrap_or("");
-            let root = base.join(path);
+            let root = base.join(drive.as_ref().map_or(path,|d|d.path.as_str()));
             if kind != "settings"
                 && Path::new(&self.backup_leaf)
                     .file_name()
@@ -1802,7 +1642,7 @@ impl Menu {
             {
                 roots.push(root.join(&self.backup_leaf));
             }
-            if !path.is_empty() || kind != "settings" {
+            if drive.is_some() || !path.is_empty() || kind != "settings" {
                 roots.push(root);
             }
         }
@@ -1847,7 +1687,7 @@ impl Menu {
     fn health_state(&self) -> serde_json::Value {
         let mut result = match (
             self.config.as_ref(),
-            std::env::var("SPEEDBACKUP_REMOTE_HEALTH_DIR"),
+            crate::session_config::inputs().text_speedbackup_remote_health_dir(),
         ) {
             (Some(conf), Ok(dir)) => super::super::remote_health::snapshot(conf, Path::new(&dir)),
             _ => serde_json::json!({
@@ -1906,9 +1746,9 @@ impl Menu {
             .map(|(id, key, value)| serde_json::json!({"id":id,"key":key,"value":value}))
             .collect();
         serde_json::json!({"viewportScope":self.config.as_ref().and_then(|p| {
-            let run=std::env::var("SPEEDBACKUP_RUN_TMPDIR").ok()?;
+            let run=crate::session_config::inputs().text_speedbackup_run_tmpdir().ok()?;
             super::super::sha256_reader_hex(format!("{}\n{}",run,p.display()).as_bytes()).ok()
-        }).unwrap_or_default(),"title":self.title,"choices":choices,"info":info,"multi":self.multi,"input":self.input,"confirm":self.confirm,"page":self.page,"localRestore":self.local_restore,"restorePicker":self.restore_picker,"idleMain":self.idle_main,"resume":self.resume,"prompt":self.prompt,"powerCountdown":self.power,"description":self.description,"healthEnabled":self.health,"healthLocal":self.health_local,"health":health}).to_string()
+        }).unwrap_or_default(),"title":self.title,"choices":choices,"info":info,"multi":self.multi,"input":self.input,"confirm":self.confirm,"page":self.page,"localRestore":self.local_restore,"restorePicker":self.restore_picker,"idleMain":self.idle_main,"otgKey":otg::key(),"otgLost":crate::session_config::options().opt_otg_lost()=="1","resume":self.resume,"prompt":self.prompt,"powerCountdown":self.power,"description":self.description,"healthEnabled":self.health,"healthLocal":self.health_local,"health":health}).to_string()
     }
 }
 
@@ -1966,6 +1806,7 @@ fn preparation_completion(state: &str, loaded: bool, elapsed: Duration) -> Optio
 // Only a newly bound idle menu owns the return from an editor or task.
 // A refresh from a stale UI stream must never resume probes during a transfer.
 fn menu_health_event(menu: &Menu, opening: bool) -> Option<&'static str> {
+    if !otg::key().is_empty(){return Some("pause")}
     match (menu.health, menu.idle_main, opening) {
         (true, true, true) => Some("resume"),
         (true, _, false) => Some("pause"),
@@ -1976,7 +1817,7 @@ fn menu_health_event(menu: &Menu, opening: bool) -> Option<&'static str> {
 fn notify_menu_health(menu: &Menu, opening: bool) -> bool {
     if let (Some(event), Some(dir)) = (
         menu_health_event(menu, opening),
-        std::env::var_os("SPEEDBACKUP_REMOTE_HEALTH_DIR"),
+        crate::session_config::inputs().os_speedbackup_remote_health_dir(),
     ) {
         if let Err(e) = super::super::remote_health::event(Path::new(&dir), event) {
             ui_event("menu-health", &format!("{event} failed: {e}"));
@@ -1986,12 +1827,10 @@ fn notify_menu_health(menu: &Menu, opening: bool) -> bool {
     true
 }
 
-fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
-    if args.len() != 3 || !matches!(args[2].as_str(), "--open" | "--return" | "--test") {
+fn serve_menu(input: &Path, output: &Path, mode: &str, announce: bool, preview: &[&str]) -> io::Result<i32> {
+    if !matches!(mode, "--open" | "--return" | "--test") {
         return Err(err("menu-web INPUT OUTPUT --open|--return|--test"));
     }
-    let input = Path::new(&args[0]);
-    let output = Path::new(&args[1]);
     if !input.is_absolute() || !output.is_absolute() || input.parent() != output.parent() {
         return Err(err("menu paths"));
     }
@@ -2011,9 +1850,19 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
     }
     let input_meta = fs::symlink_metadata(input)?;
     let menu = Menu::parse(&read(input)?.0)?;
+    // Display only. Keep labels out of the menu command file and out of the
+    // response parser; both confirmations borrow the same verified selection.
+    let preview_json = if preview.is_empty() {
+        String::new()
+    } else {
+        if !menu.prompt || preview.iter().any(|s| s.trim().is_empty() || s.contains(['\n', '\r', '\0'])) {
+            return Err(err("invalid confirmation preview"));
+        }
+        format!(",\"deletePreview\":{}", serde_json::to_string(preview)?)
+    };
     let remote_prepare_cancel = menu.preparing
         && selection_flow::flow() == "remote"
-        && std::env::var("SPEEDBACKUP_LOCAL_CANCEL_ACK").as_deref() == Ok("1");
+        && crate::session_config::inputs().text_speedbackup_local_cancel_ack().as_deref() == Ok("1");
     let local_prepare_cancel =
         menu.preparing && selection_flow::local_cancel_ack(&selection_flow::flow());
     let mut config = menu
@@ -2036,7 +1885,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
     let token = random_hex()?;
     let (listener, host, owner_uid) = ui_bind_with_owner()?;
     listener.set_nonblocking(true)?;
-    let mut resume_pending = args[2] != "--test" && !notify_menu_health(&menu, true);
+    let mut resume_pending = mode != "--test" && !notify_menu_health(&menu, true);
     let idle_owner = owner_uid.filter(|_| {
         menu.idle_main
             && !menu.info.is_empty()
@@ -2048,7 +1897,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
             && !menu.multi
     });
     let idle_repair = idle_owner
-        .filter(|_| args[2] != "--test")
+        .filter(|_| mode != "--test")
         .map(|_| super::super::daemon_health::IdleRepair::open());
     let mut next_owner_check = Instant::now();
     let owner_dir = idle_owner.map(|uid| {
@@ -2067,20 +1916,20 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
             !menu.prompt
                 && !menu.preparing
                 && !(menu.page == "settings"
-                    && std::env::var("SPEEDBACKUP_LANGUAGE_RETURN").as_deref() == Ok("1")),
+                    && crate::session_config::inputs().text_speedbackup_language_return().as_deref() == Ok("1")),
         )?
     };
     let result = (|| -> io::Result<i32> {
         let mut task = if _console_page.is_some() {
             None
         } else {
-            match args[2].as_str() {
+            match mode {
                 "--open" => ReturnTask::capture(Some(&url)),
                 "--return" => ReturnTask::capture(None),
                 _ => None,
             }
         };
-        if !menu.power && args[2] == "--open" && task.is_none() && _console_page.is_none() {
+        if !menu.power && mode == "--open" && task.is_none() && _console_page.is_none() {
             return Err(err("無法安全啟動原生選單；請檢查啟動日誌後重試"));
         }
         if announce && _console_page.is_none() {
@@ -2105,6 +1954,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
         let mut native_loaded = false;
         let mut completion_started: Option<Instant> = None;
         let mut health_stream: Option<UiStream> = None;
+        let mut otg_stream:Option<UiStream>=None;
         let mut source_search = SourceSearch::default();
         let discovery = lan_discovery::Discovery::default();
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
@@ -2318,11 +2168,15 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                             {
                                 return Err(err("此選單無法切換備份位置"));
                             }
+                            let mut saved = value.clone();
+                            if let Some(id) = discovery.bind_login(&value) {
+                                saved["identity"] = serde_json::json!(id);
+                            }
                             web_connection::save(
                                 menu.config
                                     .as_ref()
                                     .ok_or(std::io::ErrorKind::InvalidData)?,
-                                &value.to_string(),
+                                &saved.to_string(),
                             )?;
                             discovery.remember_login(&value);
                             activated = activate;
@@ -2331,7 +2185,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                                 .as_ref()
                                 .map(|p| Session::new(p, false))
                                 .transpose()?;
-                            if let Ok(dir) = std::env::var("SPEEDBACKUP_REMOTE_HEALTH_DIR") {
+                            if let Ok(dir) = crate::session_config::inputs().text_speedbackup_remote_health_dir() {
                                 let _ =
                                     super::super::remote_health::event(Path::new(&dir), "refresh");
                             }
@@ -2499,8 +2353,8 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                         false,
                     )?;
                     state.save_text(&merged)?;
-                    if let Ok(dir) = std::env::var("SPEEDBACKUP_REMOTE_HEALTH_DIR") {
-                        let _ = super::super::remote_health::event(Path::new(&dir), "refresh");
+                    if let Ok(dir) = crate::session_config::inputs().text_speedbackup_remote_health_dir() {
+                        if otg::key().is_empty(){let _ = super::super::remote_health::event(Path::new(&dir), "refresh");}
                     }
                     Ok(())
                 })();
@@ -2513,6 +2367,42 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                             respond(&mut stream, "400 Bad Request", "text/plain", &e.to_string());
                     }
                 }
+                continue;
+            }
+            if menu.idle_main && menu.health && req.path=="/api/otg-events" && req.method=="GET" && crate::session_config::current().schedule_id.is_empty(){
+                if let Some(old)=otg_stream.take(){let _=old.shutdown(std::net::Shutdown::Both);}
+                otg_stream=Some(stream.try_clone()?);
+                std::thread::spawn(move ||{let _=otg::observe(stream);});
+                continue;
+            }
+            if menu.idle_main && menu.health && req.path=="/api/otg" && crate::session_config::current().schedule_id.is_empty(){
+                let filter=crate::session_config::options().opt_mount_point();
+                if req.method=="GET" {
+                    match otg::list(filter){
+                        Ok(drives)=>{
+                            let items:Vec<_>=drives.iter().map(|d|serde_json::json!({"key":d.key,"name":Path::new(&d.path).file_name().and_then(|n|n.to_str()),"kind":d.kind,"free":d.available,"total":d.total})).collect();
+                            let _=respond(&mut stream,"200 OK","application/json",&serde_json::json!({"drives":items}).to_string());
+                        }
+                        Err(_)=>{let _=respond(&mut stream,"409 Conflict","text/plain","OTG 隨身碟無法使用");}
+                    }
+                    continue;
+                }
+                if req.method=="POST" && req.headers.get("content-type").is_some_and(|v|v=="text/plain;charset=UTF-8")
+                    && ((req.body=="off" && !otg::key().is_empty()) || otg::resolve(&req.body,filter).is_ok()){
+                    let current=fs::symlink_metadata(parent)?;
+                    if (meta.dev(),meta.ino())!=(current.dev(),current.ino()){return Err(err("menu directory changed"))}
+                    writeln!(result,"otg\n{}",req.body)?;
+                    result.sync_all()?;
+                    let _=respond(&mut stream,"200 OK","text/plain","已選擇，正在執行。");
+                    if let Some(page)=_console_page.as_mut(){page.return_to_menu();}
+                    if let Some(t)=task.take(){t.finish(true,false);}
+                    return Ok(0)
+                }
+                let _=respond(&mut stream,"409 Conflict","text/plain","OTG 隨身碟無法使用");
+                continue;
+            }
+            if menu.idle_main && !otg::key().is_empty() && req.path=="/api/choose" && otg::active().is_err(){
+                let _=respond(&mut stream,"409 Conflict","text/plain","OTG 隨身碟無法使用");
                 continue;
             }
             if req.method == "GET" && req.path == "/api/backup-stats" && menu.idle_main {
@@ -2647,6 +2537,12 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                         return Err(err("備份位置請求無效"));
                     }
                     let request: serde_json::Value = serde_json::from_str(&req.body)?;
+                    if !otg::key().is_empty()
+                        && (!menu.idle_main || request["leaveOtg"].as_str() != Some(otg::key())
+                            || request.get("continueChoice").is_some())
+                    {
+                        return Err(err("設定已變更，請重新開啟選擇"));
+                    }
                     if request["revision"].as_str() != Some(revision.as_str()) {
                         return Err(err("設定已變更，請重新開啟選擇"));
                     }
@@ -2668,6 +2564,15 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                                 return Err(err("目錄不存在"));
                             }
                             let destination = picker_directory(Path::new("/sdcard"), raw)?;
+                            // Browsing FAT32 is fine, using it as a backup destination is not.
+                            if let Some(volume) = otg::picker_volume(&destination) {
+                                let drives = otg::list(crate::session_config::options().opt_mount_point())?;
+                                let drive = drives.iter().find(|d| Path::new(&d.path) == volume)
+                                    .ok_or_else(|| err("OTG 隨身碟無法使用"))?;
+                                if drive.kind == "vfat" {
+                                    return Err(err("隨身碟檔案系統 vfat 不支援單檔超過 4 GB，請格式化為 exFAT"));
+                                }
+                            }
                             super::super::web_settings::set_local_destination(
                                 &output,
                                 &destination,
@@ -2785,7 +2690,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
             if menu.health && req.path == "/api/remote-health" && req.method == "GET" {
                 if let (Some(conf), Ok(dir)) = (
                     menu.config.clone(),
-                    std::env::var("SPEEDBACKUP_REMOTE_HEALTH_DIR"),
+                    crate::session_config::inputs().text_speedbackup_remote_health_dir(),
                 ) {
                     // One subscription per menu; replace old foreground stream.
                     if let Some(old) = health_stream.take() {
@@ -2816,7 +2721,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                 && req.method == "POST"
                 && req.body.is_empty()
             {
-                if let Ok(dir) = std::env::var("SPEEDBACKUP_REMOTE_HEALTH_DIR") {
+                if let Ok(dir) = crate::session_config::inputs().text_speedbackup_remote_health_dir() {
                     let _ = super::super::remote_health::event(Path::new(&dir), "refresh");
                 }
                 let _ = respond(
@@ -2904,12 +2809,13 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                 ("GET", "/api/menu") => {
                     let mut data = menu.json();
                     data.pop();
+                    data.push_str(&preview_json);
                     let sched = if menu.idle_main {
                         format!(",\"schedule\":{}", super::super::schedule::status_json())
                     } else {
                         String::new()
                     };
-                    match std::env::var("SB_NAV_BRANCH").as_deref() {
+                    match crate::session_config::inputs().text_sb_nav_branch().as_deref() {
                         Ok("manage") => data.push_str(",\"navBranch\":\"manage\""),
                         Ok("diagnostics") => data.push_str(",\"navBranch\":\"diagnostics\""),
                         _ => (),
@@ -3029,7 +2935,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                     }
                     result.write_all(format!("{}\n", req.body).as_bytes())?;
                     result.sync_all()?;
-                    if std::env::var("SB_DIAGNOSTIC_PROMPT").as_deref() == Ok("1") {
+                    if crate::session_config::inputs().text_sb_diagnostic_prompt().as_deref() == Ok("1") {
                         if let Some(page) = _console_page.as_mut() {
                             page.return_to_menu();
                         }
@@ -3116,8 +3022,11 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                                 });
                             }
                             Ok(None) => {
+                                if !otg::key().is_empty(){
+                                    let _=respond(&mut stream,"409 Conflict","text/plain","此目錄尚無備份");
+                                    continue;
+                                }
                                 let start = selected_source
-                                    .clone()
                                     .or_else(|| {
                                         if menu.health_local {
                                             menu.info
@@ -3215,7 +3124,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                     if !background
                         || (menu.idle_main
                             && menu_session::card_choice(menu.health_local, &req.body))
-                        || std::env::var("SB_DIAGNOSTIC_PROMPT").as_deref() == Ok("1")
+                        || crate::session_config::inputs().text_sb_diagnostic_prompt().as_deref() == Ok("1")
                     {
                         if let Some(page) = _console_page.as_mut() {
                             page.return_to_menu();
@@ -3237,7 +3146,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                 ("POST", "/api/prepare-apk-update")
                     if idle_owner.is_some() && _console_page.is_some() && req.body.is_empty() =>
                 {
-                    let id = std::env::var("SPEEDBACKUP_DEBUG_SESSION").unwrap_or_default();
+                    let id = crate::session_config::options().opt_speedbackup_debug_session().to_owned();
                     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                         let _ = respond(
                             &mut stream,
@@ -3247,7 +3156,7 @@ fn serve_menu(args: &[String], announce: bool) -> io::Result<i32> {
                         );
                         continue;
                     }
-                    let supervisor = std::env::var("SPEEDBACKUP_CONSOLE_OWNER")
+                    let supervisor = crate::session_config::inputs().text_speedbackup_console_owner()
                         .ok()
                         .and_then(|v| v.parse::<u32>().ok());
                     let Some(pid) = supervisor.filter(|v| *v > 1) else {
@@ -3322,11 +3231,15 @@ pub(super) fn run(args: &[String]) -> i32 {
             }
         };
     }
-    prompt_menu(args, true)
+    let [input, output, mode] = args else {
+        ui_error("open-menu", "menu-web INPUT OUTPUT --open|--return|--test");
+        return 65;
+    };
+    prompt_menu(Path::new(input), Path::new(output), mode, true, &[])
 }
-pub(crate) fn prompt_menu(args: &[String], announce: bool) -> i32 {
+pub(crate) fn prompt_menu(input: &Path, output: &Path, mode: &str, announce: bool, preview: &[&str]) -> i32 {
     ui_event("menu-open", "begin");
-    match serve_menu(args, announce) {
+    match serve_menu(input, output, mode, announce, preview) {
         Ok(code) => {
             ui_event("menu-close", &format!("rc={code}"));
             code
@@ -3443,19 +3356,21 @@ mod preparation_handoff_tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("backup_settings.conf");
         let menu = Menu::parse("Test\nHEALTH\tmode\tbackup\nCHOICE\t1\tBackup\nREMOTE\t1\tbackup\nCHOICE\t2\tRestore\nREMOTE\t2\tonly\n").unwrap();
-        for protocol in ["smb","webdav"] {
+        for protocol in ["smb", "webdav"] {
             let before = format!("backup_location=remote\nremote_type={protocol}\n{protocol}_url=server\nOutput_path=/sdcard/old\n");
             let after = before.replace("/old", "/new");
-            for id in ["1","2"] {
+            for id in ["1", "2"] {
                 fs::write(&path, &before).unwrap();
                 let save = |status: &str, output: &str| {
                     let health = serde_json::json!({"protocol":protocol,"status":status});
-                    commit_choice(menu.allowed_with_health(id, &health),
-                        Some((Session::new(&path, false).unwrap(), output.to_owned())))
+                    commit_choice(
+                        menu.allowed_with_health(id, &health),
+                        Some((Session::new(&path, false).unwrap(), output.to_owned())),
+                    )
                 };
                 assert!(save("checking", &after).is_err());
                 assert!(save("offline", &after).is_err());
-                assert!(save("ready", &after.replace("server","other")).is_err());
+                assert!(save("ready", &after.replace("server", "other")).is_err());
                 assert_eq!(fs::read_to_string(&path).unwrap(), before);
                 let stale = Session::new(&path, false).unwrap();
                 let replacement = dir.join("replacement");
@@ -3477,7 +3392,8 @@ mod preparation_handoff_tests {
             "CHOICE\t3\tManage\nREMOTE\t3\tbackup\n",
             "CHOICE\t4\tConnection\nREMOTE\t4\tsetup\n",
             "CHOICE\t5\tLocal\nREMOTE\t5\tlocal\n"
-        )).unwrap();
+        ))
+        .unwrap();
         for protocol in ["smb", "webdav"] {
             for status in ["checking", "offline", "", "ready", "checking", "ready"] {
                 let health = serde_json::json!({"protocol": protocol, "status": status});
@@ -3584,6 +3500,42 @@ mod preparation_handoff_tests {
     }
 
     #[test]
+    fn sibling_downloads_do_not_shadow_backup_set() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("sb-target-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let leaf = "Backup_zstd_0";
+        let set = root.join(leaf);
+        write_valid_app(&set.join("App1"), "com.test.one", 4096);
+        fs::create_dir(root.join("QQ"))?;
+        for file in ["x.apk", "x.tar", "x.zst", "x.lz4"] {
+            fs::write(root.join("QQ").join(file), "unrelated")?;
+        }
+        for name in [leaf, "Other"] {
+            let path = deep_stat_target(&root, name)?.unwrap();
+            assert_eq!(path, set);
+            let inv = inventory::local(&path, None)?;
+            assert_eq!((inv.summary.app_count, inv.summary.total_bytes), (1, 4096));
+            assert!(inv.apps.contains("App1"));
+        }
+        fs::write(root.join("QQ/apk.tar"), "other marker")?;
+        assert_eq!(deep_stat_target(&root, leaf)?, Some(set));
+        assert!(stat_targets_until(&root, leaf, Instant::now()).is_err());
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn webdav_unknown_size_preserves_counts() {
+        let mut card = WebDavStatsAcc::default();
+        for row in ["DIR\tApp\t-1", "FILE\tApp/apk.tar\t12", "FILE\tApp/user.tar\t-1",
+                    "FILE\tMedia/photos.tar\t-1"] {
+            card.feed(row);
+        }
+        let s = card.finish();
+        assert!(s.size_incomplete);
+        assert_eq!((s.app_count, s.custom_count, s.total_bytes), (1, 1, 12));
+    }
+
+    #[test]
     fn local_multi_set_never_aggregates_and_single_selection_is_exact() {
         let root = std::env::temp_dir().join(format!("sb_test_multiset_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -3611,7 +3563,8 @@ mod preparation_handoff_tests {
             &alpha,
             &mut s_alpha,
             Instant::now() + Duration::from_secs(5),
-        );
+        )
+        .unwrap();
         assert_eq!(s_alpha.app_count, 1);
         assert_eq!(s_alpha.total_bytes, 98_754);
 
@@ -3625,7 +3578,8 @@ mod preparation_handoff_tests {
             &bravo,
             &mut s_bravo,
             Instant::now() + Duration::from_secs(5),
-        );
+        )
+        .unwrap();
         assert_eq!(s_bravo.app_count, 1);
         assert_eq!(s_bravo.total_bytes, 160_194);
 
@@ -3736,7 +3690,86 @@ mod preparation_handoff_tests {
     }
 
     #[test]
-    fn dir_has_app_payload_rejects_fake_app_and_keeps_legacy_data_only() {
+    fn stats_light_never_opens_details_and_matches_deep() -> io::Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!("sb-stat-light-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut dav = WebDavStatsAcc::default();
+        let mut smb = SmbStatsAcc::for_dir("root");
+        smb.feed(r"Current directory is \\host\share\root");
+        for (rel, data) in [
+            ("One/app_details.json", "{"),
+            ("One/user.tar", "abc"),
+            ("One/deep/x", "ab"),
+            ("Media/Camera/a", "a"),
+            ("Media/Camera/b", "b"),
+            ("Media/Two.tar", "two"),
+            ("tools/bin.tar", "xx"),
+            (".hidden/x", "xx"),
+            ("One/.hidden/x", "xxx"),
+            ("Media/old.tar.tmp", "tmp"),
+            ("Legacy/data.tar", "app"),
+        ] {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, data)?;
+            dav.feed(&format!("FILE\t{rel}\t{}", data.len()));
+            let (dir, name) = rel.rsplit_once('/').unwrap();
+            smb.feed(&format!("\\{}", dir.replace('/', "\\")));
+            smb.feed(&format!(
+                "  {name} A {} Fri Nov 27 10:00:00 2026",
+                data.len()
+            ));
+        }
+        let path = std::ffi::CString::new(root.join("One/app_details.json").as_os_str().as_bytes())
+            .unwrap();
+        // SAFETY: the returned descriptor is checked before taking ownership.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut watch = unsafe { std::fs::File::from_raw_fd(fd) };
+        assert!(
+            unsafe { libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), libc::IN_OPEN) }
+                >= 0
+        );
+        let mut light = BackupStatsSummary::default();
+        assert!(scan_local_set_stats(&root, &mut light, Instant::now()).is_err());
+        assert!(matches!(
+            stat_targets(&root, "root"),
+            LocalStatTarget::Single(..)
+        ));
+        scan_local_set_stats(&root, &mut light, Instant::now() + Duration::from_secs(5))?;
+        let mut buf = [0u8; 128];
+        assert_eq!(
+            std::io::Read::read(&mut watch, &mut buf)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(light, dav.finish());
+        assert_eq!(light, smb.finish());
+        assert_eq!(
+            (
+                light.app_count,
+                light.custom_count,
+                light.app_bytes,
+                light.custom_bytes,
+                light.total_bytes
+            ),
+            (2, 2, 9, 5, 16)
+        );
+        let deep = crate::speedscan::backup_helpers::local_stats(&root)?;
+        assert!(std::io::Read::read(&mut watch, &mut buf)? > 0);
+        assert_eq!(
+            (deep.apps as u64, deep.custom as u64, deep.bytes),
+            (light.app_count, light.custom_count, light.total_bytes)
+        );
+        assert_eq!((deep.valid, deep.bad.len(), deep.files), (0, 2, 8));
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn metadata_only_stats_leave_content_checks_to_deep_scan() {
         let root = std::env::temp_dir().join(format!("sb_test_payload_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         write_valid_app(&root.join("AppOne"), "com.example.one", 2048);
@@ -3747,11 +3780,11 @@ mod preparation_handoff_tests {
         fs::create_dir_all(&fake).unwrap();
         fs::write(fake.join("app_details.json"), "{\"note\":\"not an app\"}").unwrap();
         fs::write(fake.join("apk.tar"), b"not-a-tar-123").unwrap();
-        assert!(!dir_has_app_payload(&fake));
+        // A structural candidate is counted even when its JSON or archive is corrupt.
 
         let mut s = BackupStatsSummary::default();
-        scan_local_set_stats(&root, &mut s, Instant::now() + Duration::from_secs(5));
-        assert_eq!(s.app_count, 2);
+        scan_local_set_stats(&root, &mut s, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(s.app_count, 3);
 
         // Legacy data-only backup (no APK, no app_details.json, valid ZSTD user archive)
         let legacy_no_meta = root.join("LegacyDataOnly");
@@ -3759,7 +3792,6 @@ mod preparation_handoff_tests {
         let mut zst = vec![0x28, 0xB5, 0x2F, 0xFD];
         zst.extend_from_slice(&[0u8; 16]);
         fs::write(legacy_no_meta.join("user.tar.zst"), &zst).unwrap();
-        assert!(dir_has_app_payload(&legacy_no_meta));
 
         // Legacy data-only backup with valid app_details.json + user_de.tar
         let legacy_user_de = root.join("LegacyUserDe");
@@ -3770,11 +3802,10 @@ mod preparation_handoff_tests {
         )
         .unwrap();
         fs::write(legacy_user_de.join("user_de.tar"), make_ustar_bytes(1024)).unwrap();
-        assert!(dir_has_app_payload(&legacy_user_de));
 
         let mut s2 = BackupStatsSummary::default();
-        scan_local_set_stats(&root, &mut s2, Instant::now() + Duration::from_secs(5));
-        assert_eq!(s2.app_count, 4);
+        scan_local_set_stats(&root, &mut s2, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(s2.app_count, 5);
 
         let _ = fs::remove_dir_all(&root);
     }

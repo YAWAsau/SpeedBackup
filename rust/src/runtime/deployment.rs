@@ -450,11 +450,7 @@ fn deploy(args: &[String]) -> Result<i32> {
     if !present(&config)? {
         if present(&previous)? {
             check(
-                crate::speedscan::runtime_conf::command(&[
-                    "migrate-to-json".into(),
-                    previous.display().to_string(),
-                    config.display().to_string(),
-                ]) == 0,
+                crate::speedscan::runtime_conf::migrate_to_json(&previous, &config).is_ok(),
             )?;
             let _ = crate::speedscan::renameat2_noreplace(
                 &previous,
@@ -463,11 +459,7 @@ fn deploy(args: &[String]) -> Result<i32> {
         } else {
             let template = dir.join("backup_settings.json");
             check(
-                crate::speedscan::runtime_conf::command(&[
-                    "set-user".into(),
-                    template.display().to_string(),
-                    user,
-                ]) == 0,
+                crate::speedscan::runtime_conf::assign_user(&template, &user).is_ok(),
             )?;
             crate::speedscan::renameat2_noreplace(&template, &config)?;
         }

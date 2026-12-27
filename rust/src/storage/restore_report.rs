@@ -102,11 +102,10 @@ impl Trace {
     pub(super) fn new(scope: &'static str, item: &str, pkg: &str) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let env = crate::native_ui::env;
-        let enabled = env("SPEEDBACKUP_RESTORE_TRACE");
-        let dir = std::path::PathBuf::from(env("SPEED_DEBUG_RUN_DIR"));
+        let enabled = crate::session_config::options().opt_speedbackup_restore_trace().to_owned();
+        let dir = std::path::PathBuf::from(crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default());
         let active = if enabled.is_empty() {
-            env("SPEED_DEBUG_ENABLE") == "1"
+            crate::session_config::current().speed_debug_enable == "1"
         } else {
             enabled == "1"
         };
@@ -203,8 +202,23 @@ pub(super) fn verify(args: &[&str]) -> &'static str {
     let [target, prefix, mode, owner, mtime, reuse, base, pid, keep] = args else {
         return "failed";
     };
+    verify_request(Verification { target, prefix, mode, owner, mtime, reuse, base, pid, keep })
+}
+pub(super) struct Verification<'a> {
+    pub(super) target: &'a str,
+    pub(super) prefix: &'a str,
+    pub(super) mode: &'a str,
+    pub(super) owner: &'a str,
+    pub(super) mtime: &'a str,
+    pub(super) reuse: &'a str,
+    pub(super) base: &'a str,
+    pub(super) pid: &'a str,
+    pub(super) keep: &'a str,
+}
+pub(super) fn verify_request(input: Verification<'_>) -> &'static str {
+    let Verification { target, prefix, mode, owner, mtime, reuse, base, pid, keep } = input;
     let path = |suffix: &str| format!("{prefix}.{suffix}");
-    if *reuse != "1" {
+    if reuse != "1" {
         if fs::write(path("verify"), []).is_err()
             || super::tar_source::verify_receipt(target, prefix, mode, owner, mtime, false) != 0
         {
@@ -217,7 +231,7 @@ pub(super) fn verify(args: &[&str]) -> &'static str {
     let Some(state) = receipt(&text, mode, owner, mtime) else {
         return "failed";
     };
-    if *keep == "0"
+    if keep == "0"
         && state == "ok"
         && Path::new(prefix).parent() == Some(Path::new(base))
         && Path::new(prefix)

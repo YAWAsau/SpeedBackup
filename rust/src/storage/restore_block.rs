@@ -180,7 +180,7 @@ pub(in crate::speedscan) fn release_all(root: &Path) -> io::Result<()> {
             && run_dir(root).and_then(|_| release(&item.path())).is_err()
         {
             failed = true;
-            eprintln!("RESTORE_BLOCK_RELEASE_FAILED record={:?}", item.file_name());
+            log::warn!("RESTORE_BLOCK_RELEASE_FAILED record={:?}", item.file_name());
         }
     }
     require(!failed)

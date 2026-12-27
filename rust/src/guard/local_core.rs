@@ -115,9 +115,12 @@ pub(super) fn start(path: String) -> io::Result<thread::JoinHandle<i32>> {
         wake: read,
         ready: Some(tx),
     };
+    // The spawned thread inherits the host mask, but not its TLS.
+    let affinity = crate::cpu_affinity::inherit();
     let handle = thread::Builder::new()
         .name("cg-owner".into())
         .spawn(move || {
+            affinity.event();
             let status = cmd_daemon(&path, Some(&mut input));
             drop(input);
             status
@@ -362,8 +365,56 @@ pub(super) fn watch_peer(args: &[String]) -> i32 {
         return 74;
     };
     with_cgfreezer_output(&mut peer, || {
-        cmd_watch_logd(&args[0], parse_i(args.get(1), 0), ms)
+        follow_logd(&args[0], parse_i(args.get(1), 0), ms)
     })
+}
+
+fn wait_host_exit(
+    pid: i32,
+    birth: u64,
+    open: impl FnOnce(i32) -> Option<speedbackup_native_rs::ExitEvent>,
+) {
+    let live = || read_proc_start_time(pid) == Some(birth)
+        && !matches!(proc_state_char_rs(pid), 'Z' | 'X' | 'x');
+    if let Some(fd) = open(pid) {
+        if !live() { return; }
+        let mut event = DaemonPollFd { fd: fd.as_raw_fd(), events: 1, revents: 0 };
+        // This path is reached only after loss of the host pipe. A perf
+        // hangup is a hint, never a death certificate. Bound a lost event
+        // by the original fallback interval, then recheck the incarnation.
+        let hint = fd.is_hint();
+        loop {
+            let n = unsafe { poll(&mut event, 1, if hint { 10 } else { -1 }) };
+            if n < 0 && errno_now() == EINTR { continue; }
+            if hint {
+                if !live() { return; }
+                if n == 0 { continue; }
+                // A premature hangup is level-triggered. Avoid a hot loop.
+            } else if n > 0 && event.revents & (1 | 16) != 0 && event.revents & 32 == 0 {
+                return;
+            }
+            break;
+        }
+    }
+    while live() { thread::sleep(Duration::from_millis(10)); }
+}
+
+#[test]
+fn host_exit_pidfd_and_legacy() {
+    for legacy in [false, true] {
+        let mut child = std::process::Command::new("/system/bin/sleep").arg("0.08").spawn().unwrap();
+        let pid = child.id() as i32;
+        let birth = read_proc_start_time(pid).unwrap();
+        wait_host_exit(pid, birth + 1, speedbackup_native_rs::ExitEvent::open);
+        wait_host_exit(pid, birth, |p| if legacy { None } else {
+            let event = speedbackup_native_rs::ExitEvent::open(p);
+            eprintln!("host-exit source={}", match event.as_ref() {
+                Some(e) if e.is_hint() => "perf", Some(_) => "pidfd", None => "timer",
+            });
+            event
+        });
+        assert!(child.try_wait().unwrap().is_some());
+    }
 }
 
 // A separate process owns no live session state. Its sole task is to
@@ -394,11 +445,7 @@ pub(super) fn reap_host(args: &[String]) -> io::Result<()> {
     if std::io::stdin().read_exact(&mut marker).is_ok() && marker == [1] {
         return Ok(());
     }
-    while read_proc_start_time(pid) == Some(birth)
-        && !matches!(proc_state_char_rs(pid), 'Z' | 'X' | 'x')
-    {
-        thread::sleep(Duration::from_millis(10))
-    }
+    wait_host_exit(pid, birth, speedbackup_native_rs::ExitEvent::open);
     let _lock = daemon_owner_lock(path)?;
     if !daemon_socket_available(path)? {
         return Err(error());

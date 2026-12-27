@@ -30,6 +30,8 @@ android {
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21) } }
 val prepareBackend by tasks.registering(Sync::class) {
+ inputs.property("projectRelease", projectRelease)
+ inputs.property("dexRelease", releaseMetadata.getProperty("version"))
  val backend = rootProject.file("../tools")
  val names = listOf("speednative","classes.dex","smbclient","soc.json","tar","zstd")
  doFirst { names.forEach { check(backend.resolve(it).isFile) { "Missing backend file $it" } } }
@@ -41,6 +43,37 @@ val prepareBackend by tasks.registering(Sync::class) {
  }
  from(rootProject.files("../backup_settings.json")) { into("backend") }
  into(layout.buildDirectory.dir("generated/backendAssets"))
+ doLast {
+  val outDir = destinationDir.resolve("backend").apply { mkdirs() }
+  fun sha8(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).take(4).joinToString("") { "%02x".format(it) }
+  fun detectVer(id: String, bytes: ByteArray): String {
+   val text = String(bytes, Charsets.ISO_8859_1)
+   val pat = when (id) {
+    "zstd" -> Regex("""v(1\.[4-9]\.\d+)""")
+    "tar" -> Regex("""\u0000(1\.[3-9]\d(?:\.\d+)?)\u0000""")
+    "smbclient" -> Regex("""\u0000(4\.\d+\.\d+(?:[a-z0-9.\-]+)?)\u0000""")
+    else -> null
+   } ?: return projectRelease
+   val matches = pat.findAll(text).map { it.groupValues[1] }.toList()
+   if (matches.isEmpty()) return "—"
+   return if (id == "smbclient") {
+    matches.firstOrNull { it.contains("pre") || it.contains("GIT") }?.substringBefore("-GIT-") ?: matches.maxOrNull() ?: "—"
+   } else matches.first()
+  }
+  val specs = listOf(
+   Triple("speednative", "speednative", projectRelease),
+   Triple("dex", "classes.dex", releaseMetadata.getProperty("version")),
+   Triple("zstd", "zstd", null),
+   Triple("tar", "tar", null),
+   Triple("smbclient", "smbclient", null),
+  )
+  val jsonEntries = specs.joinToString(",") { (id, file, fixedVer) ->
+   val data = backend.resolve(file).readBytes()
+   val ver = fixedVer ?: detectVer(id, data)
+   """{"id":"$id","name":"$file","version":"$ver","sha8":"${sha8(data)}","bytes":${data.size}}"""
+  }
+  outDir.resolve("components.json").writeText("[$jsonEntries]\n", Charsets.UTF_8)
+ }
 }
 android.sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/backendAssets").get().asFile)
 tasks.named("preBuild") { dependsOn(prepareBackend) }
@@ -64,7 +97,7 @@ dependencies {
  implementation("androidx.compose.material:material-icons-extended:1.7.8")
  implementation("com.materialkolor:material-kolor-material3:6.1.0")
  implementation("com.github.topjohnwu.libsu:core:6.0.0-4910d8dc-SNAPSHOT")
- val miuixVersion = "0.9.5-797f6c2-sb5-SNAPSHOT"
+ val miuixVersion = "0.9.5-cef338e-sb6-SNAPSHOT"
  implementation("top.yukonga.miuix.kmp:miuix-core-android:$miuixVersion")
  implementation("top.yukonga.miuix.kmp:miuix-ui-android:$miuixVersion")
  implementation("top.yukonga.miuix.kmp:miuix-preference-android:$miuixVersion")
@@ -78,7 +111,7 @@ dependencies {
  implementation("io.github.kyant0:shapes-android:1.2.1")
  implementation("androidx.compose.foundation:foundation:1.13.1")
  implementation("androidx.compose.animation:animation:1.13.1")
- implementation("androidx.activity:activity-compose:1.13.0")
+ implementation("androidx.activity:activity-compose:1.13.1")
  implementation("io.github.kyant0:backdrop-android:2.0.2")
 }
 
@@ -99,6 +132,8 @@ dependencies { constraints {
  implementation("androidx.compose.foundation:foundation-android:1.13.1")
  implementation("androidx.compose.foundation:foundation-layout:1.13.1")
  implementation("androidx.compose.foundation:foundation-layout-android:1.13.1")
+ implementation("androidx.compose.material:material-ripple:1.13.1")
+ implementation("androidx.compose.material:material-ripple-android:1.13.1")
  implementation("androidx.compose.runtime:runtime:1.13.1")
  implementation("androidx.compose.runtime:runtime-android:1.13.1")
  implementation("androidx.compose.runtime:runtime-annotation:1.13.1")
@@ -120,8 +155,8 @@ dependencies { constraints {
  implementation("androidx.compose.ui:ui-util:1.13.1")
  implementation("androidx.compose.ui:ui-util-android:1.13.1")
  implementation("androidx.concurrent:concurrent-futures:1.3.0")
- implementation("androidx.core:core:1.19.1")
- implementation("androidx.core:core-ktx:1.19.1")
+ implementation("androidx.core:core:1.20.0")
+ implementation("androidx.core:core-ktx:1.20.0")
  implementation("androidx.customview:customview-poolingcontainer:1.1.0")
  implementation("androidx.emoji2:emoji2:1.7.0")
  implementation("androidx.graphics:graphics-path:1.1.0")

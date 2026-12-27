@@ -2,7 +2,6 @@
 // the installation policy is changed or any restore target is cleared.
 use super::*;
 use crate::{
-    native_ui::env,
     speedscan::{process_helpers::missing_caps, SPEEDSCAN_CAPABILITIES},
     unixsock::root_daemon_client as root,
 };
@@ -31,30 +30,30 @@ fn classify(raw: &str) -> Battery {
 }
 
 pub(super) fn battery() -> Result {
-    let socket = env("SB_ROOT_SOCKET");
+    let socket = crate::session_config::current().sb_root_socket.clone();
     let client = root::Client { socket: &socket };
     let Ok(reply) = client.args("hiddenapi", "backupBatteryState", &[]) else {
-        return log("BATTERY_STATE_UNAVAILABLE policy=legacy_unknown_continue");
+        return log(log::Level::Warn, "BATTERY_STATE_UNAVAILABLE policy=legacy_unknown_continue");
     };
     if reply.code != 0 {
-        return log("BATTERY_STATE_UNAVAILABLE policy=legacy_unknown_continue");
+        return log(log::Level::Warn, "BATTERY_STATE_UNAVAILABLE policy=legacy_unknown_continue");
     }
     let level = match classify(&String::from_utf8_lossy(&reply.body)) {
         Battery::Ready => return Ok(()),
-        Battery::Invalid => return log("BATTERY_STATE_INVALID"),
+        Battery::Invalid => return log(log::Level::Error, "BATTERY_STATE_INVALID"),
         Battery::Low(level) => level,
     };
     let warning = format!("電量{level}%太低且未充電");
-    match env("low_battery_mode").as_str() {
+    match crate::session_config::options().opt_low_battery_mode().to_owned().as_str() {
         "1" => ui(
             "0",
             &format!(
                 r"{warning}\n 為防止備份檔案或是恢復因低電量強制關機導致檔案損毀\n 請連接充電器後備份"
             ),
         )?,
-        "2" => return ui("0", &format!("{warning}；依低電量提示設定繼續執行")),
+        "2" => return ui((log::Level::Warn, "0"), &format!("{warning}；依低電量提示設定繼續執行")),
         _ => {
-            if !env("SPEEDBACKUP_SCHEDULE_ID").is_empty() {
+            if !crate::session_config::current().schedule_id.is_empty() {
                 ui("0", &format!("排程遇到需要使用者確認的步驟：{warning}"))?;
                 session_code("65")?;
                 return Err(error("scheduled battery confirmation unavailable"));
@@ -73,9 +72,9 @@ pub(super) fn battery() -> Result {
 }
 
 fn native(j: &Session, action: &str) -> Result {
-    let required = env("SPEEDBACKUP_SPEEDSCAN_REQUIRED_CAPS");
+    let required = crate::session_config::options().opt_speedbackup_speedscan_required_caps().to_owned();
     let missing = missing_caps(&required, SPEEDSCAN_CAPABILITIES);
-    if !env("SPEED_DEBUG_RUN_DIR").is_empty() && j.debug.is_absolute() && j.debug.is_dir() {
+    if !crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default().is_empty() && j.debug.is_absolute() && j.debug.is_dir() {
         let _ = crate::speedscan::publish_file::publish_bytes_guarded(
             SPEEDSCAN_CAPABILITIES.as_bytes(),
             &j.debug.join("speedscan_capabilities_runtime.txt"),
@@ -85,7 +84,7 @@ fn native(j: &Session, action: &str) -> Result {
         );
     }
     if required.trim().is_empty() || !missing.is_empty() {
-        log(&format!("SPEEDSCAN_CAPABILITIES_FAIL stage=runtime_contract reason=missing_required missing={missing} action={action}"))?;
+        log(log::Level::Error, &format!("SPEEDSCAN_CAPABILITIES_FAIL stage=runtime_contract reason=missing_required missing={missing} action={action}"))?;
         ui(
             "0",
             &format!("Rust speedscan capability 契約不匹配，已中止應用{action}"),
@@ -93,14 +92,14 @@ fn native(j: &Session, action: &str) -> Result {
         ui("3", &format!("缺少 capability：{missing}"))?;
         return Err(error("required capabilities unavailable"));
     }
-    log(&format!("SPEEDSCAN_CAPABILITIES_OK stage=runtime_contract required=main action={action} bin={} no_exact_version=1",env("filepath")))
+    log(log::Level::Info, &format!("SPEEDSCAN_CAPABILITIES_OK stage=runtime_contract required=main action={action} bin={} no_exact_version=1",crate::session_config::options().opt_filepath().to_owned()))
 }
 pub(super) fn admit(j: &Session, action: &str) -> Result<bool> {
     battery()?;
-    let debug = !env("SPEED_DEBUG_RUN_DIR").is_empty();
+    let debug = !crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default().is_empty();
     let direct = match j.isolated("admission", |scope| {
         native(scope, action)?;
-        appstate_run::capabilities(scope, &env("EVENT_UNIXSOCK_BIN"), debug, Some(action))
+        appstate_run::capabilities(scope, crate::session_config::options().opt_event_unixsock_bin(), debug, Some(action))
     }) {
         Ok(direct) => direct,
         Err(e) => {
@@ -109,26 +108,20 @@ pub(super) fn admit(j: &Session, action: &str) -> Result<bool> {
             return Err(e);
         }
     };
-    let socket = env("SB_ROOT_SOCKET");
+    let socket = crate::session_config::current().sb_root_socket.clone();
     let user = root::current_user();
-    let _ = guard::quiesce(&[
-        "audio".into(),
-        socket.clone(),
-        user.clone(),
-        env("_AUDIO_PLAYBACK_FILE"),
-        env("_ROOT_DAEMON_PID_FILE"),
-        String::new(),
-        String::new(),
-    ]);
+    let _ = guard::audio_playback::start_watch(
+        &socket, &user, &j.config.audio_playback_file, &j.config.root_daemon_pid_file,
+    );
     if !matches!(
-        env("SPEEDBACKUP_PROCESS_OBSERVER_DIRECT_STATUS").as_str(),
+        crate::session_config::current().process_observer_direct_status.clone().as_str(),
         "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF" | "disable" | "DISABLE"
     ) {
         let _ = guard::observer_record(
             &root::Client { socket: &socket },
             &user,
             "",
-            Path::new(&env("SPEED_DEBUG_RUN_DIR")),
+            Path::new(&crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default()),
             &format!("action_foreground_{action}"),
         );
     }

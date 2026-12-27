@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.DeveloperBoard
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Image
@@ -163,6 +164,9 @@ internal val nativeSettingIconLabels=mapOf(
     "備份通話記錄" to "backup_calllogs",
     "備份簡訊紀錄" to "backup_messages",
     "忽略進程" to "Background_apps_ignore",
+    "略過正在播放音訊的應用" to "skip_playing_audio",
+    "跳过正在播放音频的应用" to "skip_playing_audio",
+    "Skip apps playing audio" to "skip_playing_audio",
     "備份方式" to "remote_type",
     "smb地址" to "smb_url",
     "smb用戶名" to "smb_remote_user",
@@ -190,6 +194,9 @@ internal val nativeSettingIconLabels=mapOf(
     "外觀" to "appearance",
     "調色盤風格" to "material-palette",
     "色彩規格" to "material-spec",
+    "自訂主題色" to "seed-color",
+    "純黑 OLED" to "amoled",
+    "介面對比度" to "contrast-level",
     "顯示大小" to "scale",
     "字體自適應" to "font-adaptive",
     "高斯模糊" to "glass-blur",
@@ -202,13 +209,22 @@ internal val nativeSettingIconLabels=mapOf(
     "折射強度" to "glass-refraction",
     "恢復玻璃預設" to "reset",
     "關於" to "about",
-    "Daemon 狀態" to "daemon",
+    "背景服務狀態" to "daemon",
+    "內建組件版本" to "components",
     "日誌" to "logs",
     "自動發現電腦／NAS" to "discovery",
     "WebDAV／NAS 範本" to "preset",
     "自訂網段／埠／路徑掃描" to "discovery",
+    "進階網路診斷" to "discovery",
+    "进阶网络诊断" to "discovery",
+    "Advanced network diagnostics" to "discovery",
+    "搜尋 WebDAV" to "discovery",
+    "搜索 WebDAV" to "discovery",
+    "Find WebDAV" to "discovery",
     "遠端串流測速" to "remote_stream",
     "速度測試" to "remote_stream",
+    "速度测试" to "remote_stream",
+    "Speed test" to "remote_stream",
     "多選刪除備份" to "blacklist",
     "更新 icon" to "action-app",
     "本地 JSON" to "Output_path",
@@ -230,7 +246,7 @@ private fun materialSettingIcon(key:String):ImageVector?=when(key){
     "log-export" -> Icons.Filled.CloudUpload
     "daemon" -> Icons.Filled.Memory
     "system" -> Icons.Filled.Android
-    "Backup_Mode" -> Icons.Filled.Inventory2
+    "Backup_Mode","components" -> Icons.Filled.Inventory2
     "backup_location" -> Icons.Filled.Storage
     "backup-settings" -> Icons.Filled.Backup
     "low_battery_mode" -> Icons.Filled.BatteryAlert
@@ -244,6 +260,9 @@ private fun materialSettingIcon(key:String):ImageVector?=when(key){
     "remote_type" -> Icons.Filled.Cloud
     "remote_upload_per_app" -> Icons.Filled.CloudUpload
     "material-spec" -> Icons.Filled.DesignServices
+    "seed-color" -> Icons.Filled.ColorLens
+    "amoled" -> Icons.Filled.Bedtime
+    "contrast-level" -> Icons.Filled.Contrast
     "appearance" -> Icons.Filled.Contrast
     "preset" -> Icons.Filled.DashboardCustomize
     "logs" -> Icons.Filled.Description
@@ -263,6 +282,7 @@ private fun materialSettingIcon(key:String):ImageVector?=when(key){
     "restore_allow_low_target_sdk" -> Icons.Filled.InstallMobile
     "local_parallel_apps","schedule-charge" -> Icons.Filled.Bolt
     "Background_apps_ignore","schedule-defer" -> Icons.Filled.PauseCircle
+    "skip_playing_audio" -> Icons.Filled.MusicNote
     "glass-content" -> Icons.Filled.Layers
     "glass-light" -> Icons.Filled.LightMode
     "smb_url","webdav_url" -> Icons.Filled.Link
@@ -299,6 +319,7 @@ private fun materialSettingIcon(key:String):ImageVector?=when(key){
     "brand" -> Icons.Filled.Store
     "model" -> Icons.Filled.Smartphone
     "processor" -> Icons.Filled.Memory
+    "cpu-affinity" -> Icons.Filled.Speed
     "memory" -> materialRamIcon
     "storage","storage-namespace" -> Icons.Filled.Storage
     "android" -> Icons.Filled.Android
@@ -339,6 +360,7 @@ private fun miuixSettingIcon(key:String):ImageVector?=when(key){
     "log-level" -> supplementalMiuixIcon("Tune")
     "log-export" -> MiuixIcons.UploadCloud
     "daemon" -> supplementalMiuixIcon("Memory")
+    "components" -> supplementalMiuixIcon("Cube")
     "low_battery_mode" -> supplementalMiuixIcon("BatteryAlert")
     "pc_auto_shutdown" -> supplementalMiuixIcon("PowerSettingsNew")
     "notification_enable" -> supplementalMiuixIcon("Notifications")
@@ -371,6 +393,7 @@ private fun miuixSettingIcon(key:String):ImageVector?=when(key){
     "backup_calllogs" -> MiuixIcons.Phone
     "backup_messages" -> MiuixIcons.Messages
     "Background_apps_ignore","schedule-defer" -> supplementalMiuixIcon("PauseCircle")
+    "skip_playing_audio" -> supplementalMiuixIcon("VolumeUp")
     "remote_type" -> MiuixIcons.CloudFill
     "smb_url" -> MiuixIcons.Link
     "smb_remote_user" -> MiuixIcons.Contacts
@@ -398,6 +421,9 @@ private fun miuixSettingIcon(key:String):ImageVector?=when(key){
     "appearance" -> supplementalMiuixIcon("Contrast")
     "material-palette" -> supplementalMiuixIcon("Palette")
     "material-spec" -> supplementalMiuixIcon("ColorLens")
+    "seed-color" -> supplementalMiuixIcon("ColorLens")
+    "amoled" -> supplementalMiuixIcon("Bedtime")
+    "contrast-level" -> supplementalMiuixIcon("Contrast")
     "scale" -> supplementalMiuixIcon("FormatSize")
     "font-adaptive" -> supplementalMiuixIcon("TextFields")
     "glass-blur" -> supplementalMiuixIcon("BlurOn")
@@ -418,6 +444,7 @@ private fun miuixSettingIcon(key:String):ImageVector?=when(key){
     "brand" -> MiuixIcons.Store
     "model" -> supplementalMiuixIcon("Smartphone")
     "processor" -> supplementalMiuixIcon("Memory")
+    "cpu-affinity" -> supplementalMiuixIcon("DeveloperBoard")
     "memory" -> supplementalMiuixIcon("Ram")
     "storage","storage-namespace" -> supplementalMiuixIcon("Storage")
     "android" -> supplementalMiuixIcon("Android")
@@ -502,6 +529,8 @@ private fun supplementalMiuixIcon(name:String):ImageVector = supplementalIcons.g
         "BlurLinear" -> "M4 6 H4.01 M8 6 H8.01 M12 6 H12.01 M4 12 H4.01 M8 12 H8.01 M12 12 H12.01 M4 18 H4.01 M8 18 H8.01 M12 18 H12.01 M16 5 V19 M20 5 V19"
         "FloatingPill" -> "M3 5 H21 V19 H3 Z M11 11 H18 Q19.5 11 19.5 12.5 V15.5 Q19.5 17 18 17 H11 Q9.5 17 9.5 15.5 V12.5 Q9.5 11 11 11 Z"
         "LivePulse" -> "M3 12 H7 L10 5 L14 19 L17 12 H21"
+        "Cube" -> "M12 2 L20 6.5 V17.5 L12 22 L4 17.5 V6.5 Z M4 6.5 L12 11 L20 6.5 M12 11 V22"
+        "VolumeUp" -> "M11 5 L6 9 H2 V15 H6 L11 19 Z M15.5 8.5 A5 5 0 0 1 15.5 15.5 M18.5 5.5 A9 9 0 0 1 18.5 18.5"
         else->error("Unknown supplemental icon: $name")
     }
     ImageVector.Builder("SpeedBackup.Miuix.$name",24.dp,24.dp,24f,24f).apply{
@@ -522,12 +551,12 @@ private fun supplementalMiuixIcon(name:String):ImageVector = supplementalIcons.g
         "action-media","action-zip","storage-namespace","mount_point",
         "Compression_method","Zstd_threads","Zstd_level","Zstd_small_max_bytes","Zstd_small_threads","Zstd_size_hint",
         "Backup_suffix","busybox-path","script-path","runtime","uptime","low_battery_mode","notification_enable","local_parallel_apps" -> 2
-        "processor","kernel","theme","appearance","wallpaper","monet","material-palette","material-spec",
+        "processor","cpu-affinity","kernel","theme","appearance","wallpaper","monet","material-palette","material-spec","seed-color","amoled","contrast-level",
         "preset","rgb_a","rgb_b","rgb_c","glass-blur","glass-blur-strength","glass-adaptive",
         "remote_upload_per_app","selinux","reset","scale","font-adaptive","busybox-version","source","licenses","schedule-defer" -> 3
-        "memory","glass-transparency","glass-refraction","glass-light","glass-content","monitor-transparency","task-overlay",
+        "memory","components","glass-transparency","glass-refraction","glass-light","glass-content","monitor-transparency","task-overlay",
         "action-wifi","backup_wifi","discovery","remote_stream","script-version",
-        "setDisplayPowerMode","display_control_mode","Background_apps_ignore","sleep","log-source","log-session","log-level","schedule","schedule-live" -> 4
+        "setDisplayPowerMode","display_control_mode","Background_apps_ignore","skip_playing_audio","sleep","log-source","log-session","log-level","schedule","schedule-live" -> 4
         "pc_auto_shutdown","blacklist","blacklist_mode","logs","credits" -> 5
         else -> 0
     }

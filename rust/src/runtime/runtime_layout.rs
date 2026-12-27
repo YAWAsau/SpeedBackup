@@ -286,7 +286,7 @@ fn collect() -> io::Result<()> {
             debug,
             0,
         ) {
-            eprintln!("RUNTIME_LAYOUT defer path={old} reason={e}");
+            log::warn!("RUNTIME_LAYOUT defer path={old} reason={e}");
         }
     }
     let oldtmp = Path::new(speedbackup_native_rs::host_path!("/.speedbackup_tmp"));
@@ -336,7 +336,7 @@ pub(crate) fn on_start() {
         return;
     }
     if let Err(e) = collect() {
-        eprintln!("RUNTIME_LAYOUT defer reason={e}");
+        log::warn!("RUNTIME_LAYOUT defer reason={e}");
     }
 }
 

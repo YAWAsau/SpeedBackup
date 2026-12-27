@@ -143,7 +143,11 @@ public final class InstallVerification {
             }
             if (op.equals("get") || op.equals("set")) {
                 if (resolver == null || resolverUser != user) {
-                    resolver = new FakeContext(HiddenApiHelper.getContext(), true, user, false).getContentResolver();
+                    // Acquire the singleton settings authority in the caller context.
+                    // XSpace may not publish that authority in the profile itself.
+                    // The target of every GET, PUT and readback is explicitly _user
+                    // below. Never retry a failed write against another user.
+                    resolver = new FakeContext(HiddenApiHelper.getContext(), true).getContentResolver();
                     resolverUser = user;
                 }
                 Bundle extras = new Bundle();

@@ -6,11 +6,6 @@ git = "https://github.com/BurntSushi/memchr"
 rev = "9a179612d1a534ccd33546b9b21b44cc4ab3dfa6"
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/bluss/scopeguard?rev=bb988222848d39b0b9037b29da3a3a1eb05ebf4b"]
-git = "https://github.com/bluss/scopeguard"
-rev = "bb988222848d39b0b9037b29da3a3a1eb05ebf4b"
-replace-with = "vendored-sources"
-
 [source."git+https://github.com/dtolnay/itoa?rev=9339ca99a43c550b5ee36e2afe524d1c90413461"]
 git = "https://github.com/dtolnay/itoa"
 rev = "9339ca99a43c550b5ee36e2afe524d1c90413461"
@@ -41,9 +36,9 @@ git = "https://github.com/dtolnay/zmij"
 rev = "35355256734db2c69a19aba4cae98c7fd8e14adf"
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/keepsimple1/mdns-sd?rev=bf4b7b584df06098d8dcffabbe666ed1745b1357"]
+[source."git+https://github.com/keepsimple1/mdns-sd?rev=3edd1348bdb5a55338294affefe9f2cca25c7b77"]
 git = "https://github.com/keepsimple1/mdns-sd"
-rev = "bf4b7b584df06098d8dcffabbe666ed1745b1357"
+rev = "3edd1348bdb5a55338294affefe9f2cca25c7b77"
 replace-with = "vendored-sources"
 
 [source."git+https://github.com/messense/if-addrs?rev=268d48cb912c9bf62ed7f7cb9e7a91af57dc5c73"]
@@ -89,11 +84,6 @@ replace-with = "vendored-sources"
 [source."git+https://github.com/tokio-rs/mio?rev=b6b7167781c1e6627d68896793782ed19d4064fe"]
 git = "https://github.com/tokio-rs/mio"
 rev = "b6b7167781c1e6627d68896793782ed19d4064fe"
-replace-with = "vendored-sources"
-
-[source."git+https://github.com/zesterer/flume?rev=aa0e9dc3ee0134799fb2ad4b5ca60a34d2660359"]
-git = "https://github.com/zesterer/flume"
-rev = "aa0e9dc3ee0134799fb2ad4b5ca60a34d2660359"
 replace-with = "vendored-sources"
 
 [source.vendored-sources]

@@ -185,6 +185,25 @@ pub(crate) fn webdav_last_fail_summary(log_path: &Path, rel: &str) -> io::Result
     Ok(Some(out))
 }
 
+// A valid prefix cannot establish coverage: a later row can still be
+// truncated or unreadable. The first-row and last-row consumers must agree.
+fn cached_state_packages(input: impl BufRead) -> Option<HashSet<String>> {
+    let mut seen = HashSet::new();
+    for raw in input.lines() {
+        let line = raw.ok()?;
+        let (pkg, body) = line.split_once('\t')?;
+        // tsv_kv_get reads column two only. JSON whitespace must not split it.
+        if body.contains('\t')
+            || !is_inventory_pkg_name(pkg)
+            || !super::profile::cached_snapshot_matches(body, pkg)
+            || !seen.insert(pkg.to_owned())
+        {
+            return None;
+        }
+    }
+    Some(seen)
+}
+
 /// Deduplicate & sort target packages (from args or stdin `txt` second column),
 /// write `<pkgs_out>`, compute exact line count + body bytes, and check whether
 /// `<pkg_appstate>` already covers every package.
@@ -234,24 +253,15 @@ pub(crate) fn appstate_prescan_prep(
 
     let mut cache_hit = 0u8;
     let mut first_missing = "-".to_owned();
-    if let Ok(meta) = fs::metadata(pkg_appstate) {
-        if meta.is_file() && meta.len() > 0 {
-            if let Ok(f) = File::open(pkg_appstate) {
-                let mut seen: HashSet<String> = HashSet::new();
-                for raw in BufReader::new(f).lines() {
-                    if let Ok(line) = raw {
-                        if let Some(first) = line.split_whitespace().next() {
-                            if !first.is_empty() {
-                                seen.insert(first.to_owned());
-                            }
-                        }
-                    }
-                }
-                match pkgs.iter().find(|p| !seen.contains(p.as_str())) {
-                    None => cache_hit = 1,
-                    Some(miss) => first_missing = miss.clone(),
-                }
-            }
+    if let Some(seen) = fs::metadata(pkg_appstate)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() > 0)
+        .and_then(|_| File::open(pkg_appstate).ok())
+        .and_then(|file| cached_state_packages(BufReader::new(file)))
+    {
+        match pkgs.iter().find(|p| !seen.contains(p.as_str())) {
+            None => cache_hit = 1,
+            Some(miss) => first_missing = miss.clone(),
         }
     }
 
@@ -427,15 +437,15 @@ pub(crate) fn extract_restore_pkg_from_line(raw: &str) -> Option<&str> {
     }
 }
 
-/// Extract sorted unique package names from a restore list file (or `-` for stdin)
-/// into `<out>`, returning the count of unique packages.
-
-/// Count `(ok, missing, total)` rows from a restore package facts TSV file.
-
-/// Return true if any line in TSV `<file>` has 1-based tab-separated column `col` equal to `needle`.
-
-/// Count lines containing at least one non-whitespace character (matching `awk 'NF{n++} END{print n+0}'`).
-/// Supports `-` to read from stdin.
+/// Count lines with at least one whitespace-delimited field.
+///
+/// A path of `-` reads from standard input. File and stream input
+/// follow the same rules.
+///
+/// Blank lines do not count. A line starting with a comment marker
+/// still counts as a nonempty line. Use `count_noncomment` to skip it.
+///
+/// A read error fails the operation even after earlier lines were counted.
 fn count_nonempty(file: &Path) -> io::Result<usize> {
     let mut count = 0usize;
     if file == Path::new("-") {
@@ -458,15 +468,15 @@ fn count_nonempty(file: &Path) -> io::Result<usize> {
     Ok(count)
 }
 
-/// Filter parsed SMB ls TSV entries (`flags\tsize\tname`):
-/// - `dirs`: directory names excluding `.` and `..`
-/// - `top`: depth-1 entries formatted as `D <name>` or `N <name>` (excluding paths containing `/`)
-
-/// Write all lines from TSV `<src>` whose 1-based column `col` does NOT equal `exclude` into `<dst>`.
-/// Buffer filtered output before opening `<dst>` so `src == dst` never truncates unread input.
-
-/// Parse `PROCESS_OBSERVER_BATCH_START_ITEM` records (delimited by `\n` or `|`) from `<raw_out>`,
-/// write TSV rows to `<state_out>`, and return the number of emitted rows.
+/// Write batch-start records to the observer state TSV.
+///
+/// Newlines and vertical bars delimit records in `raw_out`. Only
+/// `PROCESS_OBSERVER_BATCH_START_ITEM` records that supply both a token
+/// and a package produce rows.
+///
+/// Backup and restore have different scope and session fields.
+/// The `restore_action` format also carries the action and its reason.
+/// Return the number of rows after flushing `state_out`.
 pub(crate) fn observer_parse_batch_start(
     raw_out: &Path,
     state_out: &Path,
@@ -556,9 +566,9 @@ fn is_valid_pkg_name(s: &str) -> bool {
     count >= 2
 }
 
-/// Count TSV rows whose 1-based column `col` matches `[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+`.
-
-/// Remove lines from `<applist_in>` whose 2nd whitespace-delimited field appears as the 1st field of `<drop_pkgs>`.
+/// Drop rows whose second field matches a package in the first column of `drop_pkgs`.
+/// Fields are separated by whitespace. Keep rows without a second field.
+/// Read the retained lines before opening `applist_out` so it may alias the input.
 pub(crate) fn filter_applist_drop(
     drop_pkgs: &Path,
     applist_in: &Path,
@@ -742,9 +752,9 @@ pub(crate) fn restore_compare_scope_ok(
     Ok((0, summary))
 }
 
-/// Extract sorted unique child relative paths under `prefix` (if non-empty, strips `<prefix>/`).
-/// When `depth1_only` is true, keeps only direct children containing no `/`.
-
+/// Require an ASCII letter at the start of a package name.
+///
+/// The full name must also pass `is_valid_pkg_name`.
 pub(crate) fn is_alpha_pkg_name(s: &str) -> bool {
     let Some(first) = s.bytes().next() else {
         return false;
@@ -1063,12 +1073,11 @@ pub(crate) fn restore_compare_dedupe_pkgs(cmp_path: &Path, out_path: &Path) -> i
 
 /// Build `.installed_pkgs`, `.pkg_uid`, and `.pkg_ver` maps from a restore facts TSV in one pass.
 pub(crate) fn restore_facts_build_maps(
-    facts_path: &Path,
+    raw: &str,
     installed_out: &Path,
     uid_out: &Path,
     ver_out: &Path,
 ) -> io::Result<()> {
-    let raw = fs::read_to_string(facts_path)?;
     let mut installed: BTreeSet<String> = BTreeSet::new();
     let mut uids: BTreeSet<String> = BTreeSet::new();
     let mut vers: BTreeSet<String> = BTreeSet::new();
@@ -1175,11 +1184,11 @@ pub(crate) fn webdav_verify_parse(out_path: &Path, bad_out: &Path) -> io::Result
     ))
 }
 
-/// Split a tagged `snapshot-reduce` mux stream into `states_out` and `errors_out` in one pass,
-/// returning `"workers\telapsed\tpolicy\torder"` from the `SUMMARY` row.
-
-/// Select complete compare rows by exact stream folder name. Never infer a wider set.
-/// Returns `Ok(count)` on success or `Err(42)` on invalid/missing/ambiguous selection.
+/// Select complete comparison rows by exact stream folder name.
+///
+/// Reject empty or ambiguous selections and repeated folders or packages.
+/// Return the selected row count after flushing the header and rows.
+/// Invalid data returns `Err(42)`. File I/O errors return `Err(1)`.
 pub(crate) fn restore_select_compare(
     cmp_path: &Path,
     out_path: &Path,
@@ -1540,20 +1549,18 @@ pub(crate) fn inventory_text(
     Ok(())
 }
 
-/// Join `.local_selected_apps.tsv` + `.local_fast_skip_ok` against stdin `txt`, splitting into
-/// `keep_out`, `skip_out`, and `skip2_out` (`safe\tpkg`). Returns `(skip_count, keep_count)`.
-pub(crate) fn local_fast_skip_collapse(
-    selected_tsv: &Path,
-    fast_ok_path: &Path,
-    txt_input: &str,
-    keep_out: &Path,
-    skip_out: &Path,
-    skip2_out: &Path,
-) -> io::Result<(usize, usize)> {
+/// Keep request ordering and duplicate rows until the event and done sinks deduplicate.
+#[derive(Debug,PartialEq)]
+pub(crate) struct Collapse {
+    pub(crate) kept:String,
+    pub(crate) remaining:usize,
+    pub(crate) skipped:Vec<(String,String)>,
+}
+pub(crate) fn local_fast_skip_collapse(selected_tsv:&Path,fast_ok_path:&Path,txt_input:&str)->io::Result<Collapse>{
+    Ok(collapse(&fs::read_to_string(selected_tsv)?,&fs::read_to_string(fast_ok_path)?,txt_input))
+}
+fn collapse(sel_raw:&str,fast_raw:&str,txt_input:&str)->Collapse{
     use std::collections::HashMap;
-    let sel_raw = fs::read_to_string(selected_tsv)?;
-    let fast_raw = fs::read_to_string(fast_ok_path)?;
-
     let mut safe_map: HashMap<&str, &str> = HashMap::new();
     for line in sel_raw.lines() {
         let mut cols = line.split('\t');
@@ -1565,57 +1572,29 @@ pub(crate) fn local_fast_skip_collapse(
     }
     let fast_set: HashSet<&str> = fast_raw.lines().filter(|l| !l.is_empty()).collect();
 
-    let mut keep_w = BufWriter::new(File::create(keep_out)?);
-    let mut skip_w = BufWriter::new(File::create(skip_out)?);
-    let mut skip2_w = BufWriter::new(File::create(skip2_out)?);
-    let mut skip_count = 0usize;
-    let mut keep_count = 0usize;
-
-    for line in txt_input.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('#') || line.starts_with('＃') {
-            writeln!(keep_w, "{line}")?;
-            if !line.trim().is_empty() {
-                keep_count += 1;
-            }
-            continue;
-        }
-        let Some(sp) = line.find(' ') else {
-            writeln!(keep_w, "{line}")?;
-            if !line.trim().is_empty() {
-                keep_count += 1;
-            }
-            continue;
-        };
-        if sp == 0 {
-            writeln!(keep_w, "{line}")?;
-            if !line.trim().is_empty() {
-                keep_count += 1;
-            }
-            continue;
-        }
-        let rest = &line[sp + 1..];
-        let pkg = rest.split_once(' ').map(|(p, _)| p).unwrap_or(rest);
-        if let Some(&safe) = (!pkg.is_empty()).then(|| safe_map.get(pkg)).flatten() {
-            if fast_set.contains(safe) {
-                writeln!(skip_w, "{line}")?;
-                writeln!(skip2_w, "{safe}\t{pkg}")?;
-                skip_count += 1;
-                continue;
+    let mut plan=Collapse { kept:String::new(),remaining:0,skipped:Vec::new() };
+    for line in txt_input.lines().filter(|v| !v.is_empty()){
+        if !line.starts_with(['#','＃',' ']) {
+            if let Some((_,rest))=line.split_once(' '){
+                let pkg=rest.split(' ').next().unwrap_or_default();
+                if let Some(&safe)=safe_map.get(pkg).filter(|v|fast_set.contains(**v)){
+                    plan.skipped.push((safe.to_owned(),pkg.to_owned()));
+                    continue;
+                }
             }
         }
-        writeln!(keep_w, "{line}")?;
-        if !line.trim().is_empty() {
-            keep_count += 1;
-        }
+        plan.kept.push_str(line);
+        plan.kept.push('\n');
+        plan.remaining+=usize::from(!line.trim().is_empty());
     }
-
-    keep_w.flush()?;
-    skip_w.flush()?;
-    skip2_w.flush()?;
-    Ok((skip_count, keep_count))
+    plan
+}
+#[test]
+fn collapse_rows_match_legacy(){
+    let plan=collapse("A\tone\t0\nB\ttwo\t1\n","A\n","a one extra\nb two\n# one\n＃ one\n one\nsolo\n\na one\n");
+    assert_eq!(plan.kept,"b two\n# one\n＃ one\n one\nsolo\n");
+    assert_eq!(plan.remaining,5);
+    assert_eq!(plan.skipped,vec![("A".into(),"one".into());2]);
 }
 
 fn clean_raw_rel_path(x: &str) -> String {
@@ -1680,9 +1659,9 @@ pub(crate) fn restore_raw_payload_size(raw_path: &Path, rel: &str) -> io::Result
     Ok(None)
 }
 
-/// Extract valid `@telephony:messages` / `@telephony:calls` lines into `selected_out` and write
-/// remaining lines to `filtered_out`. Returns `Err(2)` on malformed `@telephony:` lines.
-
+/// Separate the unique telephony kinds from the remaining lines.
+/// Keep messages and calls in first-seen order and preserve other lines as text.
+/// Reject malformed `@telephony:` directives with `Err(2)`.
 pub(crate) fn communication_rows(raw: &str) -> Result<(Vec<&str>, String), i32> {
     let mut bad = false;
     let mut seen: HashSet<&str> = HashSet::new();
@@ -1723,11 +1702,11 @@ pub(crate) fn communication_rows(raw: &str) -> Result<(Vec<&str>, String), i32> 
     Ok((selected, body))
 }
 
-/// Find the filesystem type of the longest-prefix mountpoint for `target` in `/proc/self/mountinfo`.
-
-/// Arbitrary-precision sum of ASCII unsigned integer lines (`^[0-9]+$`).
-
-/// Find the filesystem type of the strictly longest-prefix mountpoint for `target` in `/proc/mounts`.
+/// Find the filesystem type for `target` in a mounts file.
+///
+/// Match complete path components. The longest matching mount point wins.
+/// For equal lengths, use the last matching entry.
+/// Return `None` if no mount point matches.
 pub(crate) fn mounts_fs_type(mounts_path: &Path, target: &str) -> io::Result<Option<String>> {
     let raw = fs::read_to_string(mounts_path)?;
     let mut best_len: isize = -1;
@@ -2164,7 +2143,7 @@ pub(crate) fn df_parse(mode: &str, input: &str) -> io::Result<Option<String>> {
                         && is_df_metric_token(cols[i + 2])
                     {
                         return Ok(Some(format!(
-                            "總共:{}已用:{}剩餘:{}使用率:{}",
+                            "總共:{} 已用:{} 剩餘:{} 使用率:{}",
                             cols[i],
                             cols[i + 1],
                             cols[i + 2],
@@ -2352,8 +2331,8 @@ pub(crate) fn remote_bench_report(bytes: f64, up_ms: f64, down_ms: f64) -> Strin
     )
 }
 
-/// Given `ps -e -o pid=,ppid=` output, return all descendant PIDs of `root`.
-
+/// Check the dotted package syntax used by the lookup index.
+/// The first byte must be an ASCII letter or underscore.
 fn is_lookup_index_pkg(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
@@ -2504,36 +2483,66 @@ pub(crate) fn is_wifi_directive_line(line: &str) -> bool {
     rest_trim.is_empty() || rest_trim.starts_with('#') || rest_trim.starts_with('＃')
 }
 
-/// Finalize local/remote fast-skip presize stats, markers, and debug copies in one Rust call.
-/// Args: `[scope, stats, manifest, tiny, diag, native_out, facts_ok, firstfull_marker, summary,
-///        debug_dir, exists, archives, engine, schema, plan_source, extra_csv]`
-/// where `extra_csv` is `"remote_firstfull,facts_reuse,input_prep_ms,rust_invoke_ms"`.
-pub(crate) fn presize_plan_finalize(args: &[String]) -> io::Result<Vec<String>> {
-    use std::collections::HashMap;
-    if args.len() < 16 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "need 16 args"));
+fn save_presize_output(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let tmp = path.with_extension(format!("log.{}.part", std::process::id()));
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
+        .open(&tmp)?;
+    let result = (|| {
+        let m = f.metadata()?;
+        if !m.is_file() || m.uid() != 0 || m.nlink() != 1 || m.mode() & 0o7777 != 0o600 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        f.write_all(data)?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
+}
+#[test]
+fn presize_output_equivalent() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("presize-{}.log",std::process::id()));
+    let data = b"OK\trows=42\n";
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(save_presize_output(&path, data).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!path.exists());
+        return Ok(());
     }
-    let scope = args[0].as_str(); // "local" or "remote"
-    let stats_p = Path::new(&args[1]);
-    let manifest_p = Path::new(&args[2]);
-    let tiny_p = Path::new(&args[3]);
-    let diag_p = Path::new(&args[4]);
-    let native_out_p = Path::new(&args[5]);
-    let facts_ok_p = Path::new(&args[6]);
-    let firstfull_marker_p = Path::new(&args[7]);
-    let summary_p = Path::new(&args[8]);
-    let debug_dir = args[9].as_str();
-    let exists_s = args[10].as_str();
-    let archives_s = args[11].as_str();
-    let engine = args[12].as_str();
-    let schema = args[13].as_str();
-    let plan_source = args[14].as_str();
-    let extra: Vec<&str> = args[15].split(',').collect();
-    let remote_firstfull = extra.first().copied() == Some("1");
-    let facts_reuse = extra.get(1).copied().unwrap_or("ready");
-    let input_prep_ms = extra.get(2).copied().unwrap_or("0");
-    let rust_invoke_ms = extra.get(3).copied().unwrap_or("0");
+    save_presize_output(&path, data)?;
+    assert_eq!(fs::read(&path)?, data);
+    fs::remove_file(path)
+}
 
+pub(crate) struct PresizeReport<'a> {
+    pub scope: &'a str,
+    pub stats_p: &'a Path,
+    pub manifest_p: &'a Path,
+    pub tiny_p: &'a Path,
+    pub diag_p: &'a Path,
+    pub native_out: &'a [u8],
+    pub facts_ok_p: &'a Path,
+    pub firstfull_marker_p: &'a Path,
+    pub summary_p: &'a Path,
+    pub debug_dir: &'a str,
+    pub exists_s: &'a str,
+    pub archives_s: &'a str,
+    pub engine: &'a str,
+    pub schema: &'a str,
+    pub plan_source: &'a str,
+    pub remote_firstfull: bool,
+    pub input_prep_ms: u128,
+    pub rust_invoke_ms: u128,
+}
+pub(crate) fn presize_plan_finalize(report: PresizeReport<'_>) -> io::Result<Vec<String>> {
+    use std::collections::HashMap;
+    let PresizeReport {
+        scope, stats_p, manifest_p, tiny_p, diag_p,
+        native_out, facts_ok_p, firstfull_marker_p, summary_p, debug_dir,
+        exists_s, archives_s, engine, schema, plan_source,
+        remote_firstfull, input_prep_ms, rust_invoke_ms,
+    } = report;
+    let facts_reuse = if remote_firstfull { "disabled" } else { "ready" };
     let mut kv: HashMap<String, String> = HashMap::new();
     if let Ok(raw) = fs::read_to_string(stats_p) {
         for line in raw.lines() {
@@ -2637,8 +2646,12 @@ pub(crate) fn presize_plan_finalize(args: &[String]) -> io::Result<Vec<String>> 
         let ddir = Path::new(debug_dir);
         if ddir.is_dir() {
             let prefix = format!("{scope}_fastskip_presize");
+            if !native_out.is_empty() {
+                if let Err(e) = save_presize_output(&ddir.join(format!("{prefix}_stdout.log")), native_out) {
+                    log::warn!("presize diagnostic output unavailable: {:?}", e.kind());
+                }
+            }
             for (src, dst_name) in [
-                (native_out_p, format!("{prefix}_stdout.log")),
                 (diag_p, format!("{prefix}_diag.tsv")),
                 (tiny_p, format!("{prefix}_tiny.tsv")),
             ] {
@@ -2770,36 +2783,22 @@ pub(crate) fn webdav_contract_eval(f: &[String]) -> String {
 
 /// Finalize `speedscan dir-size-map` output: parse stats, validate row count, append tiny rows,
 /// sort/dedupe `.local_dir_exists.tsv`, copy root stats to debug dir, and emit debug log lines.
-/// Args: `[stats, map, exists, filter_tiny, root_stats, debug_dir, bin,
-///        rows, tiny_rows, two_phase, two_phase_source, manifest_meta_csv, requested_workers]`
-/// where `manifest_meta_csv` is `"manifest_source,manifest_elapsed_ms,primary_rows,aux_rows"`.
-pub(crate) fn dirsize_map_finalize(args: &[String]) -> io::Result<(i32, Vec<String>)> {
+pub(crate) struct DirsizeReport<'a> {
+    pub stats_p: &'a Path, pub map_p: &'a Path, pub exists_p: &'a Path,
+    pub tiny_p: &'a Path, pub root_stats_p: &'a Path, pub debug_dir: &'a str,
+    pub ss_bin: &'a str, pub rows: u64, pub tiny_rows: u64, pub two_phase: bool,
+    pub two_phase_source: &'a str, pub manifest_source: &'a str,
+    pub manifest_elapsed_ms: &'a str, pub manifest_primary: usize,
+    pub manifest_aux: usize, pub workers: &'a str,
+}
+pub(crate) fn dirsize_map_finalize(report: DirsizeReport<'_>) -> io::Result<(i32, Vec<String>)> {
     use std::collections::HashMap;
-    if args.len() < 13 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "need 13 args"));
-    }
-    let stats_p = Path::new(&args[0]);
-    let map_p = Path::new(&args[1]);
-    let exists_p = Path::new(&args[2]);
-    let tiny_p = Path::new(&args[3]);
-    let root_stats_p = Path::new(&args[4]);
-    let debug_dir = args[5].as_str();
-    let ss_bin = args[6].as_str();
-    let rows: u64 = args[7].parse().unwrap_or(0);
-    let tiny_rows: u64 = args[8].parse().unwrap_or(0);
-    let two_phase = args[9] == "1";
-    let two_phase_source = args[10].as_str();
-    let mmeta: Vec<&str> = args[11].split(',').collect();
-    let manifest_source = mmeta.first().copied().unwrap_or("unknown");
-    let manifest_elapsed_ms = mmeta.get(1).copied().unwrap_or("unknown");
-    let manifest_primary = mmeta.get(2).copied().unwrap_or("0");
-    let manifest_aux = mmeta.get(3).copied().unwrap_or("0");
-    let req_workers_default = if args[12].is_empty() {
-        "auto"
-    } else {
-        args[12].as_str()
-    };
-
+    let DirsizeReport {
+        stats_p, map_p, exists_p, tiny_p, root_stats_p, debug_dir, ss_bin, rows, tiny_rows,
+        two_phase, two_phase_source, manifest_source, manifest_elapsed_ms, manifest_primary,
+        manifest_aux, workers,
+    } = report;
+    let req_workers_default = if workers.is_empty() { "auto" } else { workers };
     let mut kv: HashMap<String, String> = HashMap::new();
     if let Ok(raw) = fs::read_to_string(stats_p) {
         for line in raw.lines() {
@@ -2824,6 +2823,7 @@ pub(crate) fn dirsize_map_finalize(args: &[String]) -> io::Result<(i32, Vec<Stri
     let schedule_policy = get_s("schedulePolicy", "unknown");
     let hint_rows = get_s("hintRows", "0");
     let hinted_roots = get_s("hintedRoots", "0");
+    let picker_reused = get_s("pickerReusedRoots","0");
     let files = get_s("files", "unknown");
     let target_checks = get_s("targetChecks", "unknown");
     let route_dir_lookups = get_s("routeDirLookups", "unknown");
@@ -2926,7 +2926,7 @@ pub(crate) fn dirsize_map_finalize(args: &[String]) -> io::Result<(i32, Vec<Stri
     let final_map_rows = map_rows + tiny_rows;
     let logical_rows = rows + tiny_rows;
     logs.push(format!(
-        "DIRSIZE_MAP_SPEEDSCAN_OK rows={final_map_rows} scanRows={map_rows} tinyRows={tiny_rows} logicalRows={logical_rows} manifestRows={rows} scanRoots={scan_roots} nestedCollapsed={nested_collapsed} workers={actual_workers} requestedWorkers={requested_workers} workerPolicy={worker_policy} workerBasis=scanRoots schedulePolicy={schedule_policy} hintRows={hint_rows} hintedRoots={hinted_roots} files={files} targetChecks={target_checks} routeDirLookups={route_dir_lookups} nestedTargetActivations={nested_activations} fileMetadataCalls={file_meta_calls} filePathBuildsAvoided={file_paths_avoided} legacyFallbackRoots={legacy_fallback_roots} planElapsedMs={plan_elapsed_ms} scanElapsedMs={elapsed_ms} outputElapsedMs={output_elapsed_ms} nativeTotalMs={native_total_ms} elapsedMs={elapsed_ms} manifestSource={manifest_source} manifestElapsedMs={manifest_elapsed_ms} manifestPrimaryRows={manifest_primary} manifestAuxiliaryRows={manifest_aux} twoPhase={} twoPhaseSource={two_phase_source} tinyMergeMs=0 rootStatsFile={} rootTop1={root_top1} rootTop2={root_top2} rootTop3={root_top3} bin={ss_bin}",
+        "DIRSIZE_MAP_SPEEDSCAN_OK rows={final_map_rows} pickerReusedRoots={picker_reused} scanRows={map_rows} tinyRows={tiny_rows} logicalRows={logical_rows} manifestRows={rows} scanRoots={scan_roots} nestedCollapsed={nested_collapsed} workers={actual_workers} requestedWorkers={requested_workers} workerPolicy={worker_policy} workerBasis=scanRoots schedulePolicy={schedule_policy} hintRows={hint_rows} hintedRoots={hinted_roots} files={files} targetChecks={target_checks} routeDirLookups={route_dir_lookups} nestedTargetActivations={nested_activations} fileMetadataCalls={file_meta_calls} filePathBuildsAvoided={file_paths_avoided} legacyFallbackRoots={legacy_fallback_roots} planElapsedMs={plan_elapsed_ms} scanElapsedMs={elapsed_ms} outputElapsedMs={output_elapsed_ms} nativeTotalMs={native_total_ms} elapsedMs={elapsed_ms} manifestSource={manifest_source} manifestElapsedMs={manifest_elapsed_ms} manifestPrimaryRows={manifest_primary} manifestAuxiliaryRows={manifest_aux} twoPhase={} twoPhaseSource={two_phase_source} tinyMergeMs=0 rootStatsFile={} rootTop1={root_top1} rootTop2={root_top2} rootTop3={root_top3} bin={ss_bin}",
         if two_phase { 1 } else { 0 },
         root_stats_p.display()
     ));

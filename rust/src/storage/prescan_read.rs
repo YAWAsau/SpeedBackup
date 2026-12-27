@@ -26,11 +26,14 @@ struct Budget {
 pub(super) struct Helpers {
     rx: Mutex<mpsc::Receiver<Job>>,
     spare: AtomicUsize,
+    idle_picker: AtomicUsize,
     extra: Mutex<Vec<std::thread::JoinHandle<()>>>,
     budget: Arc<Budget>,
 }
 #[derive(Clone)]
 pub(super) struct Queue {
+    // Per producer, never disable another root or cancel outstanding tickets.
+    read_ahead: bool,
     tx: mpsc::Sender<Job>,
     helpers: Arc<Helpers>,
     budget: Arc<Budget>,
@@ -47,10 +50,12 @@ pub(super) fn pool(spare: usize) -> (Queue, Arc<Helpers>) {
         rx: Mutex::new(rx),
         budget: budget.clone(),
         spare: spare.into(),
+        idle_picker: 0.into(),
         extra: Mutex::new(Vec::new()),
     });
     (
         Queue {
+            read_ahead: true,
             tx,
             budget,
             helpers: helpers.clone(),
@@ -137,15 +142,15 @@ impl Helpers {
         )
     }
 }
-struct Permit(Arc<Budget>);
+pub(super) struct Permit(Arc<Budget>);
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.pending.fetch_sub(1, Ordering::Release);
     }
 }
-struct Ticket<T>(mpsc::Receiver<T>, Permit);
+pub(super) struct Ticket<T>(mpsc::Receiver<T>, Permit);
 impl<T> Ticket<T> {
-    fn take(self) -> io::Result<T> {
+    pub(super) fn take(self) -> io::Result<T> {
         let Ticket(reply, _permit) = self;
         reply
             .recv()
@@ -153,9 +158,40 @@ impl<T> Ticket<T> {
     }
 }
 impl Queue {
-    fn reserve(&self) -> Option<Permit> {
+    pub(super) fn begin_root(&mut self, seed: &crate::cpu_affinity::Seed) {
+        self.read_ahead = seed.parallel_event();
+    }
+
+    #[cfg(test)]
+    pub(super) fn reader_count(&self) -> usize {
+        self.budget.helpers.load(Ordering::Acquire)
+    }
+    #[cfg(test)]
+    pub(super) fn reader_stats(&self) -> (usize, usize) {
+        self.helpers.counts()
+    }
+
+    // No new threads. Retire the sender before blocking so the last producer
+    // disconnects the channel even if every picker worker becomes idle.
+    pub(super) fn assist_picker(self) {
+        let helpers = self.helpers.clone();
+        drop(self);
+        let n = helpers.idle_picker.fetch_add(1, Ordering::AcqRel);
+        if n >= crate::cpu_affinity::PREFERRED_LANES - 1 {
+            return;
+        }
+        // Start at four lanes. Helpers can arrive out of order, and never
+        // retire while producers are alive, so only raise the shared limit.
+        if n >= 2 {
+            helpers.budget.helpers.fetch_max(n + 1, Ordering::AcqRel);
+        }
+        helpers.receive();
+    }
+
+    pub(super) fn reserve(&self) -> Option<Permit> {
         // Count unread replies too. A deep stack cannot accumulate an unbounded
         // number of sibling directory handles or metadata buffers.
+        if !self.read_ahead { return None; }
         self.helpers.grow();
         let limit = 2 * self.budget.helpers.load(Ordering::Acquire);
         if limit == 0 {
@@ -169,7 +205,7 @@ impl Queue {
             .ok()?;
         Some(Permit(self.budget.clone()))
     }
-    fn submit<T: Send + 'static>(
+    pub(super) fn submit<T: Send + 'static>(
         &self,
         permit: Permit,
         job: impl FnOnce() -> T + Send + 'static,
@@ -279,6 +315,7 @@ impl Directory {
         start: &mut usize,
         jobs: &mut VecDeque<(usize, Child)>,
         q: &Queue,
+        skip: impl Fn(&std::ffi::OsStr) -> bool,
     ) {
         while *start < rows.len()
             && (jobs.len() < q.budget.helpers.load(Ordering::Relaxed)
@@ -286,7 +323,7 @@ impl Directory {
         {
             let i = *start;
             if let Ok((name, meta)) = &rows[i] {
-                if meta.is_dir() {
+                if meta.is_dir() && !skip(name) {
                     let Some(permit) = q.reserve() else { break };
                     let dir = self.file.clone();
                     let name = name.clone();

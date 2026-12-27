@@ -338,7 +338,7 @@ pub(crate) fn smb_join_path(dir: &str, name: &str) -> String {
         format!("\\{d}\\{name}")
     }
 }
-fn fingerprint(p: &str, auth: bool) -> io::Result<String> {
+pub(crate) fn fingerprint(p: &str, auth: bool) -> io::Result<String> {
     if p == "-" && !auth {
         return Ok("none".into());
     }
@@ -759,20 +759,14 @@ fn execute(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let pids = std::env::var("SMBCLIENT_PIDS_DIR").unwrap_or_default();
+            let pids = crate::session_config::options().opt_smbclient_pids_dir().to_owned();
             if pids.is_empty()
-                || crate::eventwait::stream_state::run(&[
-                    "note".into(),
-                    pids,
-                    pid.clone(),
-                    "smbclient_publisher".into(),
-                    stamp.to_string(),
-                ]) != 0
+                || crate::eventwait::stream_state::register(std::path::Path::new(&pids), &pid, "smbclient_publisher", &stamp.to_string()).unwrap_or(1) != 0
             {
                 kill(&state);
                 return Ok(78);
             }
-            if let Some(base) = std::env::var_os("SPEEDBACKUP_RUN_TMPDIR").filter(|v| !v.is_empty())
+            if let Some(base) = crate::session_config::inputs().os_speedbackup_run_tmpdir().filter(|v| !v.is_empty())
             {
                 let _ = crate::speedscan::daemon_health::register_identity(
                     Path::new(&base),

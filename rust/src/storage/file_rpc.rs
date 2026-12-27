@@ -732,7 +732,7 @@ fn serve(socket: &Path, owner: i32, owner_start: &str) -> io::Result<()> {
         let mut record = match create() {
             Ok(file) => file,
             Err(e) => {
-                eprintln!("FILE_RPC_ACCEPT_FAILED {e}");
+                log::warn!("FILE_RPC_ACCEPT_FAILED {e}");
                 let reason: &[u8] = if e.kind() == io::ErrorKind::AlreadyExists {
                     b"duplicate request"
                 } else {
@@ -779,7 +779,7 @@ fn serve(socket: &Path, owner: i32, owner_start: &str) -> io::Result<()> {
             };
         // Never invite a replay after a mutation. Still return the live result.
         if let Err(e) = writeln!(record, "{state} {rc}").and_then(|_| record.sync_data()) {
-            eprintln!("FILE_RPC_RECEIPT_FAILED {e}");
+            log::warn!("FILE_RPC_RECEIPT_FAILED {e}");
         }
         let _ = send(&mut s, id, state, rc, &body);
     }
@@ -796,7 +796,7 @@ pub fn command(args: &[String]) -> i32 {
     if let Err(e) =
         super::speedscan::daemon_health::register_process("file_broker", std::process::id())
     {
-        eprintln!("FILE_RPC_HEALTH_FAILED {e}");
+        log::warn!("FILE_RPC_HEALTH_FAILED {e}");
         return 1;
     }
     match serve(Path::new(&args[0]), owner, &args[2]) {

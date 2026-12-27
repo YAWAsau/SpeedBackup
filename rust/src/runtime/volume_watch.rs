@@ -287,7 +287,7 @@ impl Monitor {
         }
     }
 }
-fn log(path: &str, offset: i64, text: &str) {
+fn display_event(level: log::Level, path: &str, offset: i64, text: &str) {
     if path.is_empty() || path == "/dev/null" {
         return;
     }
@@ -296,15 +296,10 @@ fn log(path: &str, offset: i64, text: &str) {
         .unwrap_or_default()
         .as_secs() as i64;
     let t = (t + offset).rem_euclid(86400);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let line = format!(
-            "[{:02}:{:02}:{:02}] {text}\n",
-            t / 3600,
-            t / 60 % 60,
-            t % 60
-        );
-        let _ = f.write_all(line.as_bytes());
-    }
+    crate::sblog::at(Path::new(path),true,||{
+        let line=format!("[{:02}:{:02}:{:02}] {text}",t/3600,t/60%60,t%60);
+        log::log!(level, "{line}");
+    });
 }
 
 fn dim_confirmed(mut input: impl Read) -> bool {
@@ -382,7 +377,7 @@ pub fn run(args: &[String]) -> i32 {
     let proxy = if mode != "2" {
         match guard::Proxy::open() {
             Ok(p) => {
-                log(
+                display_event(log::Level::Info,
                     main_log,
                     offset,
                     if requested {
@@ -394,7 +389,7 @@ pub fn run(args: &[String]) -> i32 {
                 Some(p)
             }
             Err(e) => {
-                log(
+                display_event(log::Level::Warn,
                     main_log,
                     offset,
                     &format!("POWER_KEY_GUARD fallback reason={e}"),
@@ -409,7 +404,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut monitor = match Monitor::open(path, proxy, power_toggle) {
         Ok(m) => m,
         Err(e) => {
-            log(
+            display_event(log::Level::Warn,
                 main_log,
                 offset,
                 &format!("DISPLAY_VOLUME_WATCH_SKIP error={e}"),
@@ -444,7 +439,7 @@ pub fn run(args: &[String]) -> i32 {
     {
         return 1;
     }
-    log(
+    display_event(log::Level::Info,
         main_log,
         offset,
         &format!(
@@ -477,7 +472,7 @@ pub fn run(args: &[String]) -> i32 {
         // EOF hands the single wake attempt to the owner, including its
         // bounded fallback. Exit first so the keypad grab is released.
         if event.is_err() || matches!(event, Ok(Some(Key::Unavailable))) {
-            log(main_log, offset, "DISPLAY_VOLUME_WATCH_STOP reason=input_unavailable");
+            display_event(log::Level::Error, main_log, offset, "DISPLAY_VOLUME_WATCH_STOP reason=input_unavailable");
             return 1;
         }
         let mut want_lit = true;
@@ -501,7 +496,7 @@ pub fn run(args: &[String]) -> i32 {
             Ok(Some(Key::Unavailable)) => ("screen_on", "input_unavailable", "2"),
             Ok(None) => break,
             Err(e) => {
-                log(
+                display_event(log::Level::Error,
                     main_log,
                     offset,
                     &format!("DISPLAY_VOLUME_WATCH_STOP error={e}"),
@@ -513,14 +508,14 @@ pub fn run(args: &[String]) -> i32 {
         let reply = crate::unixsock::root_daemon_client::display_toggle(value);
         let uncertain = matches!(&reply, Err(e) if e.kind() == io::ErrorKind::TimedOut);
         let rc = reply.unwrap_or_else(|e| {
-            log(
+            display_event(log::Level::Error,
                 main_log,
                 offset,
                 &format!("DISPLAY_DAEMON_ERROR kind={:?}", e.kind()),
             );
             1
         });
-        log(main_log, offset, &format!(
+        display_event(crate::sblog::optional(rc == 0), main_log, offset, &format!(
             "DISPLAY_VOLUME_EVENT action={action} input={button} displayRc={rc} backend=daemon elapsedUs={}",
             started.elapsed().as_micros()
         ));
@@ -533,7 +528,7 @@ pub fn run(args: &[String]) -> i32 {
             }) else {
                 return 1;
             };
-            log(main_log, offset, &format!("DISPLAY_TOGGLE_RECOVERED lit={lit} input={button}"));
+            display_event(log::Level::Warn, main_log, offset, &format!("DISPLAY_TOGGLE_RECOVERED lit={lit} input={button}"));
             lit
         } else {
             return 1;
@@ -544,7 +539,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         let _ = io::stdout().write_all(if lit { b"L\n" } else { b"D\n" });
     }
-    log(
+    display_event(log::Level::Info,
         main_log,
         offset,
         "DISPLAY_VOLUME_WATCH_STOP reason=state_removed",

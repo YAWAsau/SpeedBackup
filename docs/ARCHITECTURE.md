@@ -2,9 +2,17 @@
 
 [返回首頁](../README.md) · [使用指南](USER_GUIDE.md) · [設定參考](CONFIGURATION.md) · [常見問題](FAQ.md) · [架構說明](ARCHITECTURE.md)
 
+[繁體中文](../README.md) · [简体中文](../README.zh-CN.md) · [English](../README.en.md) · [Русский](../README.ru.md) · [Bahasa Indonesia](../README.id.md) · [Português (Brasil)](../README.pt-BR.md) · [Español](../README.es.md) · [日本語](../README.ja.md)
+
 ## 介面與後端語言
 
-介面與通知採用 Java 轉換，Rust 後端使用內建詞庫。兩者沿用 OpenCC 的 `s2twp` 和 `tw2sp` 設定，詞庫版本見 `third_party/opencc-phrases/upstream.json`。切換語言不需要改寫腳本，既有日誌、路徑、帳密及使用者設定值保留原文。建置時會檢查詞組索引及轉換測試資料。
+介面、通知及後端以 `i18n/` 八語系資料為準，建置前執行 `python -X utf8 ci/sync_i18n.py --generate` 和 `--check`。OpenCC 詞組處理中文轉換，並不負責其他語言。使用者資料、路徑與原始日誌保留原文。
+
+## 儲存位置與工作邊界
+
+`backup_location` 保存本地或遠端偏好。前景選擇 OTG 後，控制器使用本次工作階段的裝置識別重新核對掛載點、來源、檔案系統及掛載身分。備份、恢復、統計和管理使用同一目標。失聯後只在選單返回時重載原設定，資料工作不得轉寫。守護停止使用原工作專用 socket，不依賴磁碟仍然存在。
+
+中斷復原會核對工作擁有者、開機及目錄身分。停止標記須在操作鎖內成功清掃、重驗憑據及原標記後才可移除。最終回收還要通過租約與待復原紀錄核對。不能以目錄為空或程序消失推定已結案。
 
 ## 後端職責
 
@@ -43,7 +51,7 @@ WebDAV 回傳 401 或 SMB 明確認證拒絕時，前台操作會開啟帳號、
 | 事件等待與進程穩定檢查 | 使用 `eventwait` / `procwait` 輔助遠端串流等待、備份前穩定等待與恢復守護收尾 |
 | 遠端預掃 | 遠端備份前批量取得遠端列表與 metadata 狀態，降低主循環網路開銷 |
 | 遠端 metadata 健康檢查 | 遠端 `app_details_bundle.tar.zst` 缺失、損壞或內容不完整會明確提示，不靜默忽略 |
-| 遠端串流測速 | 依目前設定進行 SMB／WebDAV 5 GiB 上傳及下載，不在手機建立大型測速檔 |
+| 速度測試 | 本機儲存或 SMB／WebDAV，16–65536 MiB，可選方向。遠端測速不在手機建立整份測試檔 |
 | SMB 掃描 | 自動掃描區網 SMB 主機與 share，免手動找 IP |
 | WebDAV 相容 | 支援逐層建目錄、PUT/MOVE/STAT/GET 校驗、404 非致命判斷等 WebDAV 相容處理 |
 | 日誌與 debug 包 | 集中生成 speed_debug 診斷包，成功封存後保留最新 10 份（使用中封存檔暫不刪除）；本地入口旁不再建立 log 鏡像 |
@@ -216,7 +224,7 @@ schemaVersion=2
 - WebDAV 連線、相對路徑檢查與傳輸服務
 - SMB 主機與 share 掃描輔助
 - 通知批量更新
-- 權限 / AppOps / 特殊存取中文語意輸出
+- 權限 / AppOps / 特殊存取狀態與本地化輸出
 - 查詢預設桌面、輸入法、電話、簡訊、瀏覽器與助理
 - 查詢儲存空間與媒體路徑
 - 內建設備型號資料庫，release 內不再需要外置 `tools/Device_List`

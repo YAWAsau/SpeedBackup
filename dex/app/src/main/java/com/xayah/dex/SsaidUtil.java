@@ -23,6 +23,11 @@ import java.util.regex.Pattern;
 
 /** Internal SSAID storage adapter used only by the canonical AppState engine. */
 final class SsaidUtil {
+    private static final class Syntax {
+        static final java.util.regex.Pattern JOURNAL_FILE = java.util.regex.Pattern.compile("[0-9]{1,5}\\.json");
+        static final java.util.regex.Pattern TEMP_FILE = java.util.regex.Pattern.compile("\\.sb-ssaid-[0-9]{1,20}\\.tmp");
+    }
+
     private static final String SSAID_USER_KEY = "userkey";
     private static final String READBACK_SOURCE = "file-settingsstate-readback";
     private static final Pattern SSAID_16_HEX = Pattern.compile("^[0-9a-f]{16}$");
@@ -381,11 +386,11 @@ final class SsaidUtil {
     private static final Map<Integer, Watch> watches = new HashMap<>();
     private static HandlerThread watcherThread;
 
-    private static void event(int user, String detail) {
+    private static void event(DiagnosticLog.Level level, int user, String detail) {
         String msg = "SSAID_WATCH user=" + user + " pid=" + Process.myPid()
                 + " elapsedMs=" + android.os.SystemClock.elapsedRealtime() + " " + detail;
-        DiagnosticLog.write("ssaid_watch.log", msg);
-        android.util.Log.i("SpeedBackupSSAID", msg);
+        DiagnosticLog.write(level, "ssaid_watch.log", msg);
+        android.util.Log.println(level.priority, "SpeedBackupSSAID", msg);
     }
 
     private static final class Claim {
@@ -463,7 +468,7 @@ final class SsaidUtil {
                         return;
                     }
                 } catch (Exception | LinkageError failure) {
-                    event(user, "phase=error type=" + failure.getClass().getSimpleName());
+                    event(retries < 3 ? DiagnosticLog.Level.WARN : DiagnosticLog.Level.ERROR, user, "phase=error type=" + failure.getClass().getSimpleName());
                 } finally {
                     shutdownStateCache("watch-release");
                 }
@@ -472,7 +477,7 @@ final class SsaidUtil {
                     pausedStamp = stamp;
                     unconfirmed = true;
                     if (worker) queueNotice(0);
-                    event(user, "phase=unconfirmed retries=3 next=external_change");
+                    event(DiagnosticLog.Level.WARN, user, "phase=unconfirmed retries=3 next=external_change");
                 }
             }
         }
@@ -510,7 +515,7 @@ final class SsaidUtil {
             FileMetadata meta = FileMetadata.capture(file);
             if (!meta.statOk || meta.uid != SYSTEM_UID || meta.gid != SYSTEM_GID
                     || meta.unixModeOnly() != SSAID_FILE_MODE || !meta.contextOk) {
-                event(user, "phase=skip reason=metadata");
+                event(DiagnosticLog.Level.WARN, user, "phase=skip reason=metadata");
                 return false;
             }
             shutdownStateCache("watch-read");
@@ -520,7 +525,7 @@ final class SsaidUtil {
             synchronized (holder.lock) {
                 if (!userKey.equals(keyDigest(value(holder.state, SSAID_USER_KEY)))) {
                     if (!stable(file, stamp)) return false;
-                    event(user, "phase=retire reason=user_key_changed");
+                    event(DiagnosticLog.Level.INFO, user, "phase=retire reason=user_key_changed");
                     retire();
                     return true;
                 }
@@ -539,7 +544,7 @@ final class SsaidUtil {
                     boolean checkDefault = current != null && claim.expected.equals(claim.before);
                     // A new value from another restore is never ours to undo.
                     if (!checkDefault && current != null && !current.equals(claim.before)) {
-                        event(user, "phase=retire package=" + claim.pkg + " reason=unrelated_value");
+                        event(DiagnosticLog.Level.INFO, user, "phase=retire package=" + claim.pkg + " reason=unrelated_value");
                         it.remove();
                         continue;
                     }
@@ -552,28 +557,28 @@ final class SsaidUtil {
                         info = null;
                     }
                     if (!sameInstall(info, claim.pkg, uid, claim.installed)) {
-                        event(user, "phase=retire package=" + claim.pkg + " reason=install_changed");
+                        event(DiagnosticLog.Level.INFO, user, "phase=retire package=" + claim.pkg + " reason=install_changed");
                         it.remove();
                         continue;
                     }
                     if (checkDefault && !matchesAndroidDefault(info, value(holder.state, SSAID_USER_KEY), current)) {
-                        event(user, "phase=retire package=" + claim.pkg + " reason=unrelated_value");
+                        event(DiagnosticLog.Level.INFO, user, "phase=retire package=" + claim.pkg + " reason=unrelated_value");
                         it.remove();
                         continue;
                     }
-                    event(user, "phase=rollback package=" + claim.pkg + " uid=" + uid
+                    event(DiagnosticLog.Level.INFO, user, "phase=rollback package=" + claim.pkg + " uid=" + uid
                             + " reason=" + (current == null ? "missing" : checkDefault ? "android_default" : "previous_value"));
                     affected.add(claim.pkg);
                     patch.put(key, claim);
                     changed++;
                 }
                 if (!stable(file, stamp)) {
-                    event(user, "phase=retry reason=concurrent_change pending=" + changed);
+                    event(DiagnosticLog.Level.WARN, user, "phase=retry reason=concurrent_change pending=" + changed);
                     return false;
                 }
                 if (changed == 0) {
                     verified = stamp;
-                    event(user, "phase=verified tracked=" + claims.size() + " repaired=0");
+                    event(DiagnosticLog.Level.INFO, user, "phase=verified tracked=" + claims.size() + " repaired=0");
                     if (claims.isEmpty()) retire();
                     return true;
                 }
@@ -585,7 +590,7 @@ final class SsaidUtil {
                 // Discard the uncommitted local copy on conflict. Persisting a
                 // stale map here would erase the new writer's unrelated entries.
                 if (!stable(file, stamp)) {
-                    event(user, "phase=retry reason=concurrent_commit pending=" + changed);
+                    event(DiagnosticLog.Level.WARN, user, "phase=retry reason=concurrent_commit pending=" + changed);
                     return false;
                 }
                 snapshot = holder.state.valuesLocked();
@@ -604,12 +609,12 @@ final class SsaidUtil {
                                 Integer.parseInt(row.getKey()), c.installed)) return false;
                     }
                     if (!stable(file, stamp)) {
-                        event(user, "phase=retry reason=concurrent_publish pending=" + changed);
+                        event(DiagnosticLog.Level.WARN, user, "phase=retry reason=concurrent_publish pending=" + changed);
                         return false;
                     }
                     Os.rename(stage.getPath(), file.getPath());
                 } finally {
-                    if (stage.exists() && !stage.delete()) event(user, "phase=stage_cleanup_failed");
+                    if (stage.exists() && !stage.delete()) event(DiagnosticLog.Level.WARN, user, "phase=stage_cleanup_failed");
                 }
             }
             FileMetadata after = FileMetadata.capture(file);
@@ -621,14 +626,14 @@ final class SsaidUtil {
                     if (!row.getValue().expected.equals(value(disk.state, row.getKey().toString()))) return false;
                 }
                 if (!snapshot.equals(disk.state.valuesLocked())) {
-                    event(user, "phase=retry reason=readback_changed");
+                    event(DiagnosticLog.Level.WARN, user, "phase=retry reason=readback_changed");
                     return false;
                 }
                 if (!stable(file, disk.stamp)) return false;
                 verified = disk.stamp;
             }
             repaired = changed;
-            event(user, "phase=verified tracked=" + claims.size() + " repaired=" + changed
+            event(DiagnosticLog.Level.INFO, user, "phase=verified tracked=" + claims.size() + " repaired=" + changed
                     + " readback=disk ownerModeContext=ok");
             return true;
         }
@@ -695,7 +700,7 @@ final class SsaidUtil {
 
     static synchronized void stopWatches() {
         for (Watch watch : new java.util.ArrayList<>(watches.values())) {
-            event(watch.user, "phase=close tracked=" + watch.claims.size());
+            event(DiagnosticLog.Level.INFO, watch.user, "phase=close tracked=" + watch.claims.size());
             watch.retire();
         }
         if (watcherThread != null) watcherThread.quit();
@@ -782,7 +787,7 @@ final class SsaidUtil {
                 // Preserve the real rollback value and avoid rewriting the
                 // batch, restarting the worker or resetting its retry budget.
                 resumeWatches();
-                event(info.userId, "phase=retained uid=" + uid + " source=matched");
+                event(DiagnosticLog.Level.INFO, info.userId, "phase=retained uid=" + uid + " source=matched");
                 return;
             }
             before = previous.has("before") ? previous.getString("before") : expected;
@@ -791,12 +796,12 @@ final class SsaidUtil {
                 .put("before", before).put("expected", expected));
         publish(info.userId, data);
         resumeWatches();
-        event(info.userId, "phase=published uid=" + uid + " tracked=" + (data.length()-1)
+        event(DiagnosticLog.Level.INFO, info.userId, "phase=published uid=" + uid + " tracked=" + (data.length()-1)
                 + " source=" + (expected.equals(before) ? "matched" : "changed"));
     }
 
     private static String[] pending(File dir) {
-        String[] files = dir.list((parent, name) -> name.matches("[0-9]{1,5}\\.json"));
+        String[] files = dir.list((parent, name) -> Syntax.JOURNAL_FILE.matcher(name).matches());
         return files == null ? new String[0] : files;
     }
 
@@ -858,7 +863,7 @@ final class SsaidUtil {
             }
             initial = available ? launchWorker() : null;
         } catch (Exception e) {
-            event(-1, "phase=launch_error type=" + e.getClass().getSimpleName());
+            event(DiagnosticLog.Level.ERROR, -1, "phase=launch_error type=" + e.getClass().getSimpleName());
             return;
         }
         supervisor = new Thread(() -> {
@@ -877,10 +882,10 @@ final class SsaidUtil {
                     long start = android.os.SystemClock.elapsedRealtime();
                     int code = child.waitFor();
                     child = null;
-                    event(-1, "phase=worker_exit code=" + code);
+                    event(code == 0 ? DiagnosticLog.Level.INFO : DiagnosticLog.Level.ERROR, -1, "phase=worker_exit code=" + code);
                     if (android.os.SystemClock.elapsedRealtime() - start > 30000) failures = 0;
                     if (code != 0 && ++failures >= 3) {
-                        event(-1, "phase=unavailable reason=worker_start");
+                        event(DiagnosticLog.Level.ERROR, -1, "phase=unavailable reason=worker_start");
                         return;
                     }
                     if (code != 0) Thread.sleep(500L * failures);
@@ -890,7 +895,7 @@ final class SsaidUtil {
                     if (pending(dir).length > 0) resumeWatches();
                 }
             } catch (Exception | LinkageError e) {
-                event(-1, "phase=supervisor_error type=" + e.getClass().getSimpleName());
+                event(DiagnosticLog.Level.ERROR, -1, "phase=supervisor_error type=" + e.getClass().getSimpleName());
             } finally {
                 synchronized (SsaidUtil.class) {
                     if (supervisor == Thread.currentThread()) supervisor = null;
@@ -923,11 +928,20 @@ final class SsaidUtil {
     private static File notificationSettings;
 
     private static boolean notificationsEnabled() {
+        return settingMatches(notificationSettings, "notification_enable", "1", "1");
+    }
+
+    static boolean playbackSkipDisabled() {
+        File settings = new File(GuardLifecycle.hostFiles("/backup_settings.json"));
+        return settingMatches(settings, "skip_playing_audio", "0", "1");
+    }
+
+    private static boolean settingMatches(File file, String key, String expected, String fallback) {
         // The settings file is root-owned and may change after the UI exits.
         try {
             int flags = android.system.OsConstants.O_RDONLY | android.system.OsConstants.O_NOFOLLOW
                     | android.system.OsConstants.O_CLOEXEC | android.system.OsConstants.O_NONBLOCK;
-            java.io.FileDescriptor fd = Os.open(notificationSettings.getPath(), flags, 0);
+            java.io.FileDescriptor fd = Os.open(file.getPath(), flags, 0);
             try {
                 StructStat stat = Os.fstat(fd);
                 if (!android.system.OsConstants.S_ISREG(stat.st_mode)
@@ -939,12 +953,12 @@ final class SsaidUtil {
                     if (n <= 0) return false;
                     off += n;
                 }
-                return "1".equals(new org.json.JSONObject(
+                return expected.equals(new org.json.JSONObject(
                         new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
-                        .getJSONObject("settings").optString("notification_enable", "1"));
+                        .getJSONObject("settings").optString(key, fallback));
             } finally { Os.close(fd); }
         } catch (Exception error) {
-            event(-1, "phase=notification_settings_error type=" + error.getClass().getSimpleName());
+            event(DiagnosticLog.Level.WARN, -1, "phase=guard_settings_error key=" + key + " type=" + error.getClass().getSimpleName());
             return false;
         }
     }
@@ -985,10 +999,10 @@ final class SsaidUtil {
             if (!enabled) status = "disabled";
             notices.removeCallbacks(RESTORE_STATUS);
             if ("repaired".equals(status)) notices.postDelayed(RESTORE_STATUS, 12000);
-            event(-1, "phase=notification status=" + status + " tracked=" + count
+            event(unconfirmed ? DiagnosticLog.Level.WARN : DiagnosticLog.Level.INFO, -1, "phase=notification status=" + status + " tracked=" + count
                     + " repaired=" + repaired + " unconfirmed=" + unconfirmed);
         } catch (Exception | LinkageError failure) {
-            event(-1, "phase=notification_error type=" + failure.getClass().getSimpleName());
+            event(DiagnosticLog.Level.WARN, -1, "phase=notification_error type=" + failure.getClass().getSimpleName());
         }
     }
 
@@ -997,7 +1011,7 @@ final class SsaidUtil {
         notices.removeCallbacks(SEND_NOTICE);
         sendNotice(true);
         if (pending(boot).length == 0) {
-            event(-1, "phase=idle_exit");
+            event(DiagnosticLog.Level.INFO, -1, "phase=idle_exit");
             System.exit(0);
         }
     }
@@ -1007,7 +1021,7 @@ final class SsaidUtil {
     // SettingsProvider's own temporary files.
     private static void pruneStages(File parent) {
         if (parent == null) return;
-        File[] files = parent.listFiles((dir, name) -> name.matches("\\.sb-ssaid-[0-9]{1,20}\\.tmp"));
+        File[] files = parent.listFiles((dir, name) -> Syntax.TEMP_FILE.matcher(name).matches());
         if (files == null) return;
         for (File file : files) {
             try {
@@ -1047,11 +1061,11 @@ final class SsaidUtil {
                 watch.verified = null;
                 watch.retries = 0;
                 watch.schedule(350);
-                event(user, "phase=armed tracked=" + watch.claims.size());
+                event(DiagnosticLog.Level.INFO, user, "phase=armed tracked=" + watch.claims.size());
             }
             queueNotice(0);
         } catch (Exception | LinkageError e) {
-            event(-1, "phase=reload_error type=" + e.getClass().getSimpleName());
+            event(DiagnosticLog.Level.ERROR, -1, "phase=reload_error type=" + e.getClass().getSimpleName());
         }
     }
 
@@ -1092,14 +1106,14 @@ final class SsaidUtil {
                 };
                 settingsObserver.startWatching();
             } catch (RuntimeException ignored) {
-                event(-1, "phase=notification_settings_unavailable");
+                event(DiagnosticLog.Level.WARN, -1, "phase=notification_settings_unavailable");
             }
             inbox.startWatching();
-            event(-1, "phase=worker_ready");
+            event(DiagnosticLog.Level.INFO, -1, "phase=worker_ready");
             handler.post(task);
             android.os.Looper.loop();
         } catch (Exception | LinkageError e) {
-            event(-1, "phase=worker_error type=" + e.getClass().getSimpleName());
+            event(DiagnosticLog.Level.ERROR, -1, "phase=worker_error type=" + e.getClass().getSimpleName());
             System.exit(1);
         }
     }
@@ -1128,7 +1142,7 @@ final class SsaidUtil {
         try {
             remember(info, pm, userKey, before, expected, installed, shared);
         } catch (RuntimeException | LinkageError error) {
-            event(info.userId, "phase=unavailable type=" + error.getClass().getSimpleName());
+            event(DiagnosticLog.Level.ERROR, info.userId, "phase=unavailable type=" + error.getClass().getSimpleName());
         }
     }
 
@@ -1145,7 +1159,7 @@ final class SsaidUtil {
         if (info.uid % 100000 < 10000 || info.uid % 100000 > 19999
                 || info.uid / 100000 != info.userId || userKey == null || userKey.isEmpty()
                 || installed <= 0) {
-            event(info.userId, "phase=skip package=" + info.packageName + " reason=identity");
+            event(DiagnosticLog.Level.WARN, info.userId, "phase=skip package=" + info.packageName + " reason=identity");
             return;
         }
         before = rollbackBaseline(before, expected);
@@ -1155,7 +1169,7 @@ final class SsaidUtil {
                 saveClaim(info, userKey, before, expected, installed);
                 return;
             } catch (Exception e) {
-                event(info.userId, "phase=local_only type=" + e.getClass().getSimpleName());
+                event(DiagnosticLog.Level.WARN, info.userId, "phase=local_only type=" + e.getClass().getSimpleName());
             }
         }
         Watch watch = start(info.userId, userKey, pm);
@@ -1166,7 +1180,7 @@ final class SsaidUtil {
         watch.verified = null;
         watch.retries = 0;
         watch.schedule(350);
-        event(info.userId, "phase=armed package=" + info.packageName + " uid=" + info.uid
+        event(DiagnosticLog.Level.INFO, info.userId, "phase=armed package=" + info.packageName + " uid=" + info.uid
                 + " tracked=" + watch.claims.size());
     }
 
@@ -1176,7 +1190,7 @@ final class SsaidUtil {
         try {
             dir = directory();
         } catch (Exception e) {
-            event(userId, "phase=local_only type=" + e.getClass().getSimpleName());
+            event(DiagnosticLog.Level.WARN, userId, "phase=local_only type=" + e.getClass().getSimpleName());
             return writeLocked(userId, packageName, ssaid, pmHidden, uid, installed, false);
         }
         try (java.io.RandomAccessFile f = mutex(dir, "write");
@@ -1245,7 +1259,7 @@ final class SsaidUtil {
             } finally {
                 STATE_CACHE.remove(userId);
                 holder.thread.quit();
-                if (stage.exists() && !stage.delete()) event(userId, "phase=stage_cleanup_failed");
+                if (stage.exists() && !stage.delete()) event(DiagnosticLog.Level.WARN, userId, "phase=stage_cleanup_failed");
             }
         }
         if (!stable(file, published)) throw new IllegalStateException("SSAID generation changed");

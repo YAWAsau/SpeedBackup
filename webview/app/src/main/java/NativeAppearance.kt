@@ -8,10 +8,15 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.compositeOver
 
 internal class NativeAppearance(private val context:Context) {
-    private val defaults=linkedMapOf("style" to "miuix","material-palette" to "TonalSpot","material-spec" to "SPEC_2025","appearance" to "system","scale" to "100","monet" to "on","miuix-monet" to "off","glass-blur" to "on","glass-blur-strength" to "100","glass-light" to "100","glass-transparency" to "100","glass-refraction" to "100","glass-adaptive" to "off","glass-content" to "off","font-adaptive" to "off","language" to "auto","monitor-transparency" to "65")
+    private val defaults=linkedMapOf("style" to "miuix","material-palette" to "TonalSpot","material-spec" to "SPEC_2025","appearance" to "system","scale" to "100","monet" to "on","miuix-monet" to "off","seed-color" to "","amoled" to "off","contrast-level" to "default","glass-blur" to "on","glass-blur-strength" to "100","glass-light" to "100","glass-transparency" to "100","glass-refraction" to "100","glass-adaptive" to "off","glass-content" to "off","font-adaptive" to "off","language" to "auto","monitor-transparency" to "65")
     val values=LinkedHashMap(defaults)
     private val file=java.io.File(context.filesDir,".speedbackup/appearance/preferences.json")
     private val legacy=context.getSharedPreferences("native-appearance",Context.MODE_PRIVATE)
+    private val localExt=context.getSharedPreferences("native-appearance-ext",Context.MODE_PRIVATE)
+    private val extKeys=setOf("seed-color","amoled","contrast-level")
+    fun saveLocalExt(key:String,value:String){
+        if(key in extKeys)localExt.edit().putString(key,value).apply()
+    }
     fun legacyValues(importedOnly:Boolean):JSONObject {
         val result=JSONObject()
         val all=legacy.all
@@ -49,16 +54,30 @@ internal class NativeAppearance(private val context:Context) {
             "night"->"night"
             else->"system"
         }
+        values["amoled"]=if(values["amoled"]=="on")"on" else "off"
+        values["contrast-level"]=when(values["contrast-level"]){"medium"->"medium";"high"->"high";else->"default"}
+        values["seed-color"]=NativeMaterialColors.parseSeedColor(values["seed-color"])?.let{NativeMaterialColors.formatSeedColor(it)}?:""
     }
     fun loadLocal(){
         val data=if(file.isFile)runCatching{JSONObject(file.readText())}.getOrNull() else null
         val source=data?:legacyValues(false)
-        for((key,default) in defaults)values[key]=source.optString(key,default)
+        for((key,default) in defaults){
+            values[key]=if(key in extKeys && !source.has(key)) localExt.getString(key,default)?:default else source.optString(key,default)
+        }
         normalizeAppearance()
     }
     fun load(api:NativeApi){
         val preferences=try{JSONObject(api.get("preferences"))}catch(e:NativeApi.ApiFailure){if(e.status==400||e.status==404)null else throw e}
-        for((key,default) in defaults)values[key]=(preferences?.optString(key,null)?:if(key in setOf("monitor-transparency","font-adaptive","glass-content","material-palette","material-spec","miuix-monet"))default else api.get(key)).trim().substringBefore('\t').ifEmpty{default}
+        val optionalKeys=setOf("monitor-transparency","font-adaptive","glass-content","material-palette","material-spec","miuix-monet","seed-color","amoled","contrast-level")
+        for((key,default) in defaults){
+            val raw=when {
+                preferences!=null && preferences.has(key) -> preferences.optString(key,default)
+                key in extKeys -> localExt.getString(key,default)?:default
+                key in optionalKeys -> default
+                else -> api.get(key)
+            }
+            values[key]=raw.trim().substringBefore('\t').ifEmpty{default}
+        }
         normalizeAppearance()
         for(key in listOf("glass-blur-strength","glass-light","glass-transparency","glass-refraction"))values[key]=(values[key]?.toIntOrNull()?:100).coerceIn(0,100).toString()
     }
@@ -71,12 +90,20 @@ internal class NativeAppearance(private val context:Context) {
         val space=values["appearance"]=="space"
         val crimson=values["appearance"]=="crimson"
         // Animated backdrops use standard Miuix controls, independently of Material Monet.
-        val miuixDynamic=values["miuix-monet"]=="on"&&!night&&!space&&!crimson&&android.os.Build.VERSION.SDK_INT>=31
-        val seed=NativeMiuixColors.systemSeed(context,dark)
+        val animatedBackdrop=night||space||crimson
+        val amoled=values["amoled"]=="on"&&dark&&!animatedBackdrop
+        val contrast=NativeMaterialColors.contrastValue(values["contrast-level"])
+        val customSeedColor=NativeMaterialColors.parseSeedColor(values["seed-color"])
+        val paletteName=values["material-palette"]?:"TonalSpot"
+        val specName=values["material-spec"]?:"SPEC_2025"
+        val miuixSysMonet=values["miuix-monet"]=="on"&&!animatedBackdrop&&android.os.Build.VERSION.SDK_INT>=31
+        val miuixCustom=values["miuix-monet"]!="on"&&customSeedColor!=null&&!animatedBackdrop
+        val miuixDynamic=miuixSysMonet||miuixCustom
+        val seed=if(miuixCustom)customSeedColor!!.toArgb() else NativeMiuixColors.systemSeed(context,dark)
         model.put("miuixSeed",seed).put("miuixDynamic",miuixDynamic)
+            .put("amoled",amoled).put("seedColor",values["seed-color"]?:"").put("contrastLevel",values["contrast-level"]?:"default")
         if(!material){
-            val base=NativeMiuixColors.make(seed,dark,miuixDynamic,
-                "TonalSpot","SPEC_2025")
+            val base=NativeMiuixColors.make(seed,dark,miuixDynamic,paletteName,specName,amoled,contrast)
             for((key,color) in mapOf(
                 "background" to base.surface,
                 "cardColor" to base.surfaceContainer,
@@ -88,10 +115,12 @@ internal class NativeAppearance(private val context:Context) {
             ))model.put(key,color.toArgb().toLong() and 0xffffffffL)
         }
         model.put("materialDynamic",values["monet"]=="on")
-        model.put("materialPalette",values["material-palette"]).put("materialSpec",values["material-spec"])
+        model.put("materialPalette",paletteName).put("materialSpec",specName)
         if(material){
-            val m=NativeMaterialColors.make(context,dark,values["monet"]=="on",values["material-palette"]?:"TonalSpot",values["material-spec"]?:"SPEC_2025")
-            for((key,color) in mapOf("background" to m.surfaceContainer,"cardColor" to m.surfaceBright,
+            val m=NativeMaterialColors.make(context,dark,values["monet"]=="on",paletteName,specName,
+                amoled=amoled,customSeed=customSeedColor?.toArgb(),contrastLevel=contrast)
+            for((key,color) in mapOf("background" to if(amoled) m.background else m.surfaceContainer,
+                "cardColor" to if(amoled) m.surfaceContainerLow else m.surfaceBright,
                 "fieldColor" to m.surfaceContainerHighest,"foreground" to m.onSurface,
                 "mutedColor" to m.onSurfaceVariant,"lineColor" to m.outline,"accent" to m.primary))
                 model.put(key,color.toArgb().toLong() and 0xffffffffL)

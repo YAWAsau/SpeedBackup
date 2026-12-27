@@ -9,6 +9,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -36,8 +37,9 @@ import org.json.JSONObject
             insideMargin=PaddingValues(vertical=16.dp),startAction=nativeSettingIconSlot(active),
             endActions={
                 options.firstOrNull { it.getString("value")==value }?.let { option ->
-                    Text(option.getString("label"),modifier=Modifier.padding(end=8.dp).weight(1f,fill=false),
-                        fontSize=MiuixTheme.textStyles.body2.fontSize,color=actionColor,textAlign=TextAlign.End)
+                    Text(option.getString("label"),modifier=Modifier.padding(end=8.dp).widthIn(max=132.dp),
+                        fontSize=MiuixTheme.textStyles.body2.fontSize,color=actionColor,textAlign=TextAlign.End,
+                        maxLines=2,overflow=TextOverflow.Ellipsis)
                 }
                 NativePreferenceArrow(true,actionColor)
                 NativeSelectionPopup(expanded,"miuix",options,value,colors.onBackground,colors.surfaceContainer,

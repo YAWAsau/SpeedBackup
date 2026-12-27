@@ -6,7 +6,7 @@ mod selection_flow;
 pub(super) use selection_flow::prune_keys;
 pub(crate) use selection_flow::{
     backup_app_lines, backup_media_lines, project_download, remote_app_lines, resolve_list,
-    restore_media_lines, sync as sync_selection, timeline_entry,
+    restore_media_lines, sync_files as sync_selection, timeline_entry,
 };
 pub(crate) use selection_plan::{restore_media_plan, wants_media};
 #[path = "../runtime/process_monitor.rs"]
@@ -190,52 +190,35 @@ impl RequestWake {
         Ok(())
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TerminalLang {
-    ZhHant,
-    ZhHans,
-    En,
-    Ru,
-}
-// All human-facing native output shares Crowdin i18n tables and the product OpenCC dictionary.
+use super::opencc::script_language::{valid_ui, Language as TerminalLang};
+
 // Never feed protocol fields, paths or identifiers through this converter.
 fn terminal_lang(ui: &str, script: &str, fallback: impl FnOnce() -> TerminalLang) -> TerminalLang {
-    match ui {
-        "zh-Hans" => TerminalLang::ZhHans,
-        "zh-Hant" => TerminalLang::ZhHant,
-        "en" | "EN" => TerminalLang::En,
-        "ru" | "RU" => TerminalLang::Ru,
-        _ => match script {
-            "CN" | "cn" | "zh-Hans" => TerminalLang::ZhHans,
-            "TW" | "tw" | "zh-Hant" => TerminalLang::ZhHant,
-            "EN" | "en" => TerminalLang::En,
-            "RU" | "ru" => TerminalLang::Ru,
-            _ => fallback(),
-        },
-    }
+    TerminalLang::explicit(ui)
+        .or_else(|| TerminalLang::explicit(script))
+        .unwrap_or_else(fallback)
 }
 
-fn render_terminal(text: &str, lang: TerminalLang) -> String {
+pub(crate) fn render_terminal(text: &str, lang: TerminalLang) -> String {
     match lang {
         TerminalLang::ZhHant => text.to_owned(),
-        TerminalLang::ZhHans => super::i18n_table::lookup_zh_cn_override(text)
-            .map(str::to_owned)
-            .unwrap_or_else(|| super::opencc::t2s(text)),
+        TerminalLang::ZhHans => super::i18n_table::translate_zh_cn(text),
         TerminalLang::En => super::i18n_table::translate_en(text),
         TerminalLang::Ru => super::i18n_table::translate_ru(text),
+        TerminalLang::Id => super::i18n_table::translate_id(text),
+        TerminalLang::PtBr => super::i18n_table::translate_pt_br(text),
+        TerminalLang::Es => super::i18n_table::translate_es(text),
+        TerminalLang::Ja => super::i18n_table::translate_ja(text),
     }
 }
 
 fn current_terminal_lang() -> TerminalLang {
     terminal_lang(
-        &std::env::var("SPEEDBACKUP_UI_LANGUAGE").unwrap_or_default(),
-        &std::env::var("SCRIPT_LANG").unwrap_or_default(),
-        || match web_language(None).as_deref() {
-            Ok("zh-Hans") => TerminalLang::ZhHans,
-            Ok("en") => TerminalLang::En,
-            Ok("ru") => TerminalLang::Ru,
-            _ => TerminalLang::ZhHant,
-        },
+        crate::session_config::options().opt_speedbackup_ui_language(),
+        crate::session_config::options().opt_script_lang(),
+        || web_language(None).ok().as_deref()
+            .and_then(TerminalLang::explicit)
+            .unwrap_or(TerminalLang::ZhHant),
     )
 }
 
@@ -275,6 +258,11 @@ fn native_terminal_language_uses_opencc_phrases() {
         ("", "cn", TerminalLang::ZhHant, TerminalLang::ZhHans),
         ("", "TW", TerminalLang::ZhHans, TerminalLang::ZhHant),
         ("", "EN", TerminalLang::ZhHant, TerminalLang::En),
+        ("ru", "EN", TerminalLang::ZhHant, TerminalLang::Ru),
+        ("id", "TW", TerminalLang::ZhHant, TerminalLang::Id),
+        ("pt-BR", "EN", TerminalLang::ZhHant, TerminalLang::PtBr),
+        ("", "ES", TerminalLang::ZhHant, TerminalLang::Es),
+        ("ja", "CN", TerminalLang::ZhHans, TerminalLang::Ja),
         ("invalid", "CN", TerminalLang::ZhHant, TerminalLang::ZhHans),
         ("", "", TerminalLang::ZhHans, TerminalLang::ZhHans),
         ("", "", TerminalLang::ZhHant, TerminalLang::ZhHant),
@@ -285,8 +273,7 @@ fn native_terminal_language_uses_opencc_phrases() {
         match lang {
             TerminalLang::ZhHans => assert_eq!(render_terminal("資料夾", lang), "文件夹"),
             TerminalLang::ZhHant => assert_eq!(render_terminal("資料夾", lang), "資料夾"),
-            TerminalLang::En => assert!(!render_terminal("資料夾", lang).is_empty()),
-            TerminalLang::Ru => assert!(!render_terminal("資料夾", lang).is_empty()),
+            _ => assert_ne!(render_terminal("資料夾", lang), "資料夾"),
         }
     }
 }
@@ -511,9 +498,19 @@ fn picker_shortcuts() -> String {
         ext.sort();
         items.extend(ext);
     }
+    let drives = super::otg::list(crate::session_config::options().opt_mount_point())
+        .unwrap_or_default();
+    let usb = drives.iter().map(|drive| {
+        let name = drive.path.rsplit('/').next().unwrap_or_default();
+        serde_json::json!({
+            "label":format!("OTG · {name}"), "path":drive.path,
+            "otg":true, "free":drive.available, "total":drive.total
+        }).to_string()
+    });
     items
         .into_iter()
         .map(|(l, p)| format!("{{\"label\":{},\"path\":{}}}", json(&l), json(&p)))
+        .chain(usb)
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -896,7 +893,7 @@ fn read(p: &Path) -> io::Result<(String, Metadata)> {
                                 && stamp(&start) == stamp(&fs::symlink_metadata(&lower)?)
                                 && stamp(&visible) == stamp(&fs::symlink_metadata(p)?)
                             {
-                                eprintln!(
+                                log::info!(
                                     "LIST_SIZE_CORROBORATED visible={} actual={}",
                                     visible.len(),
                                     actual.len()
@@ -921,7 +918,7 @@ fn read(p: &Path) -> io::Result<(String, Metadata)> {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    eprintln!("LIST_SNAPSHOT_UNSTABLE {detail}");
+    log::warn!("LIST_SNAPSHOT_UNSTABLE {detail}");
     Err(err("清單仍在變更，請稍後重試"))
 }
 
@@ -1381,6 +1378,9 @@ pub(super) fn json(s: &str) -> String {
 }
 
 fn edit(original: &str, rows: &[Row], body: &str, selection: Option<&str>) -> io::Result<String> {
+    edit_with_locks(original, rows, body, selection, |_| false)
+}
+fn edit_with_locks(original: &str, rows: &[Row], body: &str, selection: Option<&str>, blocked: impl Fn(&str)->bool) -> io::Result<String> {
     let mut states = BTreeMap::new();
     for line in body.lines() {
         let fields: Vec<_> = line.split('\t').collect();
@@ -1397,6 +1397,9 @@ fn edit(original: &str, rows: &[Row], body: &str, selection: Option<&str>) -> io
     }
     if states.len() != rows.len() || rows.iter().any(|r| !states.contains_key(r.pkg.as_str())) {
         return Err(err("選擇清單不完整或套件不符"));
+    }
+    for r in rows.iter().filter(|r| blocked(&r.pkg)) {
+        states.insert(&r.pkg, (r.enabled, r.data_only));
     }
     if is_json_list(original) {
         let kind = selection.unwrap_or("apps");
@@ -1858,6 +1861,7 @@ struct Session {
     selection: bool,
     selection_kind: Option<String>,
     ssaid_packages: Option<BTreeSet<String>>,
+    picker_facts: BTreeMap<String, (u64, &'static str)>,
 }
 impl Session {
     fn new(path: &Path, app_list: bool) -> io::Result<Self> {
@@ -1910,6 +1914,7 @@ impl Session {
             rows,
             _dir: dir,
             ssaid_packages: None,
+            picker_facts: BTreeMap::new(),
             selection: matches!(kind, Some("remote" | "media" | "remote-delete")),
             selection_kind: kind
                 .filter(|k| matches!(*k, "remote" | "media" | "remote-delete"))
@@ -2006,7 +2011,7 @@ pub(crate) fn has_icon_map(list: &Path) -> bool {
 }
 fn icon_map_path(list: &Path) -> io::Result<PathBuf> {
     let name = list.file_name().ok_or_else(|| err("icon list name"))?;
-    let tmp = PathBuf::from(std::env::var_os("TMPDIR").ok_or_else(|| err("icon TMPDIR missing"))?);
+    let tmp = PathBuf::from(crate::session_config::inputs().os_tmpdir().ok_or_else(|| err("icon TMPDIR missing"))?);
     let meta = fs::symlink_metadata(&tmp)?;
     if !tmp.is_absolute()
         || !meta.is_dir()
@@ -2026,7 +2031,7 @@ fn icon_map_path(list: &Path) -> io::Result<PathBuf> {
     Ok(tmp.join(format!(".remote-icons-{:016x}.tsv", key.finish())))
 }
 pub(super) fn copy_remote_delete_icon_map(from: &Path, to: &Path) -> io::Result<String> {
-    let tmp = PathBuf::from(std::env::var_os("TMPDIR").ok_or_else(|| err("icon TMPDIR missing"))?);
+    let tmp = PathBuf::from(crate::session_config::inputs().os_tmpdir().ok_or_else(|| err("icon TMPDIR missing"))?);
     for list in [from, to] {
         if list.file_name().and_then(|name| name.to_str()) != Some("remote_delete.json")
             || !list
@@ -2280,12 +2285,15 @@ pub(super) fn build_icon_map(args: &[String]) -> io::Result<()> {
     // Internal CLI: selection-web --icon-map LIST METADATA_ROOT. No HTTP file paths.
     let list = Path::new(&args[1]);
     let root = Path::new(&args[2]);
+    write_icon_map(list, root, args.get(3).is_some_and(|v| v == "remote-delete"))
+}
+pub(super) fn write_icon_map(list: &Path, root: &Path, remote_delete: bool) -> io::Result<()> {
     if !root.is_absolute() || !fs::symlink_metadata(root)?.is_dir() {
         return Err(err("icon metadata root"));
     }
     let session = Session::new_kind(
         list,
-        Some(if args.get(3).is_some_and(|v| v == "remote-delete") {
+        Some(if remote_delete {
             "remote-delete"
         } else {
             "remote"
@@ -2692,13 +2700,9 @@ fn settings_picker_matches_android_package_lists() {
 }
 
 pub(super) fn set_dex_locale(socket: &str, label: &str, language: &str) -> io::Result<()> {
-    let ui = match language {
-        "TW" => "zh-Hant",
-        "CN" => "zh-Hans",
-        "EN" => "en",
-        "RU" => "ru",
-        _ => return Err(err("invalid UI language")),
-    };
+    let ui = TerminalLang::explicit(language)
+        .ok_or_else(|| err("invalid UI language"))?
+        .ui();
     if label.is_empty() || label.len() > 96
         || !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
@@ -3003,7 +3007,7 @@ pub(super) fn bounded_output_limit(
             || Ok(()),
         )?;
         if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-            eprintln!("NATIVE_HELPER_CRASH pid={} signal={signal}", child.id());
+            log::error!("NATIVE_HELPER_CRASH pid={} signal={signal}", child.id());
             super::crash_diagnostics::capture_process(Some(child.id()));
         }
         Ok((status, text))
@@ -3224,7 +3228,7 @@ impl ReturnTask {
             icon_in_flight: false,
         };
         let mut stdout = io::BufReader::new(state.child.stdout.take()?);
-        let reader_events = events.clone();
+        let reader_events = events;
         std::thread::spawn(move || {
             (|| loop {
                 let mut line = Vec::new();
@@ -3527,7 +3531,7 @@ fn finish_return(task: &mut Option<ReturnTask>) -> bool {
     if let Some(task) = task.take() {
         return task.finish(
             true,
-            std::env::var("SPEEDBACKUP_WEB_UI_ONLY").as_deref() != Ok("1"),
+            crate::session_config::inputs().text_speedbackup_web_ui_only().as_deref() != Ok("1"),
         );
     }
     true
@@ -3568,8 +3572,30 @@ pub(super) enum Setup {
     Discovery,
 }
 
-fn serve_kind(args: &[String], selection: Option<&str>) -> io::Result<i32> {
-    serve_editor(args, selection, None)
+struct EditorRequest<'a> {
+    list: &'a str,
+    action: Option<&'a str>,
+    user: Option<&'a str>,
+    config: Option<&'a str>,
+    mode: Option<&'a str>,
+    panel: Option<&'a str>,
+}
+impl<'a> EditorRequest<'a> {
+    fn parse(args: &'a [String]) -> io::Result<Self> {
+        if !matches!(args.len(), 1 | 3 | 5 | 6) { return Err(err("invalid editor arguments")); }
+        let field = |i: usize| args.get(i).map(String::as_str);
+        Ok(Self { list: &args[0], action: field(1), user: field(2), config: field(3),
+            mode: field(4), panel: field(5) })
+    }
+}
+#[test]
+fn editor_request_shapes() {
+    let fields = ["list", "--open", "999", "/root", "backup", "settings"].map(String::from);
+    for n in 0..=6 {
+        assert_eq!(EditorRequest::parse(&fields[..n]).is_ok(), matches!(n, 1 | 3 | 5 | 6));
+    }
+    let req = EditorRequest::parse(&fields).unwrap();
+    assert_eq!((req.user, req.panel, req.mode), (Some("999"), Some("settings"), Some("backup")));
 }
 
 pub(super) fn connection_editor(
@@ -3579,20 +3605,17 @@ pub(super) fn connection_editor(
     mode: &str,
     setup: Setup,
 ) -> io::Result<bool> {
-    let args = [
-        list.to_str().ok_or_else(|| err("list path"))?.to_owned(),
-        "--open".into(),
-        user.into(),
-        root.to_str()
-            .ok_or_else(|| err("settings path"))?
-            .to_owned(),
-        mode.into(),
-        "settings".into(),
-    ];
-    Ok(serve_editor(&args, None, Some(setup))? == 10)
+    let request = EditorRequest {
+        list: list.to_str().ok_or_else(|| err("list path"))?,
+        action: Some("--open"), user: Some(user),
+        config: Some(root.to_str().ok_or_else(|| err("settings path"))?),
+        mode: Some(mode), panel: Some("settings"),
+    };
+    Ok(serve_editor(request, None, Some(setup))? == 10)
 }
 
-fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) -> io::Result<i32> {
+fn serve_editor(editor: EditorRequest<'_>, selection: Option<&str>, setup: Option<Setup>) -> io::Result<i32> {
+    let EditorRequest { list, action, user, config, mode, panel } = editor;
     // An editor opened during a transfer never inherits the parent picker
     // or emits terminal lines into the transfer's stdout protocol.
     macro_rules! editor_message { ($($arg:tt)*) => { if setup.is_none(){ terminal_println!($($arg)*); } }; }
@@ -3601,26 +3624,14 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
         fn getppid() -> i32;
     }
     let owner = unsafe { getppid() };
-    if args.is_empty()
-        || args.len() == 2
-        || args.len() == 4
-        || args.len() > 6
-        || args
-            .get(5)
-            .is_some_and(|s| !matches!(s.as_str(), "apps" | "settings" | "manager"))
-        || args
-            .get(4)
-            .is_some_and(|s| !matches!(s.as_str(), "backup" | "restore"))
-        || args
-            .get(1)
-            .is_some_and(|s| !matches!(s.as_str(), "--open" | "--return"))
-        || args
-            .get(2)
-            .is_some_and(|s| s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()))
+    if panel.is_some_and(|p| !matches!(p, "apps" | "settings" | "manager"))
+        || mode.is_some_and(|m| !matches!(m, "backup" | "restore"))
+        || action.is_some_and(|a| !matches!(a, "--open" | "--return"))
+        || user.is_some_and(|s| s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()))
     {
         return Err(err("Usage: applist-web ABSOLUTE_LIST [--open|--return USER_ID [CONFIG_DIR backup|restore]]"));
     }
-    let path = Path::new(&args[0]);
+    let path = Path::new(list);
     if !path.is_absolute() {
         return Err(err("需要絕對清單路徑"));
     }
@@ -3634,7 +3645,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
     // inventory, serialize every row or index its icons just to edit a conf.
     // Combined managers and active backup/restore selection flows keep snapshots.
     let settings_only =
-        flow.is_empty() && selection.is_none() && args.get(5).is_some_and(|p| p == "settings");
+        flow.is_empty() && selection.is_none() && panel.is_some_and(|p| p == "settings");
     let session = if settings_only {
         Err(err("此入口僅編輯設定"))
     } else if let Some(kind) = selection {
@@ -3644,7 +3655,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
     };
     // Validate the same held snapshot used by the editor, before binding HTTP
     // or installing/launching the APK. Settings and archive selectors are independent.
-    if flow.is_empty() && selection.is_none() && args.get(5).is_none_or(|panel| panel != "settings")
+    if flow.is_empty() && selection.is_none() && panel.is_none_or(|panel| panel != "settings")
     {
         match &session {
             Ok(session) if session.rows.is_empty() => return Err(err("請先生成應用列表。")),
@@ -3655,11 +3666,11 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
             _ => {}
         }
     }
-    if args.len() < 4 && session.is_err() {
+    if config.is_none() && session.is_err() {
         return Err(session.err().ok_or(std::io::ErrorKind::InvalidData)?);
     }
     let mut session = session;
-    if flow == "restore" && std::env::var("SPEEDBACKUP_SSAID_SELECTION").as_deref() == Ok("1") {
+    if flow == "restore" && crate::session_config::inputs().text_speedbackup_ssaid_selection().as_deref() == Ok("1") {
         let list = session.as_mut().map_err(|e| err(&e.to_string()))?;
         let mut allowed = BTreeSet::new();
         for row in &list.rows {
@@ -3683,15 +3694,19 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
         }
         list.ssaid_packages = Some(allowed);
     }
+    let mut facts = BTreeMap::new();
     let list_data = if settings_only {
         "[]".to_string()
     } else {
-        selection_flow::list_data(session.as_ref().ok(), selection)?
+        selection_flow::list_data(session.as_ref().ok(), selection, &mut facts)?
     };
-    let shared_for_sizes = std::env::var_os("SPEEDBACKUP_SHARED_CONFIG")
+    if let Ok(list) = session.as_mut() {
+        list.picker_facts = facts;
+    }
+    let shared_for_sizes = crate::session_config::inputs().os_speedbackup_shared_config()
         .map(PathBuf::from)
         .or_else(|| {
-            args.get(3)
+            config
                 .map(|root| Path::new(root).join("backup_settings.json"))
         });
     let request_wake = RequestWake::new()?;
@@ -3711,17 +3726,17 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
         concat!("build=", env!("CARGO_PKG_VERSION")),
     );
     let mut configs: BTreeMap<&str, Result<Session, io::Error>> = BTreeMap::new();
-    if let Some(root) = args.get(3) {
+    if let Some(root) = config {
         let root = Path::new(root);
         if !root.is_absolute() {
             return Err(err("設定目錄必須是絕對路徑"));
         }
-        let mode = if args[4] == "restore" {
+        let mode = if mode == Some("restore") {
             "restore"
         } else {
             "backup"
         };
-        let shared = std::env::var_os("SPEEDBACKUP_SHARED_CONFIG")
+        let shared = crate::session_config::inputs().os_speedbackup_shared_config()
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join("backup_settings.json"));
         if !shared.is_absolute()
@@ -3749,7 +3764,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
         |s| s == Setup::Auth,
     );
     let discovery_setup = setup.map_or_else(
-        || std::env::var("SPEEDBACKUP_DISCOVERY_SETUP").is_ok_and(|v| v == "1"),
+        || crate::session_config::inputs().text_speedbackup_discovery_setup().is_ok_and(|v| v == "1"),
         |s| s == Setup::Discovery,
     );
     // The worker is waiting for a deletion choice while it displays this page.
@@ -3757,8 +3772,8 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
     let review_output = !auth_setup && selection != Some("remote-delete");
     let mut _console_page = web_console::Page::register(&url, review_output)?;
     let result = (|| {
-        let mut return_task = if args.len() >= 2 && _console_page.is_none() {
-            ReturnTask::capture(if args.get(1).is_some_and(|s| s == "--open") {
+        let mut return_task = if action.is_some() && _console_page.is_none() {
+            ReturnTask::capture(if action == Some("--open") {
                 Some(&url)
             } else {
                 None
@@ -3766,7 +3781,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
         } else {
             None
         };
-        if args.get(1).is_some_and(|s| s == "--open")
+        if action == Some("--open")
             && return_task.is_none()
             && _console_page.is_none()
         {
@@ -3780,7 +3795,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
         if setup.is_none() {
             io::stdout().flush()?;
         }
-        if args.len() >= 2 && _console_page.is_none() {
+        if action.is_some() && _console_page.is_none() {
             editor_message!(
                 "{}",
                 if return_task.is_some() {
@@ -3800,10 +3815,10 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
             }
         }
         let mut editor_health = EditorHealthStream(None);
-        let health_conf = std::env::var_os("SPEEDBACKUP_SHARED_CONFIG")
+        let health_conf = crate::session_config::inputs().os_speedbackup_shared_config()
             .map(PathBuf::from)
             .or_else(|| {
-                args.get(3)
+                config
                     .map(|root| Path::new(root).join("backup_settings.json"))
             })
             .unwrap_or_default();
@@ -3823,13 +3838,13 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
         let mut last = started;
         let (icon_packages, icon_values) = session
             .as_ref()
-            .map(|s| icon_packages(s, args.get(4).is_some_and(|v| v == "restore")))
+            .map(|s| icon_packages(s, mode == Some("restore")))
             .unwrap_or_default();
         let icon_bytes = icon_values.values().map(String::len).sum();
         let mut icons = Icons {
             values: icon_values,
             bytes: icon_bytes,
-            user: args.get(2).cloned().unwrap_or_else(|| "0".into()),
+            user: user.map(str::to_owned).unwrap_or_else(|| "0".into()),
             packages: icon_packages,
             attempted: BTreeSet::new(),
         };
@@ -3956,7 +3971,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                 continue;
             }
             if req.method == "GET" && req.path == "/api/remote-health" {
-                if let Ok(dir) = std::env::var("SPEEDBACKUP_REMOTE_HEALTH_DIR") {
+                if let Ok(dir) = crate::session_config::inputs().text_speedbackup_remote_health_dir() {
                     if let Some(old) = editor_health.0.take() {
                         let _ = old.shutdown(std::net::Shutdown::Both);
                     }
@@ -3981,7 +3996,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                     "/api/discovery" | "/api/discovery-target"
                 )
             {
-                let available = std::env::var("SPEEDBACKUP_REMOTE_HEALTH_DIR")
+                let available = crate::session_config::inputs().text_speedbackup_remote_health_dir()
                     .ok()
                     .is_some_and(|dir| {
                         super::remote_health::snapshot(&health_conf, Path::new(&dir))
@@ -4327,13 +4342,13 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                     } else {
                         let parts = [
                             flow.as_str(),
-                            args.get(2).map(String::as_str).unwrap_or("0"),
-                            &args[0],
+                            user.unwrap_or("0"),
+                            list,
                         ];
                         let origin =
-                            std::env::var("SPEEDBACKUP_SELECTION_ORIGIN").unwrap_or_default();
+                            crate::session_config::options().opt_speedbackup_selection_origin().to_owned();
                         let origin =
-                            if std::env::var("SPEEDBACKUP_SSAID_SELECTION").as_deref() == Ok("1") {
+                            if crate::session_config::inputs().text_speedbackup_ssaid_selection().as_deref() == Ok("1") {
                                 format!("{origin}\0ssaid")
                             } else {
                                 origin
@@ -4348,16 +4363,16 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                     session.is_ok(),
                     available("backup"),
                     available("restore"),
-                    json(args.get(5).map(String::as_str).unwrap_or("manager")),
+                    json(panel.unwrap_or("manager")),
                     _console_page.is_some(),
                     json(&scope),
-                    json(&std::env::var("SPEEDBACKUP_SELECTION_BEFORE").unwrap_or_default()),
+                    json(crate::session_config::options().opt_speedbackup_selection_before()),
                     json(&session.as_ref().ok().and_then(|s|selection_revision_parts(&s.original, &s.metadata).ok()).unwrap_or_default()),
-                    json(&std::env::var("SPEEDBACKUP_PICKER_EXTRAS").unwrap_or_default()),
+                    json(crate::session_config::options().opt_speedbackup_picker_extras()),
                     json(&flow),
                     serde_json::to_string(&rescue_media::offers(&flow)).unwrap(),
-                    flow == "remote" && std::env::var("SPEEDBACKUP_MEDIA_OMITTED").as_deref() == Ok("1"),
-                    json(selection.unwrap_or_else(||args.get(4).map(String::as_str).unwrap_or("apps"))),
+                    flow == "remote" && crate::session_config::inputs().text_speedbackup_media_omitted().as_deref() == Ok("1"),
+                    json(selection.unwrap_or_else(||mode.unwrap_or("apps"))),
                     discovery_setup,
                     auth_setup
                 );
@@ -4420,7 +4435,26 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                                 return Err(err("帳密重填不能修改地址或其他設定"));
                             }
                         }
-                        let published = state.save_text(&output);
+                        let mut bound = None;
+                        if key == "backup" && !auth_setup {
+                            let mut fields = super::web_settings::parse(&output)?;
+                            let get = |k: &str| fields.iter().find(|f| f.key == k)
+                                .map(|f| f.value.as_str()).unwrap_or("");
+                            if get("remote_type") == "smb" && get("remote_address_mode") == "auto" {
+                                let request = serde_json::json!({"protocol":"smb","url":get("smb_url"),
+                                    "identity":get("remote_smb_identity"),"user":get("smb_remote_user"),
+                                    "password":get("smb_remote_pass")});
+                                if discovery.verified(&request) {
+                                    if let Some(id) = discovery.bind_login(&request) {
+                                        if let Some(field) = fields.iter_mut().find(|f| f.key == "remote_smb_identity") {
+                                            field.value = id;
+                                            bound = Some(super::web_settings::serialize_fields(&fields)?);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let published = state.save_text(bound.as_deref().unwrap_or(&output));
                         if key == "backup" {
                             if let Ok(fields) = super::web_settings::parse(&output) {
                                 let get = |k: &str| {
@@ -4451,6 +4485,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                             }
                         }
                         published?;
+                        let output = bound.unwrap_or(output);
                         configs_saved |= output != state.original;
                         // A successful publish is never rolled back if refreshing fails.
                         let (actual, metadata) = read(&state.path)
@@ -4528,7 +4563,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                         && !auth_setup
                         && flow.is_empty()
                         && selection == Some("remote-delete")
-                        && std::env::var("SPEEDBACKUP_REMOTE_MANAGE_CANCEL_ACK").as_deref()
+                        && crate::session_config::inputs().text_speedbackup_remote_manage_cancel_ack().as_deref()
                             == Ok("1");
                     ui_event("selection-close", "cancelled");
                     let cancel_text = if flow.is_empty() {
@@ -4550,7 +4585,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                         || ((flow == "remote" || selection_flow::local_cancel_ack(&flow))
                             && !configs_saved
                             && !auth_setup
-                            && std::env::var("SPEEDBACKUP_LOCAL_CANCEL_ACK").as_deref() == Ok("1"))
+                            && crate::session_config::inputs().text_speedbackup_local_cancel_ack().as_deref() == Ok("1"))
                     {
                         // Keep the editor foreground for the parent's next menu. A
                         // stop, lost return task or failed handoff is never a cancel receipt.
@@ -4572,7 +4607,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                         && !auth_setup
                         && flow.is_empty()
                         && selection == Some("remote-delete")
-                        && std::env::var("SPEEDBACKUP_LOCAL_MANAGE_CANCEL_ACK").as_deref()
+                        && crate::session_config::inputs().text_speedbackup_local_manage_cancel_ack().as_deref()
                             == Ok("1")
                     {
                         return Ok(21);
@@ -4603,6 +4638,9 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
                             timeline_options::save(s, &req.body)
                         }) {
                         Ok(()) => {
+                            if flow == "backup" {
+                                if let Some(scanner) = &size_scanner { let _ = scanner.finish_for_backup(); }
+                            }
                             ui_event("selection-close", "saved");
                             let _ = respond(&mut stream, "200 OK", "text/plain", "已儲存");
                             let _ = writeln!(io::stdout(), "{}", terminal_text("應用列表已儲存。"));
@@ -4643,7 +4681,7 @@ fn serve_editor(args: &[String], selection: Option<&str>, setup: Option<Setup>) 
     result
 }
 pub fn run(args: &[String]) -> i32 {
-    match serve_kind(args, None) {
+    match EditorRequest::parse(args).and_then(|request| serve_editor(request, None, None)) {
         Ok(rc) => rc,
         Err(e) if e.to_string() == "請先生成應用列表。" => 66,
         Err(e) => {
@@ -4837,9 +4875,13 @@ pub fn selection(args: &[String]) -> i32 {
     if args.len() != 4 || !matches!(args[3].as_str(), "remote" | "media" | "remote-delete") {
         return 64;
     }
+    open_picker(&args[0], &args[1], &args[2], &args[3]).unwrap_or_else(|code| code)
+}
+
+fn open_picker(list: &str, action: &str, user: &str, kind: &str) -> Result<i32, i32> {
     let ok_name = match (
-        args[3].as_str(),
-        Path::new(&args[0]).file_name().and_then(|s| s.to_str()),
+        kind,
+        Path::new(list).file_name().and_then(|s| s.to_str()),
     ) {
         ("remote", Some("appList_network.json" | "appList_network.txt")) => true,
         ("remote-delete", Some("remote_delete.json" | "remote_delete.txt")) => true,
@@ -4847,27 +4889,29 @@ pub fn selection(args: &[String]) -> i32 {
         _ => false,
     };
     if !ok_name {
-        return 64;
+        return Err(64);
     }
-    match serve_kind(&args[..3], Some(&args[3])) {
-        Ok(code) => code,
+    let request = EditorRequest { list, action: Some(action), user: Some(user),
+        config: None, mode: None, panel: None };
+    match serve_editor(request, Some(kind), None) {
+        Ok(code) => Ok(code),
         Err(e) => {
             ui_error("open-selection", &e.to_string());
-            65
+            Err(65)
         }
     }
 }
 
 #[path = "web_menu.rs"]
 mod web_menu;
-pub(crate) use web_menu::{choose, is_custom_archive_name, prompt_menu};
+pub(crate) use web_menu::{choose, deep_stat_target, prompt_menu};
 #[path = "web_connection.rs"]
 mod web_connection;
 #[path = "web_console.rs"]
 mod web_console;
-pub(crate) use web_console::power_hint_at;
+pub(crate) use web_console::{close_finished_at, power_hint_at};
 pub(super) use web_console::{
-    session_interactive, session_note, short_action, stop_supervised, tool_event, tool_result,
+    cleanup_started, session_interactive, session_note, short_action, stop_supervised, tool_event, tool_result,
 };
 #[path = "web_speedtest.rs"]
 mod web_speedtest;
@@ -4895,19 +4939,15 @@ fn default_ui_language() -> &'static str {
     if locale.is_empty() {
         locale = crate::speedscan::diagnostic_session::property("ro.product.locale");
     }
-    match super::opencc::script_language::selection("", &locale).0 {
-        "CN" => "zh-Hans",
-        "TW" => "zh-Hant",
-        "RU" => "ru",
-        _ => "en",
-    }
+    let (code, _, _, _) = super::opencc::script_language::selection("", &locale);
+    TerminalLang::explicit(code).unwrap_or(TerminalLang::En).ui()
 }
 
 fn web_language(save: Option<&str>) -> io::Result<String> {
     let language = web_preference(
         "language",
         "auto",
-        |v| matches!(v, "zh-Hant" | "zh-Hans" | "en" | "ru" | "auto"),
+        valid_ui,
         save,
     )?;
     Ok(if language == "auto" { default_ui_language().into() } else { language })
@@ -4929,6 +4969,9 @@ const PREF_KEYS: &[&str] = &[
     "material-spec",
     "monet",
     "miuix-monet",
+    "seed-color",
+    "amoled",
+    "contrast-level",
     "glass-blur",
     "glass-blur-strength",
     "glass-light",
@@ -5044,34 +5087,32 @@ fn preference_store(changes: Option<&Preferences>, missing_only: bool) -> io::Re
     Ok(values)
 }
 pub fn import_appearance(args: &[String]) -> i32 {
-    let result = (|| -> io::Result<()> {
-        if args.len() != 2 {
-            return Err(err("appearance import arguments"));
-        }
-        let import = |raw: &str| -> io::Result<()> {
-            if raw.len() > 8192 {
-                return Err(err("appearance import too large"));
-            }
-            let fields: Preferences = serde_json::from_str(raw)?;
-            let valid = fields
-                .iter()
-                .filter(|(k, _)| PREF_KEYS.contains(&k.as_str()))
-                .filter_map(|(k, v)| normalize_preference(k, v).map(|v| (k.clone(), v)))
-                .collect();
-            preference_store(Some(&valid), true)?;
-            Ok(())
-        };
-        import(&args[0])?;
-        migrate_web_preferences()?;
-        import(&args[1])
-    })();
-    match result {
+    let [imported, legacy] = args else {
+        eprintln!("appearance import: appearance import arguments");
+        return 1;
+    };
+    match apply_appearance(imported, legacy) {
         Ok(()) => 0,
-        Err(e) => {
-            eprintln!("appearance import: {e}");
-            1
-        }
+        Err(e) => { eprintln!("appearance import: {e}"); 1 }
     }
+}
+fn apply_appearance(imported: &str, legacy: &str) -> io::Result<()> {
+    let import = |raw: &str| -> io::Result<()> {
+        if raw.len() > 8192 {
+            return Err(err("appearance import too large"));
+        }
+        let fields: Preferences = serde_json::from_str(raw)?;
+        let valid = fields
+            .iter()
+            .filter(|(k, _)| PREF_KEYS.contains(&k.as_str()))
+            .filter_map(|(k, v)| normalize_preference(k, v).map(|v| (k.clone(), v)))
+            .collect();
+        preference_store(Some(&valid), true)?;
+        Ok(())
+    };
+    import(imported)?;
+    migrate_web_preferences()?;
+    import(legacy)
 }
 fn normalize_preference(key: &str, raw: &str) -> Option<String> {
     let (_, valid) = preference_rule(key);
@@ -5213,7 +5254,7 @@ fn language_request(
                 .is_some_and(|v| v == "text/plain;charset=UTF-8") =>
         {
             (|| -> io::Result<String> {
-                if !matches!(req.body.as_str(), "zh-Hant" | "zh-Hans" | "en" | "ru" | "auto") {
+                if !valid_ui(&req.body) {
                     return Err(err("invalid web language"));
                 }
                 if let Some(state) = config {
@@ -5260,7 +5301,7 @@ pub fn language_reload(args: &[String]) -> i32 {
     let result = (|| -> io::Result<bool> {
         let output = args.get(2).map(String::as_str);
         if !(2..=3).contains(&args.len())
-            || !matches!(args[1].as_str(), "zh-TW" | "zh-CN" | "en")
+            || !TerminalLang::explicit(&args[1]).is_some_and(|lang| lang.target() == args[1])
             || !matches!(output, None | Some("snapshot" | "language"))
         {
             return Err(err("language-reload arguments"));
@@ -5272,7 +5313,7 @@ pub fn language_reload(args: &[String]) -> i32 {
         let saved = web_preference(
             "language",
             "",
-            |v| matches!(v, "zh-Hant" | "zh-Hans" | "en" | "ru" | "auto"),
+            valid_ui,
             None,
         )?;
         let target = pending
@@ -5322,12 +5363,8 @@ pub fn language_reload(args: &[String]) -> i32 {
             };
             print!("{quoted}");
         }
-        Ok(matches!(
-            (target, args[1].as_str()),
-            (Some("0"), "zh-CN" | "en")
-                | (Some("1"), "zh-TW" | "en")
-                | (Some("en" | "2"), "zh-TW" | "zh-CN")
-        ))
+        Ok(target.and_then(TerminalLang::explicit)
+            .is_some_and(|lang| lang.target() != args[1]))
     })();
     match result {
         Ok(true) => 10,
@@ -5373,7 +5410,9 @@ pub fn prepare_origin(args: &[String]) -> i32 {
     if args.len() != 1 || !matches!(args[0].as_str(), "0" | "1") {
         return 2;
     }
-    let result = (|| -> io::Result<bool> {
+    if matches!(prepare_origin_mode(args[0] == "1"), Ok(true)) { 0 } else { 130 }
+}
+fn prepare_origin_mode(enabled: bool) -> io::Result<bool> {
         let dex = std::env::current_exe()?
             .parent()
             .ok_or_else(|| err("dex parent"))?
@@ -5386,7 +5425,7 @@ pub fn prepare_origin(args: &[String]) -> i32 {
                     "/system/bin",
                     "com.xayah.dex.AppListReturn",
                     "--prepare-origin",
-                    &args[0],
+                    if enabled { "1" } else { "0" },
                 ]),
             20,
         )?;
@@ -5399,12 +5438,6 @@ pub fn prepare_origin(args: &[String]) -> i32 {
             );
         }
         Ok(ok)
-    })();
-    if matches!(result, Ok(true)) {
-        0
-    } else {
-        130
-    }
 }
 
 fn preference_rule(key: &str) -> (&'static str, fn(&str) -> bool) {
@@ -5415,11 +5448,7 @@ fn preference_rule(key: &str) -> (&'static str, fn(&str) -> bool) {
                     .is_ok_and(|n| n <= 100 && n.to_string() == v)
             })
         }
-        "language" => {
-            return ("auto", |v| {
-                matches!(v, "zh-Hant" | "zh-Hans" | "en" | "ru" | "auto")
-            })
-        }
+        "language" => return ("auto", valid_ui),
         "style" => return ("miuix", |v| matches!(v, "miuix" | "material")),
         "material-palette" => {
             return ("TonalSpot", |v| {
@@ -5453,6 +5482,19 @@ fn preference_rule(key: &str) -> (&'static str, fn(&str) -> bool) {
         ("monet", "on", |v| matches!(v, "on" | "off"))
     } else if key == "miuix-monet" {
         ("miuix-monet", "off", |v| matches!(v, "on" | "off"))
+    } else if key == "amoled" {
+        ("amoled", "off", |v| matches!(v, "on" | "off"))
+    } else if key == "contrast-level" {
+        ("contrast-level", "default", |v| {
+            matches!(v, "default" | "medium" | "high")
+        })
+    } else if key == "seed-color" {
+        ("seed-color", "", |v| {
+            v.is_empty()
+                || (v.len() == 7
+                    && v.starts_with('#')
+                    && v[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+        })
     } else if key == "glass-blur" {
         ("glass-blur", "on", |v| matches!(v, "on" | "off"))
     } else if key == "glass-content" {
@@ -5671,7 +5713,7 @@ fn appearance_request(stream: &mut UiStream, req: &Request) -> bool {
                 .unwrap_or("ALL");
             if !matches!(
                 level,
-                "ALL" | "ERROR" | "WARN" | "INFO" | "DEBUG" | "VERBOSE" | "FATAL" | "OTHER"
+                "ALL" | "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE" | "VERBOSE" | "FATAL" | "OTHER"
             ) {
                 return Err(err("invalid diagnostic level"));
             }
@@ -5706,7 +5748,7 @@ fn appearance_request(stream: &mut UiStream, req: &Request) -> bool {
                     .unwrap_or("");
                 let path = if selected_archive.is_empty() {
                     PathBuf::from(
-                        std::env::var("SPEED_DEBUG_ARCHIVE").map_err(|_| err("尚無除錯包"))?,
+                        crate::session_config::inputs().text_speed_debug_archive().map_err(|_| err("尚無除錯包"))?,
                     )
                 } else {
                     super::diagnostic_session::source_path(selected_archive)?
@@ -5749,7 +5791,7 @@ fn appearance_request(stream: &mut UiStream, req: &Request) -> bool {
             }
             // Paths come only from the root-owned log menu, never HTTP input.
             let run = PathBuf::from(
-                std::env::var("SPEED_DEBUG_RUN_DIR").map_err(|_| err("日誌入口尚未準備"))?,
+                crate::session_config::inputs().text_speed_debug_run_dir().map_err(|_| err("日誌入口尚未準備"))?,
             );
             if !super::diagnostic_session::valid_debug_path(&run)
                 || !speedbackup_native_rs::host_identity(&run)?
@@ -5777,12 +5819,7 @@ fn appearance_request(stream: &mut UiStream, req: &Request) -> bool {
                     let p = e.path();
                     if kind.is_dir() {
                         scan(root, &p, depth + 1, out)?;
-                    } else if kind.is_file()
-                        && matches!(
-                            p.extension().and_then(|s| s.to_str()),
-                            Some("log" | "txt" | "tsv")
-                        )
-                    {
+                    } else if kind.is_file() && super::diagnostic_session::visible_log(&p) {
                         out.push(
                             p.strip_prefix(root)
                                 .map_err(|_| err("log path"))?
@@ -5812,7 +5849,7 @@ fn appearance_request(stream: &mut UiStream, req: &Request) -> bool {
                 || !files.iter().any(|f| f == selected)
                 || !matches!(
                     level,
-                    "ALL" | "ERROR" | "WARN" | "INFO" | "DEBUG" | "VERBOSE" | "FATAL" | "OTHER"
+                    "ALL" | "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE" | "VERBOSE" | "FATAL" | "OTHER"
                 )
             {
                 return Err(err("invalid log selection"));
@@ -6015,6 +6052,9 @@ fn appearance_request(stream: &mut UiStream, req: &Request) -> bool {
             | "/api/material-spec"
             | "/api/monet"
             | "/api/miuix-monet"
+            | "/api/seed-color"
+            | "/api/amoled"
+            | "/api/contrast-level"
             | "/api/glass-blur-strength"
             | "/api/glass-blur"
             | "/api/glass-light"
@@ -6209,9 +6249,8 @@ mod diagnostic_export_tests {
             "/api/diagnostic-view",
             r#"{"file":"main.log","level":"ERROR"}"#,
         );
-        // Application logs are complete reports; only logcat records are level-filtered.
         assert!(filtered.contains("[ERROR] failure"));
-        assert!(filtered.contains("[DEBUG] detail"));
+        assert!(!filtered.contains("[DEBUG] detail"));
         fs::write(
             run.join("logcat-test.log"),
             "11-09 23:00:00.000 123 456 E Tag: failure\n11-09 23:00:00.001 123 456 D Tag: detail\n",

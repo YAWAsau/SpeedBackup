@@ -256,7 +256,7 @@ pub fn command(args: &[String]) -> i32 {
             );
             for (name, state) in ["uid", "version", "installed"].iter().zip(&states) {
                 if *state == State::Error {
-                    eprintln!("RESTORE_PACKAGE_MAP_UPDATE_ERROR map={name} policy=best-effort");
+                    log::warn!("RESTORE_PACKAGE_MAP_UPDATE_ERROR map={name} policy=best-effort");
                 }
             }
             // The old caller individually ignored map errors. Always attempt

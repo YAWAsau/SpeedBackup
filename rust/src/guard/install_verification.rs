@@ -76,7 +76,43 @@ fn verify_api_call(
     if rc != 0 && rc != 69 && rc != 75 && !matches!(op, "get" | "probe" | "clear") {
         verify_write_blocked(journal, op, rc);
     }
+    if rc != 0 {
+        // Emit only the fixed operation and allowlisted setting index. Never log
+        // the raw response, account, package, owner, or old/new setting value.
+        let slot = verification_slot(args);
+        let op = match op { "get" | "set" | "probe" | "clear" => op, _ => "other" };
+        let cause = verification_cause(&body_str);
+        log::error!("INSTALL_SETTINGS_API_FAILED stage={op} slot={slot} rc={rc} cause={cause}");
+    }
     (rc, body_str)
+}
+fn verification_cause(body: &str) -> &'static str {
+    match body.split_ascii_whitespace().find_map(|word| word.strip_prefix("cause=")) {
+        Some("IllegalArgumentException") => "IllegalArgumentException",
+        Some("SecurityException") => "SecurityException",
+        Some("IllegalStateException") => "IllegalStateException",
+        Some("DeadObjectException") => "DeadObjectException",
+        Some("RemoteException") => "RemoteException",
+        Some("unsupported") => "unsupported",
+        _ => "unknown",
+    }
+}
+fn verification_slot(args: &[String]) -> usize {
+    match args {
+        [op, _, ns, key, ..] if matches!(op.as_str(),"get" | "set") => VERIFY_SETTINGS_KEYS.iter()
+            .position(|(n,k,_)| ns == n && key == k).map_or(0, |i| i + 1),
+        _ => 0,
+    }
+}
+#[test]
+fn install_diagnostic_reports_only_allowlisted_slot() {
+    assert_eq!(verification_cause("VERIFY_API op=get cause=IllegalArgumentException"),"IllegalArgumentException");
+    assert_eq!(verification_cause("cause=SecurityException:private"),"unknown");
+    assert_eq!(verification_cause("cause=other"),"unknown");
+    let args = ["get","999","secure","install_non_market_apps"].map(str::to_owned);
+    assert_eq!(verification_slot(&args),3);
+    assert_eq!(verification_slot(&args[..2]),0);
+    assert_eq!(verification_slot(&["set","999","secure","other","123"].map(str::to_owned)),0);
 }
 
 fn verify_session_restore(transport: VerifyTransport, socket: &str, journal: &std::path::Path) -> i32 {

@@ -45,6 +45,7 @@ struct Watch {
     events: File,
     check: bool,
     acknowledgement_deadline: Option<Instant>,
+    exit_deadline: Option<Instant>,
 }
 thread_local! { static WATCHES:RefCell<Vec<Watch>> = const { RefCell::new(Vec::new()) }; }
 static WATCH_DIRTY: AtomicBool = AtomicBool::new(true);
@@ -71,14 +72,29 @@ pub(super) fn block(reason: &str) {
 fn retry_block_marker() {
     if let Some(c) = context() {
         BLOCK_REASON.with(|r| {
-            if let Err(e) = taint(&c, r.borrow().as_deref().unwrap_or("blocked"), None) {
-                cgfreezer_stderr(format_args!(
+            // No lease identity here. Keep dynamic block text in the private
+            // marker only, never copy it into the lease failure log.
+            let result = evidence_observed(
+                &c, r.borrow().as_deref().unwrap_or("blocked"), None, None, false, None,
+            );
+            match result {
+                Ok(Some(ms)) => log_first_taint(None, ms, "blocked", ""),
+                Ok(None) => {}
+                Err(e) => cgfreezer_stderr(format_args!(
                     "CGFREEZER_TAINT_WRITE_FAILED error={e} blocked=true retry=true"
-                ));
+                )),
             }
         });
     }
 }
+pub(super) fn external_owner_watch() -> Option<speedbackup_native_rs::ExitEvent> {
+    let c = context()?;
+    // For the embedded owner, coord_service already watches the host and
+    // reaper. A pidfd on the current process would never wake this thread.
+    if c.owner == std::process::id() as i32 { return None; }
+    speedbackup_native_rs::ExitEvent::open(c.owner)
+}
+
 pub(super) fn owner_gone() -> bool {
     context().is_some_and(|c| !mutator_alive(c.owner, c.owner_start))
 }
@@ -90,9 +106,8 @@ pub(super) fn owner_loss_requires_taint(active_mutators: bool) -> bool {
     context().is_none_or(|c| idle_owner_has_guard_state(&c.root).unwrap_or(true))
 }
 
-fn idle_owner_has_guard_state(root: &Path) -> io::Result<bool> {
+fn guard_failure_markers(root: &Path) -> io::Result<bool> {
     for name in [
-        ".cgroup_integrity_pin",
         ".cgroup_freezer_tainted",
         ".cgroup_attempt_failed",
     ] {
@@ -101,6 +116,60 @@ fn idle_owner_has_guard_state(root: &Path) -> io::Result<bool> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+    }
+    Ok(false)
+}
+
+// This is a retirement gate, never a cleanup permit. The caller keeps
+// both the verified journal directory and its writer lock open.
+pub(crate) fn retirement_has_leases(
+    leases: Option<&File>,
+    lock: Option<&File>,
+    mut verified_epoch: impl FnMut(&Path, &fs::Metadata) -> io::Result<bool>,
+) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    // The caller checks failure markers separately for live and recovered runs.
+    let Some(dir) = leases else { return Ok(lock.is_some()) };
+    let mut found_lock = false;
+    // Check slot contents and names in the same pinned enumeration. Do
+    // not allow a second pathname lookup to substitute a vacant slot.
+    for item in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+        let item = item?;
+        let m = item.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || m.uid() != 0 || m.mode() & 0o077 != 0 {
+            return Ok(true);
+        }
+        let name = item.file_name();
+        if name == ".lock" {
+            let Some(held) = lock else { return Ok(true) };
+            let held = held.metadata()?;
+            if found_lock || m.dev() != held.dev() || m.ino() != held.ino() || m.mode() != held.mode() {
+                return Ok(true);
+            }
+            found_lock = true;
+        } else if SLOTS.iter().any(|slot| name == *slot) {
+            if m.len() != 0 {
+                return Ok(true);
+            }
+        } else if lock.is_none() || !verified_epoch(&item.path(), &m)? {
+            return Ok(true);
+        }
+    }
+    Ok(found_lock != lock.is_some())
+}
+
+fn idle_owner_has_guard_state(root: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(root.join(".cgroup_integrity_pin")) {
+        Ok(_) => return Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    has_leases_or_failure(root)
+}
+
+fn has_leases_or_failure(root: &Path) -> io::Result<bool> {
+    if guard_failure_markers(root)? {
+        return Ok(true);
     }
     let dir = root.join(".cgroup_leases");
     private_dir(&dir)?;
@@ -217,6 +286,84 @@ fn exiting_leaf(c: &Context, r: &Record) -> io::Result<bool> {
     Ok(original_group && current.dev() == r.dev && current.ino() == r.ino && exiting())
 }
 
+// Waiting is not a freeze receipt. Restrict it to cleared, pinned,
+// backup-only leaves with no runnable member and no active writer.
+fn pending_backup_exit(
+    c: &Context, r: &Record, deadline: &mut Option<Instant>, now: Instant,
+) -> io::Result<bool> {
+    if !backup_scope::may_await_leaf_event(c, r) { return Ok(false); }
+    let proc = PathBuf::from(format!("/proc/{}", r.pid));
+    let absent = || matches!(fs::symlink_metadata(&proc), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    let reaped = absent();
+    if !reaped && !matches!(proc_state_char_rs(r.pid), 'Z' | 'X' | 'x') { return Ok(false); }
+    if deadline.is_some_and(|until| now >= until) {
+        backup_scope::log_restart_boundary(log::Level::Warn,
+            format_args!("CGFREEZER_EXIT_TIMEOUT pid={} birth={}", r.pid, r.start));
+        return Ok(false);
+    }
+    let path = Path::new(&r.path);
+    let leaf = path.parent().ok_or_else(invalid)?;
+    if !leaf.ends_with(format!("uid_{}/pid_{}", r.uid, r.pid)) || !path.ends_with("cgroup.freeze") {
+        return Ok(false);
+    }
+    let members = |name: &str| -> io::Result<String> {
+        let mut f = fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW_NATIVE)
+            .open(leaf.join(name))?;
+        let mut text = String::new();
+        f.read_to_string(&mut text)?;
+        Ok(text)
+    };
+    let exact = || -> io::Result<bool> {
+        let mut ctrl = fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW_NATIVE).open(path)?;
+        let m = ctrl.metadata()?;
+        let mut value = String::new();
+        ctrl.read_to_string(&mut value)?;
+        if m.dev() != r.dev || m.ino() != r.ino || value.trim() != "0" { return Ok(false); }
+        if reaped {
+            return Ok(absent() && members("cgroup.threads")?.trim().is_empty()
+                && members("cgroup.procs")?.trim().is_empty()
+                && parse_events_value(&members("cgroup.events")?, "populated") == '0'
+                && absent());
+        }
+        Ok(same_process(r.pid, r.start) && parse_status_uid_c(r.pid) == r.uid
+            && matches!(proc_state_char_rs(r.pid), 'Z' | 'X' | 'x')
+            && cg_v2_dir_for_pid(r.pid).as_deref() == Some(leaf))
+    };
+    if !exact()? { return Ok(false); }
+    let dir = c.root.join(".cgroup_leases");
+    let _lock = journal_lock(&dir)?;
+    if read_record(&dir.join(r.key()))?.text() != r.text() { return Err(invalid()); }
+    if !reaped {
+        if !members("cgroup.procs")?.split_whitespace()
+            .all(|id| id.parse::<i32>() == Ok(r.pid)) {
+            return Ok(false);
+        }
+        let task = PathBuf::from(format!("/proc/{}/task", r.pid));
+        let exiting = |tid: i32| {
+            tid == r.pid || (tid > 1 && read_proc_start_time(tid).is_some_and(|birth| {
+                fs::read_to_string(task.join(tid.to_string()).join("stat"))
+                    .is_ok_and(|s| exiting_stat(&s, birth))
+            }))
+        };
+        for entry in fs::read_dir(&task)? {
+            let tid = entry?.file_name().to_string_lossy().parse().map_err(|_| invalid())?;
+            if !exiting(tid) { return Ok(false); }
+        }
+        for id in members("cgroup.threads")?.split_whitespace() {
+            if !exiting(id.parse().map_err(|_| invalid())?) { return Ok(false); }
+        }
+    }
+    if !exact()? { return Ok(false); }
+    if deadline.is_none() {
+        let pkg = r.process.split(':').next().ok_or_else(invalid)?;
+        backup_scope::note_breach(&c.root, r.uid / 100000, pkg, "leaf_exit_pending")?;
+        *deadline = Some(now + Duration::from_secs(1));
+        backup_scope::log_restart_boundary(log::Level::Info,
+            format_args!("CGFREEZER_EXIT_PENDING pid={} birth={}", r.pid, r.start));
+    }
+    Ok(true)
+}
+
 #[test]
 fn exiting_stat_checks_flags_and_task_birth() {
     let sample = |state, flags| {
@@ -271,18 +418,22 @@ pub(super) fn service_watches() -> io::Result<()> {
                 let text = read_events(&mut events)?;
                 Ok((events, parse_events_value(&text, "frozen") != '1'))
             })();
-            if let Some((events, check)) = watch_result(&c, &r, "open", opened)? {
+            if let Some((events, check)) = watch_result(&c, &r, "open", opened, None)? {
                 let acknowledgement_deadline = previous
                     .iter()
                     .find(|watch| {
                         watch.acknowledgement_deadline.is_some() && watch.record.text() == r.text()
                     })
                     .and_then(|watch| watch.acknowledgement_deadline);
+                let exit_deadline = previous.iter()
+                    .find(|watch| watch.exit_deadline.is_some() && watch.record.text() == r.text())
+                    .and_then(|watch| watch.exit_deadline);
                 watches.push(Watch {
                     record: r,
                     events,
                     check,
                     acknowledgement_deadline,
+                    exit_deadline,
                 });
             }
         }
@@ -290,6 +441,7 @@ pub(super) fn service_watches() -> io::Result<()> {
     }
     WATCHES.with(|list| -> io::Result<()> {
         for watch in list.borrow_mut().iter_mut() {
+            let mut checking_live_identity = false;
             let checked = (|| -> io::Result<()> {
                 let mut fd = DaemonPollFd {
                     fd: watch.events.as_raw_fd(),
@@ -303,6 +455,7 @@ pub(super) fn service_watches() -> io::Result<()> {
                 let now = Instant::now();
                 if !watch.check
                     && ready == 0
+                    && watch.exit_deadline.is_none_or(|until| now < until)
                     && watch
                         .acknowledgement_deadline
                         .is_none_or(|until| now < until)
@@ -323,12 +476,18 @@ pub(super) fn service_watches() -> io::Result<()> {
                     watch.acknowledgement_deadline = None;
                     return Ok(());
                 }
+                // A killed leader may remain populated while the last threads
+                // exit. Do not feed its empty argv to the live refreeze path.
+                // Keep the lease and event fd. Only the normal retirement
+                // checks above can remove the record, never this deadline.
+                if pending_backup_exit(&c, &watch.record, &mut watch.exit_deadline, now)? {
+                    return Ok(());
+                }
                 // An empty cgroup can report frozen=0 while its freeze request is
                 // still 1. No task can run there; a later entrant inherits the hold.
-                if read_file_c(&watch.record.path, 64)
-                    .as_deref()
-                    .map(normalize_freeze)
-                    == Some('1')
+                let observed_request = read_file_c(&watch.record.path, 64)
+                    .as_deref().map(normalize_freeze);
+                if observed_request == Some('1')
                 {
                     if parse_events_value(&text, "populated") == '0' {
                         watch.acknowledgement_deadline = None;
@@ -355,40 +514,83 @@ pub(super) fn service_watches() -> io::Result<()> {
                 watch.acknowledgement_deadline = None;
                 // Retain only the already-read event in memory until the freeze attempt.
                 let observation = format!(
-                    "pollRevents={}\nobservedEventsHex={}\n",
-                    fd.revents,
-                    hex(&text)
+                    "pollRevents={}\nobservedEventsHex={}\nobservedRequest={}\nwatchElapsedUs={}\n",
+                    fd.revents, hex(&text), observed_request.unwrap_or('?'), now.elapsed().as_micros()
                 );
                 let r = &watch.record;
-                let m = fs::metadata(&r.path)?;
-                if m.dev() != r.dev
-                    || m.ino() != r.ino
-                    || !same_process(r.pid, r.start)
-                    || parse_status_uid_c(r.pid) != r.uid
-                    || read_cmdline_c(r.pid, 512).as_deref() != Some(r.process.as_str())
-                    || cg_v2_dir_for_pid(r.pid).map(|p| p.join("cgroup.freeze"))
-                        != Some(PathBuf::from(&r.path))
-                {
-                    return Err(invalid());
-                }
                 let pkg = r.process.split(':').next().ok_or_else(invalid)?;
-                let identity =
-                    snapshot_package_target(r.pid, pkg, r.uid / 100000).ok_or_else(invalid)?;
-                queue_warning(r, Some(&observation));
-                EXPECTED_FREEZE.with(|slot| *slot.borrow_mut() = Some(identity));
-                let rc = cmd_freeze_pid_v2(r.pid, 1000, None);
-                EXPECTED_FREEZE.with(|slot| *slot.borrow_mut() = None);
-                if rc != 0 {
-                    return Err(invalid());
+                // Specialization can republish <pre-initialized> after the
+                // first freeze. A second thaw can also race the final read.
+                // Retry only a cleared request on the exact original leaf.
+                checking_live_identity = true;
+                let mut last = "identity";
+                for delay in [0, 1, 2, 4, 8, 16] {
+                    if blocked() || freeze_peer_closed() || now.elapsed() >= Duration::from_secs(1) {
+                        break;
+                    }
+                    if delay != 0 {
+                        fd.revents = 0;
+                        if unsafe { poll(&mut fd, 1, delay) } < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if fd.revents & (16 | 32) != 0 {
+                            return Err(invalid());
+                        }
+                        if fd.revents != 0 {
+                            let _ = read_events(&mut watch.events)?;
+                        }
+                    }
+                    let m = fs::metadata(&r.path)?;
+                    if m.dev() != r.dev
+                        || m.ino() != r.ino
+                        || !same_process(r.pid, r.start)
+                        || parse_status_uid_c(r.pid) != r.uid
+                        || cg_v2_dir_for_pid(r.pid).map(|p| p.join("cgroup.freeze"))
+                            != Some(PathBuf::from(&r.path))
+                    {
+                        return Err(invalid());
+                    }
+                    if delay != 0 && read_file_c(&r.path, 64).as_deref().map(normalize_freeze) != Some('0') {
+                        return Err(invalid());
+                    }
+                    let name = read_cmdline_c(r.pid, 512).ok_or_else(invalid)?;
+                    if name == "<pre-initialized>" {
+                        last = "specializing";
+                        continue;
+                    }
+                    if name != r.process {
+                        return Err(invalid());
+                    }
+                    let Some(identity) = snapshot_package_target(r.pid, pkg, r.uid / 100000) else {
+                        last = "snapshot";
+                        continue;
+                    };
+                    if identity.start_time != r.start || identity.uid != r.uid || identity.process != r.process {
+                        return Err(invalid());
+                    }
+                    checking_live_identity = false;
+                    queue_warning(r, Some(&observation));
+                    EXPECTED_FREEZE.with(|slot| *slot.borrow_mut() = Some(identity));
+                    let rc = cmd_freeze_pid_v2(r.pid, 1000, None, true);
+                    EXPECTED_FREEZE.with(|slot| *slot.borrow_mut() = None);
+                    if rc == 4 {
+                        last = "refreeze_rejected";
+                        continue;
+                    }
+                    if rc != 0 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("refreeze_rc_{rc}")));
+                    }
+                    // Never count the ioctl or the control write as frozen.
+                    let text = read_events(&mut watch.events)?;
+                    if parse_events_value(&text, "frozen") == '1' {
+                        return Ok(());
+                    }
+                    last = "thawed_again";
                 }
-                // Clear the notification generated by our own write after verifying it.
-                let text = read_events(&mut watch.events)?;
-                if parse_events_value(&text, "frozen") != '1' {
-                    return Err(invalid());
-                }
-                Ok(())
+                Err(io::Error::new(io::ErrorKind::InvalidData, last))
             })();
-            watch_result(&c, &watch.record, "service", checked)?;
+            watch_result(&c, &watch.record, "service", checked,
+                checking_live_identity.then_some(&mut watch.exit_deadline))?;
         }
         Ok(())
     })
@@ -411,6 +613,40 @@ fn deletion_watch(path: &Path) -> Option<OwnedFd> {
     (wd >= 0).then_some(fd)
 }
 
+// Android may reap /proc before kernfs removes the old leaf. Never
+// open the stale control for writing. A wakeup grants no authority:
+// callers must repeat their original process and path checks.
+pub(super) fn wait_for_unlink(path: &Path, deadline: Instant) {
+    if Instant::now() >= deadline { return; }
+    let Some(fd) = deletion_watch(path) else { return; };
+    if !path.try_exists().unwrap_or(false) { return; }
+    let mut p = DaemonPollFd { fd: fd.as_raw_fd(), events: 1, revents: 0 };
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis().min(40) as i32;
+        if left <= 0 || unsafe { poll(&mut p, 1, left) } >= 0 { break; }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted { break; }
+    }
+}
+
+#[test]
+fn unlink_wait_never_changes_a_surviving_control() {
+    let dir = std::env::temp_dir().join(format!("sb-leaf-wait-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("cgroup.freeze");
+    fs::write(&path, b"1").unwrap();
+    wait_for_unlink(&path, Instant::now() + Duration::from_millis(3));
+    assert_eq!(fs::read(&path).unwrap(), b"1");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(3));
+            fs::remove_file(&path).unwrap();
+        });
+        wait_for_unlink(&path, Instant::now() + Duration::from_millis(40));
+    });
+    assert!(!path.try_exists().unwrap());
+    fs::remove_dir(dir).unwrap();
+}
+
 fn reconcile_removal(c: &Context, r: &Record) -> io::Result<bool> {
     let start = Instant::now();
     let limit = Duration::from_millis(20); // pre-existing failure budget
@@ -425,12 +661,19 @@ fn reconcile_removal(c: &Context, r: &Record) -> io::Result<bool> {
     loop {
         // Also closes the race between the failed read and subscription.
         if retire_absent(c, r)? {
-            backup_scope::log_restart_boundary(format_args!(
+            backup_scope::log_restart_boundary(log::Level::Info, format_args!(
                 "CGFREEZER_WATCH_RETIRED pid={} elapsedUs={}",
                 r.pid,
                 start.elapsed().as_micros()
             ));
             return Ok(true);
+        }
+        // pidfd readiness can precede the last thread disappearing. Recheck
+        // after each notification instead of waiting only for directory removal.
+        match backup_scope::retire_exited_backup_leaf(c, r) {
+            Ok(true) => return Ok(true),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
         let ms = limit.saturating_sub(start.elapsed()).as_millis() as i32;
         let mut fds = [
@@ -455,7 +698,12 @@ fn reconcile_removal(c: &Context, r: &Record) -> io::Result<bool> {
             return Err(err);
         }
         if rc == 0 {
-            return retire_absent(c, r);
+            // One final check, including an unreaped but empty PID cgroup.
+            if retire_absent(c, r)? { return Ok(true); }
+            return match backup_scope::retire_exited_backup_leaf(c, r) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => retire_absent(c, r),
+                result => result,
+            };
         }
         if fds[0].revents != 0 {
             control = None;
@@ -476,8 +724,9 @@ fn reconcile_removal(c: &Context, r: &Record) -> io::Result<bool> {
 fn watch_result<T>(
     c: &Context,
     r: &Record,
-    stage: &str,
+    stage: &'static str,
     result: io::Result<T>,
+    pending: Option<&mut Option<Instant>>,
 ) -> io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -485,6 +734,12 @@ fn watch_result<T>(
             if error.kind() == io::ErrorKind::Interrupted {
                 dirty();
                 return Ok(None);
+            }
+            // A cleared restore leaf can still be exiting when refreeze
+            // fails. As for worker failure, wait on the exact birth only;
+            // pidfd readiness itself never discharges a lease.
+            if stage == "service" && error.kind() == io::ErrorKind::InvalidData {
+                backup_scope::await_respawn_exit(c, r);
             }
             let mut reconcile_error = None;
             let reconciled = (|| -> io::Result<bool> {
@@ -519,7 +774,19 @@ fn watch_result<T>(
             })();
             match reconciled {
                 Ok(true) => return Ok(None),
-                Ok(false) => {}
+                Ok(false) => {
+                    // Death may overtake the identity read or the reconciliation
+                    // itself. No mutation or rollback failure may take this path.
+                    if error.kind() == io::ErrorKind::InvalidData {
+                        if let Some(deadline) = pending {
+                            match pending_backup_exit(c, r, deadline, Instant::now()) {
+                                Ok(true) => return Ok(None),
+                                Ok(false) => {}
+                                Err(e) => reconcile_error = Some(e),
+                            }
+                        }
+                    }
+                }
                 Err(e) => reconcile_error = Some(e),
             }
             let mut observation = format!(
@@ -537,10 +804,13 @@ fn watch_result<T>(
                     hex(&e.to_string())
                 ));
             }
-            if let Err(e) =
-                evidence_observed(c, "watch_failed", Some(r), Some(&observation), false, None)
-            {
-                cgfreezer_stderr(format_args!("CGFREEZER_WATCH_EVIDENCE_FAILED error={e}"));
+            match evidence_observed(c, "watch_failed", Some(r), Some(&observation), false, None) {
+                Ok(Some(ms)) => log_first_taint(
+                    Some(r), ms, "watch_failed",
+                    &watch_log_fields(stage, &error, reconcile_error.as_ref()),
+                ),
+                Ok(None) => {}
+                Err(e) => cgfreezer_stderr(format_args!("CGFREEZER_WATCH_EVIDENCE_FAILED error={e}")),
             }
             Err(reconcile_error.unwrap_or(error))
         }
@@ -568,7 +838,7 @@ pub(super) fn private_dir(p: &Path) -> io::Result<()> {
     Ok(())
 }
 fn sync_dir(p: &Path) -> io::Result<()> {
-    File::open(p)?.sync_all()
+    super::timed(|| File::open(p)?.sync_all(), |t, d| t.sync += d)
 }
 fn lease_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
     fs::read_dir(dir)?
@@ -696,6 +966,10 @@ impl Record {
     }
 }
 fn read_record(p: &Path) -> io::Result<Record> {
+    read_record_with_suffix(p, "")
+}
+
+fn read_record_with_suffix(p: &Path, suffix: &str) -> io::Result<Record> {
     let f = fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW_NATIVE)
@@ -707,7 +981,7 @@ fn read_record(p: &Path) -> io::Result<Record> {
     let mut s = String::new();
     f.take(16385).read_to_string(&mut s)?;
     let r = Record::parse(&s)?;
-    if p.file_name().and_then(|x| x.to_str()) != Some(r.key().as_str()) {
+    if p.file_name().and_then(|x| x.to_str()) != Some(format!("{}{suffix}", r.key()).as_str()) {
         return Err(invalid());
     }
     Ok(r)
@@ -788,7 +1062,7 @@ fn worker_identity_is_live_for_entire_ledger_borrow() -> io::Result<()> {
 }
 
 pub(super) fn configure(socket: &str) -> io::Result<()> {
-    let Ok(raw) = std::env::var("SPEEDBACKUP_FREEZER_OWNER_PID") else {
+    let Ok(raw) = crate::session_config::inputs().text_speedbackup_freezer_owner_pid() else {
         return Ok(());
     };
     let owner = raw.parse::<i32>().map_err(|_| invalid())?;
@@ -903,7 +1177,7 @@ pub(super) fn prepare(pid: i32, uid: i32, path: &Path, pinned: &fs::Metadata) ->
             .as_ref()
             .is_some_and(|target| intent_matches(target, &r, pinned.dev(), pinned.ino()))
     }) {
-        backup_scope::log_restart_boundary(format_args!(
+        backup_scope::log_restart_boundary(log::Level::Error, format_args!(
             "CGFREEZER_INTENT_REJECTED pid={pid} transient={}",
             r.process == "<pre-initialized>"
         ));
@@ -949,7 +1223,15 @@ pub(super) fn prepare(pid: i32, uid: i32, path: &Path, pinned: &fs::Metadata) ->
         }
         Err(e) => return Err(e),
     }
-    persist_record(&dir, &r).map(|_| true)
+    // Invalidate under the same journal lock even on a failed directory
+    // sync after rename. A fresh daemon always rebuilds from disk.
+    dirty();
+    persist_record(&dir, &r, true)?;
+    // A watch-triggered refreeze can transfer the journal from the original
+    // worker to the event owner. Rebuild before checking the next event,
+    // otherwise retire_absent compares the old worker with the new record.
+    dirty();
+    Ok(true)
 }
 
 // Only the original writer can continue a still-unmutated intent.
@@ -1038,8 +1320,10 @@ fn retire_unfrozen_attempt(
     record: &Record,
     restore_binder: bool,
 ) -> io::Result<bool> {
-    let startup_exit = !backup_scope::admits_backup_departure(c, record);
-    if startup_exit && !backup_scope::departed_startup_target(record) {
+    let require_exit = !backup_scope::admits_backup_departure(c, record);
+    let exited = || backup_scope::departed_startup_target(record)
+        || backup_scope::departed_respawn_target(c, record);
+    if require_exit && !exited() {
         return Ok(false);
     }
     let dir = c.root.join(".cgroup_leases");
@@ -1078,7 +1362,7 @@ fn retire_unfrozen_attempt(
     // The writer has already undone the pinned request. Check both
     // membership and birth again under the journal lock. This can only
     // return a failed attempt, never a successful freeze receipt.
-    if startup_exit && (!departed || !backup_scope::departed_startup_target(record)) {
+    if require_exit && (!departed || !exited()) {
         return Ok(false);
     }
     if !departed {
@@ -1228,8 +1512,8 @@ fn restore_renamed_leaf(r: &Record, timeout: i64) -> io::Result<()> {
     complete_release(r.pid, &r.path)
 }
 
-// A durable, single-use inode for the next new leaf. The directory entry
-// is synced before admission. A populated slot IS the recovery record until
+// A single-use inode for a live kernel leaf. A populated slot is the
+// same-boot reaper's recovery record until
 // publication. Never truncate it, and never replace an existing keyed lease.
 // All transitions are serialized by the existing cross-process journal lock.
 const SLOT: &str = ".leaf-slot";
@@ -1292,8 +1576,8 @@ fn publish_slot(dir: &Path, name: &str, expected: Option<&Record>) -> io::Result
             let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
             let bad = dir.join(format!(".incomplete-{}", uuid.trim()));
             fs::rename(dir.join(name), &bad)?;
-            File::open(dir)?.sync_all()?;
-            eprintln!(
+            super::timed(|| File::open(dir)?.sync_all(), |t, d| t.sync += d)?;
+            log::warn!(
                 "LEASE_SLOT_INCOMPLETE name={name} evidence={}",
                 bad.display()
             );
@@ -1308,12 +1592,16 @@ fn publish_slot(dir: &Path, name: &str, expected: Option<&Record>) -> io::Result
     if !matches!(fs::symlink_metadata(&dest), Err(e) if e.kind()==io::ErrorKind::NotFound) {
         return Err(invalid());
     }
-    file.sync_all()?;
+    // Only a live, validated new intent can skip the storage barrier.
+    // Recovery of an interrupted slot retains its original durability.
+    if expected.is_none() {
+        file.sync_all()?;
+    }
     fs::rename(dir.join(name), dest)?;
     Ok(true)
 }
 
-fn refill_slots(dir: &Path) -> io::Result<()> {
+fn refill_slots(dir: &Path, recovery: bool) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut cold = Vec::new();
     for name in SLOTS {
@@ -1331,12 +1619,13 @@ fn refill_slots(dir: &Path) -> io::Result<()> {
             return Err(invalid());
         }
         if m.mode() & 0o200 == 0 {
-            file.sync_all()?;
+            if recovery { file.sync_all()?; }
             cold.push(file);
         }
     }
-    // A crash before this shared barrier leaves cold files ineligible.
-    sync_dir(dir)?;
+    // Restart may also have restored a populated slot. Live replenishment
+    // creates only empty spares, unusable until chmod under the lock.
+    if recovery { sync_dir(dir)?; }
     for file in cold {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
@@ -1373,20 +1662,20 @@ fn settle_slot(dir: &Path) -> io::Result<()> {
     for name in SLOTS {
         publish_slot(dir, name, None)?;
     }
-    refill_slots(dir)
+    refill_slots(dir, true)
 }
 
 fn complete_batch(dir: &Path) -> io::Result<()> {
     let _lock = journal_lock(dir)?;
-    // Earlier requests consumed a prefix. Keep the directory durability
-    // barrier on every acknowledgement, amortize only spare creation.
+    // The reaper sees the validated rename under this same lock.
+    // No mutation here persists across kernel reboot. STOP is separate.
     if let Some(last) = slot_file(dir, SLOTS[SLOTS.len() - 1])? {
         if last.metadata()?.len() != 0 {
             return Err(invalid());
         }
-        return sync_dir(dir);
+        return Ok(());
     }
-    refill_slots(dir)
+    refill_slots(dir, false)
 }
 
 pub(super) fn finish_slot() -> io::Result<()> {
@@ -1425,22 +1714,22 @@ fn stage_new(dir: &Path, r: &Record) -> io::Result<bool> {
 
     let started = std::time::Instant::now();
     if let Err(error) = file.write_all(text.as_bytes()) {
-        if let Err(cleanup) = file.set_len(0).and_then(|_| file.sync_all()) {
-            eprintln!("LEASE_SLOT_RESET_FAILED error={cleanup}");
+        if let Err(cleanup) = file.set_len(0).and_then(|_| super::timed(|| file.sync_all(), |t, d| t.sync += d)) {
+            log::warn!("LEASE_SLOT_RESET_FAILED error={cleanup}");
         }
         return Err(error);
     }
 
     // Publish under the normal key before the barrier so *all*
     // readers, including rollback and the parent, see the same record.
-    // The source name and its contents are already durable. Until
-    // settle_slot syncs the rename, startup accepts either name.
+    // A killed worker leaves either the slot or the keyed name. Both
+    // paths re-read and validate the entire record under journal_lock.
     if !publish_slot(dir, name, Some(r))? {
         return Err(invalid());
     }
     SLOT_USED.with(|used| used.set(true));
     super::leaf_sample(format_args!(
-        "CGFREEZER_JOURNAL_SLOT pid={} syncUs={}",
+        "CGFREEZER_JOURNAL_SLOT pid={} publishUs={}",
         r.pid,
         started.elapsed().as_micros()
     ));
@@ -1532,7 +1821,7 @@ fn slot_restart_preserves_identity_and_excludes_conflicts() -> io::Result<()> {
     Ok(())
 }
 
-fn persist_record(dir: &Path, r: &Record) -> io::Result<()> {
+fn persist_record(dir: &Path, r: &Record, admission: bool) -> io::Result<()> {
     let text = r.text();
     Record::parse(&text)?;
     let file = dir.join(r.key());
@@ -1563,11 +1852,20 @@ fn persist_record(dir: &Path, r: &Record) -> io::Result<()> {
     };
     f.write_all(text.as_bytes()).inspect_err(discard)?;
     let written = started.elapsed();
-    f.sync_all().inspect_err(discard)?;
+    // Re-adoption of a live lease is also a same-boot operation. Never
+    // omit a barrier for release or for records written by recovery.
+    let live = admission && !r.stopping && context().is_some_and(|c| {
+        c.daemon == r.daemon && c.daemon_start == r.daemon_start
+            && c.owner == r.owner && c.owner_start == r.owner_start
+            && r.worker == worker_id() && same_process(r.worker, r.worker_start)
+    });
+    if !live {
+        super::timed(|| f.sync_all(), |t, d| t.sync += d).inspect_err(discard)?;
+    }
     let synced = started.elapsed();
     fs::rename(&tmp, &file).inspect_err(discard)?;
     let renamed = started.elapsed();
-    sync_dir(dir)?;
+    if !live { sync_dir(dir)?; }
     let done = started.elapsed();
     if done.as_millis() >= 4 {
         super::leaf_sample(format_args!(
@@ -1652,7 +1950,7 @@ fn finish_release(pid: i32, path: &str, remove_own: bool, disarm_group: bool) ->
             r.stopping = true;
             r.worker = worker_id();
             r.worker_start = read_proc_start_time(r.worker).ok_or_else(invalid)?;
-            persist_record(&dir, &r)?;
+            persist_record(&dir, &r, false)?;
         }
     }
     // Commit every remaining Binder record's disarm before dropping ours.
@@ -1662,6 +1960,23 @@ fn finish_release(pid: i32, path: &str, remove_own: bool, disarm_group: bool) ->
     }
     Ok(())
 }
+// Final session release runs in a different worker. Parent disarm may
+// already have marked the record stopping; require the same live owners.
+pub(super) fn binder_release_lease(t: &KillTarget, path: &Path) -> io::Result<Option<(File, std::time::Instant)>> {
+    let c = context().ok_or_else(invalid)?;
+    let dir = c.root.join(".cgroup_leases");
+    let _lock = journal_lock(&dir)?;
+    let acquired = std::time::Instant::now();
+    let m = fs::metadata(path)?;
+    let key = format!("{}-{}-{}-{}.lease", t.pid, t.start_time, m.dev(), m.ino());
+    let r = read_record(&dir.join(key))?;
+    Ok((intent_matches(t, &r, m.dev(), m.ino()) && Path::new(&r.path) == path
+        && r.owner == c.owner && r.owner_start == c.owner_start
+        && r.daemon == c.daemon && r.daemon_start == c.daemon_start
+        && same_process(c.owner, c.owner_start)
+        && same_process(t.pid, t.start_time)).then_some((_lock, acquired)))
+}
+
 pub(super) fn begin_release(pid: i32, path: &str) -> io::Result<()> {
     finish_release(pid, path, false, true)
 }
@@ -1672,16 +1987,47 @@ pub(super) fn released(pid: i32, path: &str) -> io::Result<()> {
     finish_release(pid, path, true, false)
 }
 
-fn taint(c: &Context, reason: &str, record: Option<&Record>) -> io::Result<()> {
-    taint_observed(c, reason, record, None)
+// Match the private marker's field names and errno convention (0 = no
+// OS errno). Omit the reconciliation pair if there was no second error.
+fn watch_log_fields(stage: &'static str, error: &io::Error, reconcile: Option<&io::Error>) -> String {
+    let mut fields = format!(
+        " watchStage={stage} watchErrorKind={:?} watchErrno={}",
+        error.kind(), error.raw_os_error().unwrap_or(0),
+    );
+    if let Some(e) = reconcile {
+        fields.push_str(&format!(
+            " reconcileErrorKind={:?} reconcileErrno={}", e.kind(), e.raw_os_error().unwrap_or(0),
+        ));
+    }
+    fields
 }
-fn taint_observed(
-    c: &Context,
-    reason: &str,
-    record: Option<&Record>,
-    observation: Option<&str>,
-) -> io::Result<()> {
-    evidence_observed(c, reason, record, observation, false, None)
+
+#[test]
+fn watch_log_omits_private_text_and_absent_reconciliation() {
+    let denied = io::Error::from_raw_os_error(libc::EACCES);
+    let invalid = io::Error::new(io::ErrorKind::InvalidData, "private process and path");
+    assert_eq!(watch_log_fields("open", &denied, None),
+        " watchStage=open watchErrorKind=PermissionDenied watchErrno=13");
+    assert_eq!(watch_log_fields("service", &invalid, Some(&denied)),
+        " watchStage=service watchErrorKind=InvalidData watchErrno=0 reconcileErrorKind=PermissionDenied reconcileErrno=13");
+}
+
+// The temporary marker may disappear during cleanup. Mirror its first
+// failure only, without process names, paths or arbitrary error text.
+fn log_first_taint(record: Option<&Record>, ms: u128, reason: &'static str, detail: &str) {
+    let identity = record.map_or_else(String::new, |r| format!(
+        " targetPid={} targetStart={} worker={} workerStart={}", r.pid, r.start, r.worker, r.worker_start,
+    ));
+    backup_scope::log_restart_boundary(log::Level::Error, format_args!(
+        "CGFREEZER_FIRST_TAINT reason={reason} detectedUnixMs={ms}{identity}{detail}",
+    ));
+}
+
+fn taint(c: &Context, reason: &'static str, record: Option<&Record>) -> io::Result<()> {
+    if let Some(ms) = evidence_observed(c, reason, record, None, false, None)? {
+        log_first_taint(record, ms, reason, "");
+    }
+    Ok(())
 }
 struct PendingWarning {
     record: Record,
@@ -1709,13 +2055,19 @@ fn queue_warning(record: &Record, observation: Option<&str>) {
     });
 }
 pub(super) fn finish_warning(freeze_rc: i32) -> io::Result<()> {
+    defer_warning()(freeze_rc)
+}
+pub(super) fn defer_warning() -> impl FnOnce(i32) -> io::Result<()> {
     let pending = PENDING_WARNING.with(|p| p.borrow_mut().take());
+    move |freeze_rc| persist_warning(pending,freeze_rc)
+}
+fn persist_warning(pending: Option<PendingWarning>,freeze_rc:i32) -> io::Result<()> {
     if let Some(p) = pending {
         let c = context().ok_or_else(invalid)?;
         let pkg = p.record.process.split(':').next().ok_or_else(invalid)?;
-        backup_scope::note_breach(&c.root, p.record.uid / 100000, pkg)?;
+        backup_scope::note_breach(&c.root, p.record.uid / 100000, pkg, "unexpected_thaw")?;
         let observation=format!("{}snapshotPhase=after_refreeze_attempt\nrefreezeBeforeDiagnostic=true\nrefreezeResultRc={}\nrefreezeElapsedUs={}\n",p.observation,freeze_rc,p.started.elapsed().as_micros());
-        evidence_observed(
+        let _ = evidence_observed(
             &c,
             "unexpected_thaw",
             Some(&p.record),
@@ -1726,6 +2078,7 @@ pub(super) fn finish_warning(freeze_rc: i32) -> io::Result<()> {
     }
     Ok(())
 }
+// Only the creator gets the detection time. A later report cannot claim first cause.
 fn evidence_observed(
     c: &Context,
     reason: &str,
@@ -1733,7 +2086,7 @@ fn evidence_observed(
     observation: Option<&str>,
     warning: bool,
     detected: Option<u128>,
-) -> io::Result<()> {
+) -> io::Result<Option<u128>> {
     let unix_ms = detected.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1762,7 +2115,7 @@ fn evidence_observed(
             if !m.is_file() || m.uid() != 0 || m.mode() & 0o077 != 0 || m.nlink() != 1 {
                 return Err(invalid());
             }
-            return Ok(());
+            return Ok(None);
         }
         Err(e) => return Err(e),
     };
@@ -1784,7 +2137,7 @@ fn evidence_observed(
     }
     // Preserve the pre-v989 durable minimal marker contract. Optional diagnostics
     // must not introduce new errors that can bypass the existing refreeze path.
-    f.sync_all()?;
+    super::timed(|| f.sync_all(), |t, d| t.sync += d)?;
     sync_dir(&c.root)?;
     let mut diagnostic = format!(
         "diagnosticVersion=2\ndetectedUnixMs={unix_ms}\nuptimeHex={}\n",
@@ -1817,13 +2170,13 @@ fn evidence_observed(
     }
     diagnostic.push_str("diagnosticComplete=1\n");
     append_diagnostic(&mut f, &diagnostic);
-    Ok(())
+    Ok(Some(unix_ms))
 }
 
 // The durable failure marker already exists. ENOSPC/EIO on optional detail
 // only reduces evidence; the caller must still attempt its normal refreeze.
 fn append_diagnostic(f: &mut File, text: &str) {
-    if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
+    if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| super::timed(|| f.sync_all(), |t, d| t.sync += d)) {
         cgfreezer_stderr(format_args!("CGFREEZER_DIAGNOSTIC_WRITE_FAILED error={e} evidenceRetained=true recoveryContinues=true"));
     }
 }
@@ -1833,6 +2186,29 @@ fn append_diagnostic(f: &mut File, text: &str) {
 pub(super) fn recover(worker: Option<(i32, u64)>, startup: bool) -> io::Result<()> {
     recover_selected(worker, startup, None)
 }
+// A scoped join may wake when clear_child_tid fires, before /proc drops
+// the TID. Wait only for the exact joined local worker. Never authorize
+// recovery from a timer, or retry a mutation.
+fn worker_quiescent(tid: i32, joined: bool, mut alive: impl FnMut() -> bool) -> bool {
+    if !joined { return !alive(); }
+    // pidfd may reject a non-leader TID. ExitEvent also tries a per-task
+    // perf notification. Neither source can authorize replay by itself.
+    let pauses = [100, 250, 500, 1000, 2000].map(Duration::from_micros);
+    recheck_exit(tid, &pauses, || !alive())
+}
+
+#[test]
+fn recovery_requires_observed_worker_exit() {
+    let mut live = [true,true,false].into_iter();
+    assert!(worker_quiescent(-1, true, || live.next().unwrap()));
+    assert!(!worker_quiescent(-1, false, || true));
+    assert!(!worker_quiescent(-1, true, || true));
+    let tid = std::process::id() as i32;
+    let mut after_arm = [true, false].into_iter();
+    assert!(worker_quiescent(tid, true, || after_arm.next().unwrap()));
+    assert!(!worker_quiescent(tid, true, || true));
+}
+
 fn recover_selected(
     worker: Option<(i32, u64)>,
     startup: bool,
@@ -1880,17 +2256,30 @@ fn recover_selected(
             && worker.is_none()
             && r.worker == c.daemon
             && r.worker_start == c.daemon_start;
-        if mutator_alive(r.worker, r.worker_start) && !own_parent_recovery {
+        let joined = !startup && worker == Some((r.worker, r.worker_start))
+            && r.worker != worker_id() && local_core::installed();
+        if !own_parent_recovery && !worker_quiescent(r.worker, joined, || mutator_alive(r.worker, r.worker_start)) {
             return Err(invalid());
         }
         // A failed worker may leave only Binder state for the original
         // identity. Resolve it without tainting only in the inactive read/write
         // scope and only if the original kernel leaf is already thawed.
-        if !startup
-            && worker == Some((r.worker, r.worker_start))
-            && retire_unfrozen_attempt(&c, &p, &r, true)?
-        {
-            continue;
+        if !startup && worker == Some((r.worker, r.worker_start)) {
+            backup_scope::await_respawn_exit(&c, &r);
+            match retire_unfrozen_attempt(&c, &p, &r, true) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) => {
+                    // kernfs can unlink the control between open and read.
+                    // Only an independently proven departure permits retirement.
+                    if (backup_scope::admits_backup_departure(&c, &r)
+                        || backup_scope::departed_respawn_target(&c, &r))
+                        && departed_pid(r.pid, Some(r.start)) && retire_absent(&c, &r)?
+                    { continue; }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
         }
         // Invalidate output before recovery can allow the source to run.
         taint(
@@ -1995,7 +2384,7 @@ fn removed_control_reconciles_only_departed_original() -> io::Result<()> {
         stopping: false,
     };
     fs::write(&control, b"1")?;
-    persist_record(&dir, &record)?;
+    persist_record(&dir, &record, false)?;
     let watch = deletion_watch(&control).unwrap();
     assert!(!retire_absent(&c, &record)?);
     fs::remove_file(&control)?;
@@ -2018,13 +2407,41 @@ fn removed_control_reconciles_only_departed_original() -> io::Result<()> {
         &c,
         &record,
         "service",
-        Err(io::Error::from_raw_os_error(19))
+        Err(io::Error::from_raw_os_error(19)),
+        None,
     )?
     .is_none());
     assert!(!dir.join(record.key()).exists());
     record.pid = std::process::id() as i32;
     record.start = read_proc_start_time(record.pid).unwrap();
     assert!(!retire_absent(&c, &record)?);
+
+    // A live birth and a real watch error must fail closed. A later recovery
+    // attempt must neither replace the first evidence nor claim a new cause.
+    let failure = watch_result::<()>(&c, &record, "open",
+        Err(io::Error::from_raw_os_error(libc::EACCES)), None).unwrap_err();
+    assert_eq!(failure.raw_os_error(), Some(libc::EACCES));
+    let marker = root.join(".cgroup_freezer_tainted");
+    let original = fs::read_to_string(&marker)?;
+    assert!(original.contains("\nreason=watch_failed\n"));
+    assert!(original.lines().any(|line| line == "watchStage=open"));
+    assert!(original.lines().any(|line| line == "watchErrorKind=PermissionDenied"));
+    assert!(original.ends_with("diagnosticComplete=1\n"));
+    taint(&c, "worker_recovery", Some(&record))?;
+    assert_eq!(evidence_observed(&c, "startup_recovery", Some(&record), None, false, None)?, None);
+    assert_eq!(fs::read_to_string(&marker)?, original);
+    fs::remove_file(&marker)?;
+
+    // Separate incident. Keep the dynamic reason private. The Android
+    // --nocapture check also validates the emitted line and its count.
+    let old_context = CONTEXT.with(|slot| slot.replace(Some(c.clone())));
+    let old_reason = BLOCK_REASON.with(|slot| slot.replace(Some("private_fixture_reason".into())));
+    retry_block_marker();
+    retry_block_marker();
+    BLOCK_REASON.with(|slot| slot.replace(old_reason));
+    CONTEXT.with(|slot| slot.replace(old_context));
+    assert!(fs::read_to_string(&marker)?.contains("\nreason=private_fixture_reason\n"));
+    fs::remove_file(marker)?;
     fs::remove_file(dir.join(".lock"))?;
     fs::remove_dir(dir)?;
     fs::remove_dir(root)

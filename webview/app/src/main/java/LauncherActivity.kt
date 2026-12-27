@@ -9,6 +9,49 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import java.io.File
 
+// Main thread only. A repeated intent can request an interrupted launch again,
+// but cannot start a second shell or replay an earlier Binder delivery.
+private class DesktopEntryRequests {
+    private enum class State { IDLE, STARTING, INTERRUPTED, RETRY }
+    private var state = State.IDLE
+    private var dispatchedSession: android.os.IBinder? = null
+    var pending = false
+        private set
+
+    fun reset(starting: Boolean = false) {
+        state = if (starting) State.STARTING else State.IDLE
+        dispatchedSession = null
+        pending = false
+    }
+    fun dispatched(session: android.os.IBinder) {
+        reset(starting = true)
+        dispatchedSession = session
+    }
+    fun visible(session: android.os.IBinder?): Boolean =
+        session != null && session === dispatchedSession
+    fun defer() { pending = true }
+    fun interrupt(locked: Boolean) {
+        if (state == State.STARTING) state = State.INTERRUPTED
+        if (locked && state == State.INTERRUPTED) defer()
+    }
+    fun deliveryBlocked() {
+        // onPause need not be followed by onStop. A late delivery can also
+        // arrive after missingHome(), when there is no shell left to wait for.
+        if (state == State.STARTING) state = State.INTERRUPTED
+        if (state == State.INTERRUPTED || state == State.RETRY) defer()
+    }
+    fun reopen() {
+        if (state == State.INTERRUPTED || state == State.RETRY) defer()
+    }
+    fun missingHome() { state = State.RETRY }
+    fun take(resumed: Boolean, unlocked: Boolean, busy: Boolean): Boolean {
+        if (!pending || !resumed || !unlocked || busy ||
+            state == State.STARTING || state == State.INTERRUPTED) return false
+        reset()
+        return true
+    }
+}
+
 /** Public desktop entry. Commands and source paths come only from the installed package. */
 class LauncherActivity : ComponentActivity() {
     companion object {
@@ -27,23 +70,35 @@ class LauncherActivity : ComponentActivity() {
             // A provider callback can race stdout. Never block a Binder or UI
             // thread waiting for the other channel. READY remains the Dex ack.
             val main = android.os.Handler(android.os.Looper.getMainLooper())
-            val expire = Runnable { gate.complete("") }
+            // An old provider may arrive while a new launch is authenticating.
+            // Its timeout can expire only that delivery, never the new gate.
+            val delivery = gate.thenApply { it }
+            val expire = Runnable { delivery.complete("") }
             if (!main.postDelayed(expire, 20000)) return false
-            gate.thenAccept { host ->
+            delivery.thenAccept { host ->
                 main.removeCallbacks(expire)
                 main.post {
                     val launcher = waiting.get()
                     val started = runCatching {
                         if (launcher == null || active !== gate || !launcher.handingOff ||
-                            !launcher.launcherResumed || launcher.isDestroyed || launcher.isFinishing ||
-                            !session.isBinderAlive || console.substringBefore("/#") != host ||
-                            !launcher.unlocked()) return@runCatching false
+                            launcher.isDestroyed || launcher.isFinishing || !session.isBinderAlive ||
+                            console.substringBefore("/#") != host) return@runCatching false
                         active = null
+                        if (!launcher.launcherResumed || !launcher.unlocked()) {
+                            launcher.entries.deliveryBlocked()
+                            launcher.continueDesktopEntry()
+                            return@runCatching false
+                        }
                         val view = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(page))
                             .setClass(launcher, MainActivity::class.java)
                             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
                             .putExtras(Bundle(data).apply { remove("page") })
+                        // Keep startActivity and dispatched in this same main-loop
+                        // callback, before MainActivity can report its session onResume.
                         launcher.startActivity(view)
+                        // Dispatch consumes old requests, but HOME can still
+                        // interrupt this launch before MainActivity.onResume.
+                        launcher.entries.dispatched(session)
                         android.util.Log.i("SpeedBackupNative", "desktop session dispatched")
                         true
                     }.getOrDefault(false)
@@ -70,11 +125,13 @@ class LauncherActivity : ComponentActivity() {
                 launcher.clearWarm()
                 waiting.clear()
                 launcher.finish()
+            } else {
+                launcher.pendingAttachment?.invoke(host)
             }
         }
-        @JvmStatic fun backendVisible() {
+        @JvmStatic fun backendVisible(session: android.os.IBinder?) {
             val launcher = waiting.get() ?: return
-            if (launcher.handingOff && !launcher.isDestroyed) {
+            if (launcher.handingOff && !launcher.isDestroyed && launcher.entries.visible(session)) {
                 waiting.clear()
                 launcher.finish()
             }
@@ -83,13 +140,57 @@ class LauncherActivity : ComponentActivity() {
     private var diagnosticFile by mutableStateOf<File?>(null)
     private var pendingDiagnostic by mutableStateOf<LauncherDiagnostics.Attempt?>(null)
     private var launchGeneration = 0
+    // A resident OPEN uses a different Binder path from a provider launch.
+    // Retain only its public endpoint and exact Binder until this window is visible.
+    private var pendingAttachment: ((MainActivity?) -> Unit)? = null
+    private fun acceptAttachment(gate: java.util.concurrent.CompletableFuture<String>, generation: Int, attached: String) {
+        fun current() = active === gate && waiting.get() === this && generation == launchGeneration &&
+            handingOff && !isFinishing && !isDestroyed
+        if (!current()) return
+        val session = MainActivity.attachedSession(this, attached) ?: return
+        pendingAttachment = { focused ->
+            if (current() && MainActivity.attachedDesktop(this, attached, session, focused) && unlocked()) {
+                pendingAttachment = null
+                active = null
+                handingOff = false
+                checking = false
+                waiting.clear()
+                finish()
+            }
+        }
+        pendingAttachment?.invoke(null)
+        // A component-only launch (e.g. the pill) can get READY while the
+        // resident desktop is still behind this window. Never use OPEN as a
+        // provider grant, or dismiss this window until the exact host has focus.
+        val request = intent
+        fun canRaise() = current() && request === intent && reopenIntent() &&
+            launcherResumed && unlocked() && !isInMultiWindowMode && !isInPictureInPictureMode &&
+            MainActivity.attachedSession(this, attached) === session
+        if (!canRaise()) return
+        val target = MainActivity.desktopTask()?.takeIf { it.sameContext(this) } ?: return
+        authorizeDesktop { failure, manager ->
+            if (!canRaise()) return@authorizeDesktop
+            if (failure != null) {
+                pendingAttachment = null
+                active = null
+                checking = false
+                ++launchGeneration
+                showRootFailure(failure, manager)
+            } else if (target.move(this)) {
+                android.util.Log.i("SpeedBackupNative", "resident desktop task moved")
+            }
+        }
+    }
     private var shareWhenReady = false
-    private fun shareDiagnostic() {
+    private fun shareDiagnostic() = shareDiagnostic {
+        NativeToastBus.show(this, NativeLanguage.text(this, "正在準備啟動診斷"))
+    }
+    private fun shareDiagnostic(preparing: () -> Unit) {
         if (diagnosticFile == null && pendingDiagnostic != null && !shareWhenReady) {
             shareWhenReady = true
             pendingDiagnostic?.failure("launcher_home_missing", 0)
         }
-        val file = diagnosticFile ?: run { android.widget.Toast.makeText(this, NativeLanguage.text(this, "正在準備啟動診斷"), android.widget.Toast.LENGTH_SHORT).show(); return }
+        val file = diagnosticFile ?: run { preparing(); return }
         val uri = androidx.core.content.FileProvider.getUriForFile(this, packageName + ".diagnostics", file)
         val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
             type = if (file.extension == "zip") "application/zip" else "text/plain"
@@ -112,6 +213,29 @@ class LauncherActivity : ComponentActivity() {
     private var movingTask = false
     private var launcherResumed = false
     private var fallbackPending = false
+    private val entries = DesktopEntryRequests()
+    private var watchingUnlock = false
+    private val unlockHint = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+            // SCREEN_ON can precede keyguard dismissal. Never trust the event itself.
+            continueDesktopEntry()
+        }
+    }
+    private fun watchUnlock() {
+        if (watchingUnlock) return
+        val filter = android.content.IntentFilter(android.content.Intent.ACTION_USER_PRESENT).apply {
+            addAction(android.content.Intent.ACTION_SCREEN_ON)
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+            registerReceiver(unlockHint, filter, android.content.Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(unlockHint, filter)
+        watchingUnlock = true
+    }
+    private fun stopWatchingUnlock() {
+        if (!watchingUnlock) return
+        unregisterReceiver(unlockHint)
+        watchingUnlock = false
+    }
     private val warmTimeout = Runnable { fallbackFromWarm() }
     private val warmAuthTimeout = Runnable {
         if (warmTask != null && !warmAuthorized && !isFinishing && !isDestroyed) {
@@ -120,7 +244,8 @@ class LauncherActivity : ComponentActivity() {
         }
     }
     private val startupHint = Runnable {
-        if (checking && !showContent && !isFinishing && !isDestroyed) showRetry("正在開啟 SpeedBackup…")
+        if ((checking || entries.pending || fallbackPending) && !showContent && !isFinishing && !isDestroyed)
+            showRetry("正在開啟 SpeedBackup…")
     }
 
     private fun unlocked(): Boolean =
@@ -128,10 +253,15 @@ class LauncherActivity : ComponentActivity() {
         getSystemService(android.os.PowerManager::class.java)?.isInteractive == true &&
         getSystemService(android.app.KeyguardManager::class.java)?.let { !it.isKeyguardLocked && !it.isDeviceLocked } == true
 
-    private fun desktopIcon(): Boolean = intent.action == android.content.Intent.ACTION_MAIN &&
-        intent.categories == setOf(android.content.Intent.CATEGORY_LAUNCHER) && intent.component == componentName &&
+    private fun plainEntry(): Boolean = intent.component == componentName &&
         intent.data == null && intent.type == null && intent.clipData == null && intent.selector == null &&
         intent.flags and (android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION) == 0
+
+    private fun desktopIcon(): Boolean = intent.action == android.content.Intent.ACTION_MAIN &&
+        intent.categories == setOf(android.content.Intent.CATEGORY_LAUNCHER) && plainEntry()
+
+    private fun reopenIntent(): Boolean = desktopIcon() ||
+        (intent.action == null && intent.categories.isNullOrEmpty() && plainEntry())
 
     private fun clearWarm() {
         window.decorView.removeCallbacks(warmTimeout)
@@ -143,7 +273,7 @@ class LauncherActivity : ComponentActivity() {
     }
     private fun fallbackFromWarm() {
         if (warmTask == null) return
-        android.util.Log.i("SpeedBackupNative", "desktop live task unavailable; using normal entry")
+        android.util.Log.w("SpeedBackupNative", "desktop live task unavailable; using normal entry")
         clearWarm()
         fallbackPending = true
         continueDesktopEntry()
@@ -151,15 +281,31 @@ class LauncherActivity : ComponentActivity() {
     private fun continueDesktopEntry() {
         // During a cold starting window the decor intentionally suppresses its first
         // draw. Android can resume this Activity without ever giving that decor focus.
-        if (!launcherResumed || isFinishing || isDestroyed) return
+        if (!launcherResumed || isFinishing || isDestroyed || waiting.get() !== this) return
+        if (!entries.pending && !fallbackPending && warmTask == null) return
+        val ready = unlocked()
+        if (!ready) {
+            watchUnlock()
+            return
+        }
+        stopWatchingUnlock()
         if (fallbackPending) {
             fallbackPending = false
             launchBackend()
             return
         }
+        if (entries.take(launcherResumed, ready, checking)) {
+            // Retire callbacks before starting even a warm re-entry.
+            pendingAttachment = null
+            active = null
+            handingOff = false
+            ++launchGeneration
+            openDesktopEntry()
+            return
+        }
         val target = warmTask ?: return
         if (!warmAuthorized || movingTask) return
-        if (!desktopIcon() || !unlocked() || isInMultiWindowMode || isInPictureInPictureMode) {
+        if (!desktopIcon() || isInMultiWindowMode || isInPictureInPictureMode) {
             fallbackFromWarm()
             return
         }
@@ -171,11 +317,30 @@ class LauncherActivity : ComponentActivity() {
         else fallbackFromWarm()
     }
     private fun openDesktopEntry() {
-        val target = if (desktopIcon() && unlocked()) MainActivity.desktopTask()?.takeIf { it.sameContext(this) } else null
+        if (!unlocked()) {
+            entries.defer()
+            watchUnlock()
+            return
+        }
+        val target = if (desktopIcon()) MainActivity.desktopTask()?.takeIf { it.sameContext(this) } else null
         if (target == null) { launchBackend(); return }
         warmTask = target
         checking = true
         window.decorView.postDelayed(warmAuthTimeout, 30000)
+        authorizeDesktop { failure, manager ->
+            if (warmTask !== target || isFinishing || isDestroyed) return@authorizeDesktop
+            if (failure != null) {
+                clearWarm()
+                showRootFailure(failure, manager)
+            } else {
+                window.decorView.removeCallbacks(warmAuthTimeout)
+                warmAuthorized = true
+                continueDesktopEntry()
+            }
+        }
+    }
+
+    private fun authorizeDesktop(done: (RootAccessFailure?, SuManager?) -> Unit) {
         Thread({
             // Use fresh root credentials: the old console can still be alive
             // after a manager revokes this app's grant.
@@ -185,17 +350,7 @@ class LauncherActivity : ComponentActivity() {
                 null
             } catch (e: Exception) { if (e is RootAccessFailure) e else rootAccessFailure(cause = e) }
             val manager = if (failure != null) SuManager.detect() else null
-            runOnUiThread {
-                if (warmTask !== target || isFinishing || isDestroyed) return@runOnUiThread
-                if (failure != null) {
-                    clearWarm()
-                    showRootFailure(failure, manager)
-                } else {
-                    window.decorView.removeCallbacks(warmAuthTimeout)
-                    warmAuthorized = true
-                    continueDesktopEntry()
-                }
-            }
+            runOnUiThread { done(failure, manager) }
         }, "speedbackup-live-task").start()
     }
 
@@ -266,13 +421,37 @@ class LauncherActivity : ComponentActivity() {
     }
 
     override fun onResume() { super.onResume(); launcherResumed = true; continueDesktopEntry() }
-    override fun onPause() { launcherResumed = false; super.onPause() }
+    override fun onPause() {
+        launcherResumed = false
+        if (!isFinishing && checking && !unlocked()) entries.interrupt(locked = true)
+        super.onPause()
+    }
+    override fun onStop() {
+        if (!isFinishing && checking) entries.interrupt(locked = !unlocked())
+        super.onStop()
+    }
     override fun onWindowFocusChanged(focus: Boolean) { super.onWindowFocusChanged(focus); if (focus) continueDesktopEntry() }
-    override fun onDestroy() { window.decorView.removeCallbacks(startupHint); clearWarm(); super.onDestroy() }
+    override fun onDestroy() {
+        pendingAttachment = null
+        if (waiting.get() === this) {
+            active = null
+            waiting.clear()
+        }
+        stopWatchingUnlock()
+        window.decorView.removeCallbacks(startupHint)
+        clearWarm()
+        super.onDestroy()
+    }
     override fun onNewIntent(next: android.content.Intent) {
         super.onNewIntent(next)
         setIntent(next)
         if (warmTask != null && !desktopIcon()) fallbackFromWarm()
+        // Explicit component launches (including the guardian pill) can also
+        // reopen the normal entry. Only desktop icons bypass authenticated OPEN.
+        if (reopenIntent()) {
+            entries.reopen()
+            continueDesktopEntry()
+        }
     }
 
     override fun onRestart() {
@@ -287,7 +466,7 @@ class LauncherActivity : ComponentActivity() {
             startupContentInstalled = true
             setContentView(ComposeView(this).apply {
                 setContent {
-                    StartupPage(startupMessage, checking, diagnosticFile != null || pendingDiagnostic != null,
+                    StartupPage(startupMessage, checking || entries.pending || fallbackPending, diagnosticFile != null || pendingDiagnostic != null,
                         recoveryConfirmation != null, splashIconBounds, ::launchBackend, ::prepareRecovery, ::shareDiagnostic,
                         { recoveryConfirmation = null }, {
                             val token = recoveryConfirmation
@@ -350,12 +529,21 @@ class LauncherActivity : ComponentActivity() {
         setContentView(ComposeView(this).apply { setContent { AuthorizationPage(failure, manager, ::launchBackend, ::shareDiagnostic) } })
     }
     private fun launchBackend() {
-        if (checking || isFinishing || isDestroyed) return
+        if (checking || isFinishing || isDestroyed || waiting.get() !== this) return
+        if (!unlocked()) {
+            fallbackPending = true
+            watchUnlock()
+            return
+        }
+        fallbackPending = false
+        stopWatchingUnlock()
+        entries.reset(starting = true)
         checking = true
         recoveryConfirmation = null
         lastLaunchError = null
         val generation = ++launchGeneration
         val gate = java.util.concurrent.CompletableFuture<String>()
+        pendingAttachment = null
         active = gate
         pendingDiagnostic = null
         diagnosticFile = null
@@ -389,7 +577,12 @@ class LauncherActivity : ComponentActivity() {
             try {
                 val shell = checkedRootShell()
                 val rootAt = android.os.SystemClock.elapsedRealtime()
-                runOnUiThread { handingOff = true; rootFailureVisible = false }
+                runOnUiThread {
+                    if (active === gate && waiting.get() === this && generation == launchGeneration) {
+                        handingOff = true
+                        rootFailureVisible = false
+                    }
+                }
                 attempt.rootAvailable = true
                 val appearance=NativeAppearance(this)
                 val imported=quote(appearance.legacyValues(true).toString())
@@ -425,22 +618,32 @@ class LauncherActivity : ComponentActivity() {
                 } else checkNotNull(warm)
                 val replies = stdout.filter { it.startsWith("DESKTOP_READY ") }
                 val host = replies.singleOrNull()?.removePrefix("DESKTOP_READY ").orEmpty()
-                val valid = endpoint.matches(host)
+                val attached = stdout.filter { it.startsWith("DESKTOP_ATTACHED ") }
+                    .singleOrNull()?.removePrefix("DESKTOP_ATTACHED ")
+                val valid = endpoint.matches(host) && attached == null
                 gate.complete(if (result.isSuccess && valid) host else "")
                 check(replies.isEmpty() || valid) { "後端啟動回覆格式錯誤" }
                 lines.filter { it.matches(Regex("LAUNCH_(CURRENT|STAGES)( [a-z_]+=[0-9]+)+")) }
                     .forEach { android.util.Log.i("SpeedBackupNative",it) }
                 val current = lines.any { it.startsWith("LAUNCH_CURRENT console_ms=") }
-                android.util.Log.i("SpeedBackupNative", "launcher current=$current backendMs=${android.os.SystemClock.elapsedRealtime()-launchedAt} rc=${result.code}")
+                android.util.Log.println(if (result.isSuccess) android.util.Log.INFO else android.util.Log.ERROR, "SpeedBackupNative", "launcher current=$current backendMs=${android.os.SystemClock.elapsedRealtime()-launchedAt} rc=${result.code}")
                 attempt.finished(result.code)
                 check(result.isSuccess) { lines.takeLast(6).joinToString("\n").take(1024).ifBlank { "後端啟動失敗 (${result.code})" } }
                 appearance.finishImport()
+                // OPEN already awaited the resident view's Binder READY. Its
+                // receipt is not a launch authorization for the desktop provider.
+                if (attached != null && endpoint.matches(attached) && replies.isEmpty()) {
+                    runOnUiThread { acceptAttachment(gate, generation, attached) }
+                }
                 // A ready service can still be waiting for Android to show its activity.
                 // Reopening uses the existing service and keeps its work intact.
                 runOnUiThread {
                     window.decorView.postDelayed({
                         if (!isFinishing && !isDestroyed && generation == launchGeneration) {
                             checking = false
+                            entries.missingHome()
+                            continueDesktopEntry()
+                            if (generation != launchGeneration) return@postDelayed
                             if (diagnosticFile == null) pendingDiagnostic = attempt
                             showRetry("後端已啟動。如果首頁尚未顯示，請解鎖裝置後按重試。")
                         }
@@ -448,9 +651,13 @@ class LauncherActivity : ComponentActivity() {
                 }
             } catch (e: Exception) {
                 gate.complete("")
+                android.util.Log.e("SpeedBackupNative", "Launcher failure type=" + e.javaClass.simpleName)
                 attempt.failure(if (e is RootAccessFailure) "launcher_root_unavailable" else "launcher_exit_failed")
                 val manager = if (e is RootAccessFailure) SuManager.detect() else null
-                runOnUiThread { if (!isFinishing && !isDestroyed) {
+                runOnUiThread { if (!isFinishing && !isDestroyed && generation == launchGeneration) {
+                    if (active === gate) active = null
+                    pendingAttachment = null
+                    entries.reset()
                     checking = false
                     handingOff = false
                     showContent = true

@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) fn flow() -> String {
-    std::env::var("SPEEDBACKUP_SELECTION_FLOW")
+    crate::session_config::inputs().text_speedbackup_selection_flow()
         .ok()
         .filter(|v| matches!(v.as_str(), "backup" | "restore" | "remote" | "media"))
         .unwrap_or_default()
@@ -11,7 +11,7 @@ pub(super) fn flow() -> String {
 
 pub(super) fn local_cancel_ack(flow: &str) -> bool {
     matches!(flow, "backup" | "restore" | "media")
-        && std::env::var("SPEEDBACKUP_LOCAL_CANCEL_ACK").as_deref() == Ok("1")
+        && crate::session_config::inputs().text_speedbackup_local_cancel_ack().as_deref() == Ok("1")
 }
 
 fn parse_rows(text: &str, kind: &str) -> io::Result<Vec<Row>> {
@@ -128,21 +128,24 @@ fn merge_format(old: &str, fresh: &str, kind: &str, as_json: bool) -> io::Result
 }
 
 pub(crate) fn sync(args: &[String]) -> io::Result<()> {
-    if args.len() != 4 || !matches!(args[3].as_str(), "remote" | "media" | "apps") {
+    let [_, target, source, kind] = args else { return Err(err("sync LIST FRESH KIND")); };
+    sync_files(Path::new(target), Path::new(source), kind)
+}
+pub(crate) fn sync_files(target: &Path, source: &Path, kind: &str) -> io::Result<()> {
+    if !matches!(kind, "remote" | "media" | "apps") {
         return Err(err("sync LIST FRESH KIND"));
     }
-    let target = Path::new(&args[1]);
-    let fresh = read(Path::new(&args[2]))?.0;
+    let fresh = read(source)?.0;
     if !target.is_absolute() {
         return Err(err("absolute list required"));
     }
     let as_json = target.extension().and_then(|e| e.to_str()) == Some("json");
     let _lock = editor_lock()?;
-    match Session::new_kind(target, Some(&args[3])) {
+    match Session::new_kind(target, Some(kind)) {
         Ok(state) => state.save_text(&merge_format(
             &state.original,
             &fresh,
-            &args[3],
+            kind,
             as_json || is_json_list(&state.original),
         )?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -150,12 +153,12 @@ pub(crate) fn sync(args: &[String]) -> io::Result<()> {
                 let legacy = target.with_extension("txt");
                 if legacy.try_exists()? {
                     let (old_txt, _) = read(&legacy)?;
-                    merge_format(&old_txt, &fresh, &args[3], true)?
+                    merge_format(&old_txt, &fresh, kind, true)?
                 } else {
-                    serialize_json_rows(&parse_rows(&fresh, &args[3])?, &args[3])?
+                    serialize_json_rows(&parse_rows(&fresh, kind)?, kind)?
                 }
             } else {
-                parse_rows(&fresh, &args[3])?;
+                parse_rows(&fresh, kind)?;
                 fresh
             };
             super::super::publish_file::publish_bytes_guarded(
@@ -235,6 +238,10 @@ pub(super) fn from_tsv(args: &[String]) -> io::Result<()> {
     if kind != "remote-delete" {
         return Err(err("from-tsv supports remote-delete only"));
     }
+    remote_delete_rows(src, dst)
+}
+pub(super) fn remote_delete_rows(src: &Path, dst: &Path) -> io::Result<()> {
+    let kind = "remote-delete";
     let (raw, _) = read(src)?;
     let mut rows = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
@@ -537,11 +544,18 @@ fn picker_choices(body: &str, layout: &str) -> io::Result<(String, [u8; 4])> {
 }
 
 // Receipt comes from the exact edited snapshot, never a reread after HTTP save.
+impl Session {
+    fn blocked(&self, pkg: &str) -> bool {
+        self.picker_facts
+            .get(pkg)
+            .is_some_and(|(_, reason)| !reason.is_empty())
+    }
+}
 pub(super) fn save_confirmed(session: &Session, body: &str) -> io::Result<()> {
     if flow().is_empty() {
         return session.save(body);
     }
-    let layout = std::env::var("SPEEDBACKUP_PICKER_EXTRAS").unwrap_or_default();
+    let layout = crate::session_config::options().opt_speedbackup_picker_extras().to_owned();
     let (app_body, choices) = picker_choices(body, &layout)?;
     let (app_body, manual, doc) = rescue_media::split(&app_body, &flow())?;
     let body = app_body.as_str();
@@ -562,11 +576,15 @@ pub(super) fn save_confirmed(session: &Session, body: &str) -> io::Result<()> {
             ));
         }
     }
-    let output = edit(
+    // Keep temporary exclusions out of the user's editable document. Validate
+    // the complete submitted key set before constructing either projection.
+    let masked = !session.picker_facts.is_empty();
+    let output = edit_with_locks(
         &session.original,
         &session.rows,
         &complete,
         session.selection_kind.as_deref(),
+        |pkg| masked && session.blocked(pkg),
     )?;
     let mut selected = if let Some(k) = session.selection_kind.as_deref() {
         selection_rows(&output, k)?
@@ -575,6 +593,9 @@ pub(super) fn save_confirmed(session: &Session, body: &str) -> io::Result<()> {
     };
     if let Some(allowed) = &session.ssaid_packages {
         selected.retain(|r| allowed.contains(&r.pkg));
+    }
+    if masked {
+        selected.retain(|r| !session.blocked(&r.pkg));
     }
     let missing = missing_restore_labels(session)?;
     if selected
@@ -600,7 +621,7 @@ pub(super) fn save_confirmed(session: &Session, body: &str) -> io::Result<()> {
         return Err(err("請至少選擇一個項目"));
     }
     let root = PathBuf::from(
-        std::env::var_os("SPEEDBACKUP_SELECTION_REPORT")
+        crate::session_config::inputs().os_speedbackup_selection_report()
             .ok_or_else(|| err("selection report missing"))?,
     );
     let meta = fs::symlink_metadata(&root)?;
@@ -633,7 +654,7 @@ pub(super) fn save_confirmed(session: &Session, body: &str) -> io::Result<()> {
             .map(|r| format!("{}{}\n", if r.data_only { "!" } else { "" }, r.label))
             .collect::<String>()
             .into()
-    } else if is_json_list(&output) {
+    } else if masked || is_json_list(&output) {
         export_lines(
             &selected,
             session.selection_kind.as_deref().unwrap_or("apps"),
@@ -643,6 +664,9 @@ pub(super) fn save_confirmed(session: &Session, body: &str) -> io::Result<()> {
     } else {
         output.as_str().into()
     };
+    if masked {
+        fs::write(root.join("picker-filtered"), b"1")?;
+    }
     let target = root.join("approved");
     let mut file = OpenOptions::new()
         .write(true)
@@ -752,6 +776,8 @@ struct SelectionViewRow<'a> {
     apk: bool,
     display_package: &'a str,
     apk_supported: bool,
+    installed_at: u64,
+    blocked: &'static str,
     missing_metadata: bool,
     badge: Option<String>,
     removed: Option<bool>,
@@ -772,6 +798,8 @@ impl<'a> SelectionViewRow<'a> {
         Self {
             pkg: std::borrow::Cow::Borrowed(&row.pkg),
             label: &row.label,
+            installed_at: 0,
+            blocked: "",
             selected: row.enabled,
             apk: row.data_only,
             display_package,
@@ -794,7 +822,9 @@ impl serde::Serialize for SelectionViewRow<'_> {
         let archive_stem = super::super::restore_item::archive_stem(archive_name);
         let mut row = serializer.serialize_struct(
             "SelectionViewRow",
-            6 + usize::from(self.missing_metadata)
+            6 + usize::from(self.installed_at > 0)
+                + usize::from(!self.blocked.is_empty())
+                + usize::from(self.missing_metadata)
                 + usize::from(archive_stem.is_some())
                 + usize::from(self.badge.is_some())
                 + usize::from(self.removed.is_some())
@@ -803,6 +833,12 @@ impl serde::Serialize for SelectionViewRow<'_> {
         )?;
         if let Some(stem) = archive_stem {
             row.serialize_field("archiveStem", stem)?;
+        }
+        if self.installed_at > 0 {
+            row.serialize_field("installedAt", &self.installed_at)?;
+        }
+        if !self.blocked.is_empty() {
+            row.serialize_field("blocked", &self.blocked)?;
         }
         row.serialize_field("pkg", &self.pkg)?;
         row.serialize_field("label", self.label)?;
@@ -832,160 +868,31 @@ fn serialize_rows(rows: &[SelectionViewRow<'_>]) -> io::Result<String> {
     serde_json::to_string(rows).map_err(io::Error::other)
 }
 
-#[cfg(all(target_os = "android", target_arch = "aarch64"))]
-#[repr(C)]
-struct ScanNativeStat {
-    dev: u64,
-    ino: u64,
-    mode: u32,
-    nlink: u32,
-    uid: u32,
-    gid: u32,
-    rdev: u64,
-    pad1: u64,
-    size: i64,
-    blksize: i32,
-    pad2: i32,
-    blocks: i64,
-    times: [i64; 6],
-    unused: [u32; 2],
-}
-#[cfg(all(target_os = "android", target_arch = "aarch64"))]
-const _: () = {
-    assert!(std::mem::size_of::<ScanNativeStat>() == 128);
-    assert!(std::mem::offset_of!(ScanNativeStat, mode) == 16);
-    assert!(std::mem::offset_of!(ScanNativeStat, size) == 48);
-};
-#[cfg(all(target_os = "android", target_arch = "aarch64"))]
-extern "C" {
-    fn fstatat(
-        fd: std::os::raw::c_int,
-        path: *const std::os::raw::c_char,
-        buf: *mut ScanNativeStat,
-        flags: std::os::raw::c_int,
-    ) -> std::os::raw::c_int;
-}
+use crate::speedscan::picker_scan;
 
-fn scan_excluded(name: &[u8], depth: usize, external: bool) -> bool {
-    if external && name.starts_with(b"Backup_") {
-        return true;
-    }
-    if depth == 0 {
-        if external {
-            return matches!(name, b"cache" | b"QQ" | b"Telegram");
-        } else {
-            return matches!(
-                name,
-                b".ota" | b"cache" | b"lib" | b"code_cache" | b"no_backup"
-            );
-        }
-    }
-    false
-}
-
-fn exact_dir_bytes(
-    root: &Path,
-    external: bool,
+fn package_bytes(
+    pkg: &str,
+    user: &str,
     cancel: &std::sync::atomic::AtomicBool,
+    costs: &mut [u64; 5],
+    scans: &picker_scan::Readers,
 ) -> Option<u64> {
-    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-    use std::os::fd::AsRawFd;
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-    let meta = fs::symlink_metadata(root).ok()?;
-    if meta.file_type().is_symlink() {
-        return None;
-    }
-    if meta.is_file() {
-        return Some(meta.len());
-    }
-    if !meta.is_dir() {
-        return None;
-    }
-    let mut total = 0u64;
-    let mut seen_inodes = std::collections::HashSet::<(u64, u64)>::new();
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
+    let android = format!("/data/media/{user}/Android");
+    let ce = format!("/data/user/{user}");
+    let de = format!("/data/user_de/{user}");
+    let mut total = None;
+    for (&entry, cost) in crate::speedscan::APP_ENTRIES.iter().zip(costs) {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
+            return None;
         }
-        if depth > 48 {
-            continue;
-        }
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-        let dir_fd = OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                speedbackup_native_rs::O_NOFOLLOW_NATIVE
-                    | speedbackup_native_rs::O_DIRECTORY_NATIVE
-                    | 0x800,
-            )
-            .open(&dir)
-            .ok();
-        for entry in rd.flatten() {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                return Some(total);
-            }
-            let name_os = entry.file_name();
-            let name_bytes = name_os.as_bytes();
-            if scan_excluded(name_bytes, depth, external) {
-                continue;
-            }
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_symlink() {
-                    continue;
-                }
-                if ft.is_dir() {
-                    stack.push((entry.path(), depth + 1));
-                    continue;
-                }
-                if ft.is_file() {
-                    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-                    if let Some(ref dfd) = dir_fd {
-                        if let Ok(cname) = std::ffi::CString::new(name_bytes) {
-                            let mut st = std::mem::MaybeUninit::<ScanNativeStat>::zeroed();
-                            if unsafe {
-                                fstatat(dfd.as_raw_fd(), cname.as_ptr(), st.as_mut_ptr(), 0x100)
-                            } == 0
-                            {
-                                let st = unsafe { st.assume_init() };
-                                if (st.mode & 0o170000) == 0o100000 && st.size > 0 {
-                                    if st.nlink <= 1 || seen_inodes.insert((st.dev, st.ino)) {
-                                        total = total.saturating_add(st.size as u64);
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    if let Ok(m) = entry.metadata() {
-                        if m.is_file() && (m.nlink() <= 1 || seen_inodes.insert((m.dev(), m.ino())))
-                        {
-                            total = total.saturating_add(m.len());
-                        }
-                    }
-                    continue;
-                }
-            }
-            let p = entry.path();
-            let Ok(m) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if m.file_type().is_symlink() {
-                continue;
-            }
-            if m.is_file() {
-                if m.nlink() <= 1 || seen_inodes.insert((m.dev(), m.ino())) {
-                    total = total.saturating_add(m.len());
-                }
-            } else if m.is_dir() {
-                stack.push((p, depth + 1));
-            }
+        let path = crate::speedscan::path_for_backup_entry(entry, &android, &ce, &de, pkg);
+        let external = crate::speedscan::external_entry(entry);
+        if let Some(bytes) = picker_scan::measure_with(Path::new(&path), external, cancel, scans) {
+            *cost = bytes;
+            total = Some(total.unwrap_or(0u64).saturating_add(bytes));
         }
     }
-    Some(total)
+    total
 }
 
 fn index_apk_dirs() -> BTreeMap<String, PathBuf> {
@@ -1030,14 +937,14 @@ fn index_apk_dirs() -> BTreeMap<String, PathBuf> {
 }
 
 fn sum_apk_files(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
     let rd = fs::read_dir(dir).ok()?;
     let mut total = 0u64;
     let mut found = false;
     for e in rd.flatten() {
         let p = e.path();
-        if p.extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+        if p.extension().is_some_and(|ext| ext == "apk")
+            && !e.file_name().as_bytes().starts_with(b".")
         {
             if let Ok(m) = fs::symlink_metadata(&p) {
                 if m.is_file() {
@@ -1106,6 +1013,7 @@ fn sum_named_files(dir: &Path, names: &[&str]) -> Option<u64> {
 }
 
 fn backup_picker_bytes(
+    scans: &picker_scan::Readers,
     id: &str,
     user: &str,
     cfg: Option<&Path>,
@@ -1119,7 +1027,15 @@ fn backup_picker_bytes(
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                if let Some(b) = exact_dir_bytes(&p, false, cancel) {
+                crate::cpu_affinity::work_event();
+                let lower = p
+                    .to_str()
+                    .and_then(crate::speedscan::backup_storage::lower)
+                    .map(PathBuf::from)
+                    .filter(|x| x.is_dir());
+                if let Some(b) =
+                    picker_scan::measure_with(lower.as_deref().unwrap_or(&p), true, cancel, scans)
+                {
                     total = total.saturating_add(b);
                 }
             }
@@ -1138,8 +1054,9 @@ fn backup_picker_bytes(
             {
                 total = total.saturating_add(b);
             }
-            if let Some(b) = exact_dir_bytes(&de_base.join("app_parts"), false, cancel)
-                .or_else(|| exact_dir_bytes(&ce_base.join("app_parts"), false, cancel))
+            if let Some(b) = scans
+                .preview(&de_base.join("app_parts"), false, cancel)
+                .or_else(|| scans.preview(&ce_base.join("app_parts"), false, cancel))
             {
                 total = total.saturating_add(b);
             }
@@ -1281,6 +1198,8 @@ fn offered_pickers_from_layout(layout: &str) -> Vec<String> {
 }
 
 pub(super) struct AsyncSizeScanner {
+    scans: picker_scan::Shared,
+    costs: std::sync::Arc<std::sync::Mutex<Vec<(String, [u64; 5])>>>,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1304,7 +1223,7 @@ impl AsyncSizeScanner {
         }
         let sess = session?;
         let pickers = offered_pickers_from_layout(
-            &std::env::var("SPEEDBACKUP_PICKER_EXTRAS").unwrap_or_default(),
+            crate::session_config::options().opt_speedbackup_picker_extras(),
         );
         if sess.rows.is_empty() && pickers.is_empty() {
             return None;
@@ -1321,18 +1240,29 @@ impl AsyncSizeScanner {
         let cancel_c = cancel.clone();
         let rev_c = revision.clone();
         let ent_c = entries.clone();
+        let costs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scans = picker_scan::Shared::default();
+        let scans_c = scans.clone();
+        let costs_c = costs.clone();
         if mode == "restore" {
             let parent = sess.parent.clone();
             let mut items: Vec<(String, String)> =
                 pickers.into_iter().map(|p| (p, String::new())).collect();
-            items.extend(sess.rows.iter().map(|r| (r.pkg.clone(), r.label.clone())));
+            items.extend(
+                sess.rows
+                    .iter()
+                    .filter(|r| !sess.blocked(&r.pkg))
+                    .map(|r| (r.pkg.clone(), r.label.clone())),
+            );
             if std::thread::Builder::new()
                 .name("sb-size-restore".into())
                 .spawn(move || {
+                    crate::cpu_affinity::worker(crate::cpu_affinity::Job::Guard);
                     for (pkg, label) in items {
                         if cancel_c.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
+                        crate::cpu_affinity::work_event();
                         if pkg.starts_with("@picker:") {
                             if let Some(b) = restore_picker_bytes(&pkg, &parent) {
                                 if let Ok(mut g) = ent_c.lock() {
@@ -1398,7 +1328,7 @@ impl AsyncSizeScanner {
                 return None;
             }
         } else {
-            let host_user = std::env::var("SPEEDBACKUP_HOST_USER")
+            let host_user = crate::session_config::inputs().text_speedbackup_host_user()
                 .ok()
                 .filter(|v| v.bytes().all(|b| b.is_ascii_digit()) && !v.is_empty())
                 .unwrap_or_else(|| "0".into());
@@ -1407,29 +1337,38 @@ impl AsyncSizeScanner {
             let mut seen = BTreeSet::new();
             let mut pkgs = Vec::with_capacity(sess.rows.len());
             for r in sess.rows.iter().take(20) {
-                if package(&r.pkg) && seen.insert(r.pkg.clone()) {
+                if !sess.blocked(&r.pkg) && package(&r.pkg) && seen.insert(r.pkg.clone()) {
                     pkgs.push(r.pkg.clone());
                 }
             }
             for r in sess.rows.iter().filter(|r| r.enabled) {
-                if package(&r.pkg) && seen.insert(r.pkg.clone()) {
+                if !sess.blocked(&r.pkg) && package(&r.pkg) && seen.insert(r.pkg.clone()) {
                     pkgs.push(r.pkg.clone());
                 }
             }
             for r in &sess.rows {
-                if package(&r.pkg) && seen.insert(r.pkg.clone()) {
+                if !sess.blocked(&r.pkg) && package(&r.pkg) && seen.insert(r.pkg.clone()) {
                     pkgs.push(r.pkg.clone());
                 }
             }
             if std::thread::Builder::new()
                 .name("sb-size-coord".into())
                 .spawn(move || {
+                    let width = crate::cpu_affinity::worker_width(crate::cpu_affinity::Job::Guard);
+                    let readers = picker_scan::Readers::new(scans_c, width);
                     let apk_dirs = std::sync::Arc::new(index_apk_dirs());
+                    crate::cpu_affinity::work_event();
                     let pkgs = std::sync::Arc::new(pkgs);
                     let next_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let workers = std::thread::available_parallelism()
-                        .map(|n| n.get().clamp(4, 8))
-                        .unwrap_or(6);
+                    // Affinity narrows available_parallelism, but these I/O workers
+                    // can overlap stat calls on the same fast CPUs.
+                    let workers = if crate::cpu_affinity::parallel_ready(width) {
+                        crate::cpu_affinity::PREFERRED_LANES
+                    } else {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get().clamp(4, 8))
+                            .unwrap_or(6)
+                    };
                     let mut handles = Vec::with_capacity(workers + 1);
                     if !pickers.is_empty() {
                         let wake = wake.clone();
@@ -1438,6 +1377,8 @@ impl AsyncSizeScanner {
                         let rev_p = rev_c.clone();
                         let user_p = host_user.clone();
                         let cfg_p = cfg_owned.clone();
+                        let scans_p = readers.clone();
+                        let seed = crate::cpu_affinity::inherit();
                         if let Ok(h) = std::thread::Builder::new()
                             .name("sb-size-picker".into())
                             .spawn(move || {
@@ -1448,7 +1389,9 @@ impl AsyncSizeScanner {
                                     if cancel_p.load(std::sync::atomic::Ordering::Relaxed) {
                                         break;
                                     }
+                                    seed.event();
                                     if let Some(b) = backup_picker_bytes(
+                                        &scans_p,
                                         &id,
                                         &user_p,
                                         cfg_p.as_deref(),
@@ -1478,64 +1421,54 @@ impl AsyncSizeScanner {
                         let ent_w = ent_c.clone();
                         let rev_w = rev_c.clone();
                         let user_w = host_user.clone();
+                        let costs_w = costs_c.clone();
+                        let scans_w = readers.clone();
+                        let seed = crate::cpu_affinity::inherit();
                         if let Ok(h) =
                             std::thread::Builder::new()
                                 .name("sb-size-w".into())
-                                .spawn(move || loop {
-                                    if cancel_w.load(std::sync::atomic::Ordering::Relaxed) {
-                                        break;
-                                    }
-                                    let i =
-                                        idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    let Some(pkg) = pkgs_ref.get(i) else {
-                                        break;
-                                    };
-                                    let apk_b = apk_ref.get(pkg).and_then(|d| sum_apk_files(d));
-                                    let mut data_total = 0u64;
-                                    let mut has_data = false;
-                                    let u_dir = PathBuf::from(format!("/data/user/{user_w}/{pkg}"));
-                                    if let Some(b) = exact_dir_bytes(&u_dir, false, &cancel_w) {
-                                        data_total = data_total.saturating_add(b);
-                                        has_data = true;
-                                    }
-                                    let de_dir =
-                                        PathBuf::from(format!("/data/user_de/{user_w}/{pkg}"));
-                                    if let Some(b) = exact_dir_bytes(&de_dir, false, &cancel_w) {
-                                        data_total = data_total.saturating_add(b);
-                                        has_data = true;
-                                    }
-                                    let ext_dir = PathBuf::from(format!(
-                                        "/data/media/{user_w}/Android/data/{pkg}"
-                                    ));
-                                    if let Some(b) = exact_dir_bytes(&ext_dir, true, &cancel_w) {
-                                        data_total = data_total.saturating_add(b);
-                                        has_data = true;
-                                    }
-                                    let obb_dir = PathBuf::from(format!(
-                                        "/data/media/{user_w}/Android/obb/{pkg}"
-                                    ));
-                                    if let Some(b) = exact_dir_bytes(&obb_dir, true, &cancel_w) {
-                                        data_total = data_total.saturating_add(b);
-                                        has_data = true;
-                                    }
-                                    if cancel_w.load(std::sync::atomic::Ordering::Relaxed) {
-                                        break;
-                                    }
-                                    if apk_b.is_some() || has_data {
-                                        if let Ok(mut g) = ent_w.lock() {
-                                            g.insert(
-                                                pkg.clone(),
-                                                (apk_b, has_data.then_some(data_total)),
-                                            );
+                                .spawn(move || {
+                                    loop {
+                                        if cancel_w.load(std::sync::atomic::Ordering::Relaxed) {
+                                            break;
                                         }
-                                        rev_w.fetch_add(1, std::sync::atomic::Ordering::Release);
-                                        let _ = wake.send(&[1]);
+                                        let i = idx_ref
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let Some(pkg) = pkgs_ref.get(i) else {
+                                            break;
+                                        };
+                                        seed.event();
+                                        let apk_b = apk_ref.get(pkg).and_then(|d| sum_apk_files(d));
+                                        let mut cost = [0u64; 5];
+                                        let data = package_bytes(
+                                            pkg, &user_w, &cancel_w, &mut cost, &scans_w,
+                                        );
+                                        if data.is_some_and(|v| v > 0) {
+                                            if let Ok(mut hints) = costs_w.lock() {
+                                                hints.push((pkg.clone(), cost));
+                                            }
+                                        }
+                                        if cancel_w.load(std::sync::atomic::Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        if apk_b.is_some() || data.is_some() {
+                                            if let Ok(mut g) = ent_w.lock() {
+                                                g.insert(pkg.clone(), (apk_b, data));
+                                            }
+                                            rev_w
+                                                .fetch_add(1, std::sync::atomic::Ordering::Release);
+                                            let _ = wake.send(&[1]);
+                                        }
+                                    }
+                                    if !cancel_w.load(std::sync::atomic::Ordering::Relaxed) {
+                                        scans_w.assist_worker(&seed);
                                     }
                                 })
                         {
                             handles.push(h);
                         }
                     }
+                    drop(readers);
                     for h in handles {
                         let _ = h.join();
                     }
@@ -1548,11 +1481,39 @@ impl AsyncSizeScanner {
             }
         }
         Some(Self {
+            scans,
+            costs,
             done,
             cancel,
             revision,
             entries,
         })
+    }
+    // A selection can close while workers are still scanning. Never wait for them.
+    // Once submission succeeds, hand off completed roots only. The formal
+    // scanner verifies them and walks every missing root without joining workers.
+    pub(super) fn finish_for_backup(&self) -> Option<()> {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = PathBuf::from(crate::session_config::inputs().os_speedbackup_selection_report()?);
+        let _ = picker_scan::save(&dir, &self.scans);
+        let costs = std::mem::take(&mut *self.costs.try_lock().ok()?);
+        if costs.is_empty() {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&costs).ok()?;
+        if bytes.len() > crate::speedscan::MAX_COSTS {
+            return None;
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(".picker-costs"))
+            .ok()?
+            .write_all(&bytes)
+            .ok()
     }
     pub(super) fn publish_due(&self, known: u64, elapsed: Duration) -> bool {
         self.done.load(std::sync::atomic::Ordering::Acquire)
@@ -1617,7 +1578,11 @@ fn display_package<'a>(
             }
         })
 }
-pub(super) fn list_data(session: Option<&Session>, kind: Option<&str>) -> io::Result<String> {
+pub(super) fn list_data(
+    session: Option<&Session>,
+    kind: Option<&str>,
+    facts: &mut BTreeMap<String, (u64, &'static str)>,
+) -> io::Result<String> {
     let current = session.map(|s| s.rows.as_slice()).unwrap_or(&[]);
     // Metadata is display-only: retain the synthetic selection IDs used by save/draft.
     let packages = session.map(|s| icon_package_names(s)).unwrap_or_default();
@@ -1625,7 +1590,7 @@ pub(super) fn list_data(session: Option<&Session>, kind: Option<&str>) -> io::Re
         .map(missing_restore_labels)
         .transpose()?
         .unwrap_or_default();
-    let Some(root) = std::env::var_os("SPEEDBACKUP_SELECTION_REPORT") else {
+    let Some(root) = crate::session_config::inputs().os_speedbackup_selection_report() else {
         return serialize_rows(
             &current
                 .iter()
@@ -1660,11 +1625,33 @@ pub(super) fn list_data(session: Option<&Session>, kind: Option<&str>) -> io::Re
         .iter()
         .map(|r| selection_key(r, kind.is_some()))
         .collect();
+    let mut picker = std::collections::HashMap::new();
     let mut xposed = BTreeSet::new();
     let mut roles = BTreeMap::new();
     if let Ok((inventory, _)) = read(&root.join("inventory")) {
         roles = default_roles(&inventory);
+        let collect = matches!(flow().as_str(), "backup" | "restore" | "remote");
         for line in inventory.lines() {
+            if let Some(tail) = line.strip_prefix("#META\tpicker\t") {
+                if collect {
+                    let mut parts = tail.split('\t');
+                    if let (Some(pkg), Some(time), Some(state), None) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                    {
+                        let reason = match state {
+                            "playing" => "playing",
+                            "running" => "running",
+                            "-" => "",
+                            _ => continue,
+                        };
+                        picker.insert(pkg.to_owned(), (time.parse::<u64>().unwrap_or(0), reason));
+                    }
+                }
+                continue;
+            }
+            if line.starts_with("#META\t") {
+                continue;
+            }
             let f: Vec<_> = line.split_whitespace().collect();
             if f.len() == 3 && package(f[1]) && f[2].split('|').any(|v| v == "xposed") {
                 xposed.insert(f[1].to_owned());
@@ -1730,6 +1717,17 @@ pub(super) fn list_data(session: Option<&Session>, kind: Option<&str>) -> io::Re
             });
         }
         let mut row = SelectionViewRow::new(r, display, kind);
+        if let Some(&(time, reason)) = picker.get(display) {
+            if !reason.is_empty() {
+                facts.insert(r.pkg.clone(), (time, reason));
+            }
+            row.installed_at = time;
+            row.blocked = reason;
+            if !reason.is_empty() {
+                row.selected = false;
+                row.apk = false;
+            }
+        }
         row.badge = Some(badge.join(" · "));
         row.removed = Some(false);
         row.mark_missing(missing.contains(&r.label));
@@ -1769,9 +1767,22 @@ pub(super) fn list_data(session: Option<&Session>, kind: Option<&str>) -> io::Re
 #[cfg(test)]
 mod tests {
     #[test]
+    fn picker_locks_preserve_preferences_and_reject_partial_updates() {
+        let original = "A org.test.a\nB org.test.b\n";
+        let parsed = rows(original).unwrap();
+        let lock = |pkg: &str| pkg == "org.test.a";
+        let body = "org.test.a\t0\t1\norg.test.b\t1\t0\n";
+        let saved = edit_with_locks(original, &parsed, body, None, lock).unwrap();
+        let view = rows(&saved).unwrap();
+        assert!(view[0].enabled && !view[0].data_only && view[1].enabled);
+        assert!(edit_with_locks(original, &parsed, "org.test.b\t1\t0", None, lock).is_err());
+    }
+
+    #[test]
     fn remote_refresh_drops_stale_media_with_missing_index() {
         for json in [false, true] {
-            let next = super::merge_format("App\nMedia\nA.tar.zst\n", "App\n", "remote", json).unwrap();
+            let next =
+                super::merge_format("App\nMedia\nA.tar.zst\n", "App\n", "remote", json).unwrap();
             let rows = super::parse_rows(&next, "remote").unwrap();
             assert_eq!(rows.len(), 1);
             assert!(rows[0].enabled && rows[0].label == "App");
@@ -1779,8 +1790,30 @@ mod tests {
     }
 
     #[test]
+    fn early_backup_does_not_wait_for_producers() {
+        let scanner = super::AsyncSizeScanner {
+            scans: Default::default(),
+            costs: Default::default(),
+            done: Default::default(),
+            cancel: Default::default(),
+            revision: Default::default(),
+            entries: Default::default(),
+        };
+        // A busy producer must never block admission or mark incomplete data done.
+        {
+            let _receipts = scanner.scans.lock().unwrap();
+            let _costs = scanner.costs.lock().unwrap();
+            let _ = scanner.finish_for_backup();
+            assert!(scanner.cancel.load(std::sync::atomic::Ordering::Acquire));
+            assert!(!scanner.done.load(std::sync::atomic::Ordering::Acquire));
+        }
+    }
+
+    #[test]
     fn sizes_conditional_snapshot() {
         let scanner = super::AsyncSizeScanner {
+            scans: Default::default(),
+            costs: Default::default(),
             done: Default::default(),
             cancel: Default::default(),
             revision: Default::default(),
@@ -2055,7 +2088,13 @@ mod tests {
         assert_eq!(paths.len(), 1);
         let cancel = std::sync::atomic::AtomicBool::new(false);
         assert_eq!(
-            backup_picker_bytes("@picker:media", "0", Some(&cfg), &cancel),
+            backup_picker_bytes(
+                &Default::default(),
+                "@picker:media",
+                "0",
+                Some(&cfg),
+                &cancel
+            ),
             Some(1234 + 999)
         );
         let _ = fs::remove_dir_all(&base);
@@ -2091,7 +2130,7 @@ pub(crate) fn timeline_entry(list: &Path, mode: &str) -> io::Result<Option<(Stri
             return Err(err("Maps backup name"));
         }
         let root = if remote {
-            PathBuf::from(std::env::var_os("TMPDIR").ok_or_else(|| err("TMPDIR"))?)
+            PathBuf::from(crate::session_config::inputs().os_tmpdir().ok_or_else(|| err("TMPDIR"))?)
                 .join(".stream_appdetails_bundle")
         } else {
             state.parent.clone()

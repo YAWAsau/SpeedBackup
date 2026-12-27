@@ -103,6 +103,53 @@ class Admission {
             subprocess.run(["javac", "-proc:none", str(source)], check=True)
             subprocess.run(["java", "-ea", "-cp", tmp, "Frames"], check=True)
 
+    def test_pending_ime_is_a_warning_after_both_guard_release_passes(self):
+        root = Path(__file__).resolve().parents[1]
+        batch = (root / "rust/src/tasks/restore_batch.rs").read_text(encoding="utf8")
+        for flag in ("false", "true"):
+            released = batch.index(f"guard::after_state(job, {flag})")
+            retry = batch.index(f"if released {{ failed |= guard::finish_ime(job, {flag}).is_err(); }}")
+            self.assertLess(released, retry)
+        self.assertLess(retry, batch.index("RESTORE_IME_SELECTION_PENDING"))
+        warning = batch.split("if job.restore_docs.ime_selection.borrow().is_some() {")[1].split("\n    }")[0]
+        self.assertIn("log::Level::Warn", warning)
+        self.assertNotIn("operation_problem(", warning)
+        self.assertNotIn("failed =", warning)
+
+    @unittest.skipUnless(shutil.which("rustc"), "rustc required")
+    def test_ime_stop_observation_and_release_receipts(self):
+        root = Path(__file__).resolve().parents[1] / "rust/src"
+        guard = (root / "guard/guard_orchestrator.rs").read_text(encoding="utf8")
+        settings = (root / "android/android_settings.rs").read_text(encoding="utf8")
+        post = (root / "storage/post_state.rs").read_text(encoding="utf8")
+        start = guard[guard.index("let stopped = app.stop_for_prepare(id);"):guard.index("owner.freeze_mode(!quiet_only)")]
+        self.assertLess(start.index("provisional = observation.ok()"), start.index("if !stopped || switched"))
+        self.assertLess(start.index("let rebound = ime_before_stop"), start.index("check(app.stop_for_prepare(id))?"))
+        self.assertLess(start.index("check(app.stop_for_prepare(id))?"), start.index("s.confirm_rebound("))
+        self.assertRegex(guard, r"owner\.finish\(false\)\.inspect_err\([\s\S]{1,200}s\.release_failed\(pkg\)")
+        self.assertIn("check(!j.restore_docs.release_uncertain.get()", guard)
+        self.assertIn("release_once(&job.restore_docs.release_uncertain,", post)
+
+        # Exercise the production state transitions, including revocation
+        # after another user selection and a lost release acknowledgement.
+        body = """mod guard {
+type Result<T=()> = std::io::Result<T>;
+fn check(ok:bool)->Result { ok.then_some(()).ok_or(std::io::ErrorKind::InvalidData.into()) }
+"""
+        body += guard[guard.index("pub(super) struct ImeSelection"):guard.index("fn ime_before_stop(")]
+        body += guard[guard.index("fn confirm_ime("):guard.index("pub(super) fn finish_ime(")]
+        body += guard[guard.index("#[test]\nfn ime_retry_retires"):guard.index("pub(super) fn pin_ime(")]
+        body += post[post.index("fn release_once("):post.index("fn finish(job:")]
+        body += "}\nmod settings {\ntype Result<T> = std::result::Result<T, i32>;\n"
+        body += settings[settings.index("fn component("):settings.index("pub(crate) fn stopped_ime(")]
+        body += settings[settings.index("#[test]\nfn ime_stop_observes"):settings.index("pub(crate) fn reselect_ime(")]
+        body += settings[settings.index("#[test]\nfn ime_retry_never"):settings.index("impl InputServices {")]
+        body += "}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "ime_test.exe"
+            subprocess.run(["rustc", "--test", "--edition=2021", "-", "-o", exe], input=body.encode(), check=True)
+            subprocess.run([exe], check=True)
+
     @unittest.skipUnless(shutil.which("java") and shutil.which("javac"), "JDK required")
     def test_respawn_stop_requires_role_exclusion(self):
         dex = Path(__file__).resolve().parents[1] / "dex/app/src/main/java/com/xayah/dex"
@@ -111,7 +158,15 @@ class Admission {
         gate = hidden.split("private static void requireSameRestoreTarget(")[1].split("\n    }")[0]
         self.assertIn("!ProcessObserverUtil.canStopRestoreRespawn(user, pkg, st.st_uid)", gate)
         clear = hidden.split("private static String conditionalClear(")[1].split("\n    }")[0]
-        self.assertLess(clear.index("requireSameRestoreTarget("), clear.index("forceStopPackageNoThrow("))
+        settle = clear.index("awaitRestoreRespawn(")
+        stop = clear.index("forceStopPackageNoThrow(")
+        exited = clear.index("awaitRestoreExit(")
+        self.assertLess(clear.index("requireSameRestoreTarget("), settle)
+        self.assertIn("requireSameRestoreTarget(", clear[settle:stop])
+        self.assertIn("watchRestoreExit(", clear[settle:stop])
+        self.assertLess(clear.index("deaths.snapshot()"), stop)
+        self.assertLess(stop, exited)
+        self.assertIn("requireSameRestoreTarget(", clear[exited:clear.index("NativeFileClient.run(", exited)])
         start = observer.index("static boolean canStopRestoreRespawn(")
         method = observer[start:observer.index("private static String resolveDefaultHomePackage", start)]
         method = method.replace("android.view.inputmethod.InputMethod.SERVICE_INTERFACE", '"ime"')
@@ -225,8 +280,26 @@ class Roles {
         guard = (src / "guard/guard_orchestrator.rs").read_text(encoding="utf8")
         extract = (src / "tasks/extract.rs").read_text(encoding="utf8")
         dex = (root / "dex/app/src/main/java/com/xayah/dex/HiddenApiUtil.java").read_text(encoding="utf8")
-        self.assertRegex(guard, r"if legacy_ime\(pkg, &roles.home, &roles.ime\) \{[^}]+return Ok\(WriterPolicy::QuietIme")
-        self.assertRegex(extract, r"guard::WriterPolicy::QuietIme\(socket, token\) =>[\s\S]*?quiet = Some\(q\);")
+        start = guard[guard.index("pub(super) fn start(", guard.index("struct RestoreGuard")):guard.index("fn legacy_role(")]
+        stop = start.index("let stopped = app.stop_for_prepare(id);")
+        arm = start.index("owner.freeze_mode(!quiet_only)")
+        self.assertLess(stop, arm)
+        self.assertIn("if !stopped || switched", start[stop:arm])
+        # A failed stop may retry only after a verified background rebound.
+        retry = start[stop:arm]
+        self.assertIn("if stopped && scan == 0", retry)
+        self.assertLess(retry.index("check(scan == 124 && rebound_in_background("),
+                        retry.index("check(app.stop_for_prepare(id))?"))
+        self.assertIn("check(owner.frozen())", start[arm:])
+        writer = guard[guard.index("pub(super) fn writer_policy("):guard.index("pub(super) fn clear_policy(")]
+        self.assertIn("let legacy = legacy_role(pkg, &roles.home, &roles.ime);", writer)
+        self.assertIn("check(token == expected)?", writer)
+        self.assertIn("held && token && action == \"refresh\"", writer)
+        self.assertRegex(writer, r"else if legacy \|\| crate::procwait::wait_scan_into\([^{}]+== 0\s*\{\s*return Ok\(WriterPolicy::QuietIme\(socket.into\(\), expected\)\)")
+        # A failed pre-write quiet check returns 74 before the data clear.
+        self.assertIn('match q.verify("start")', extract)
+        self.assertIn("if path == q.socket && stamp == q.token", extract)
+        self.assertIn('if !matches!(q.verify("start"), Ok(true)) { return Ok(74); }', extract)
         self.assertRegex(extract, r'if quiet.is_some\(\) \{\s*"quiet"\s*\} else \{\s*guard::clear_policy')
         self.assertIn('clear_sequence(frozen, mode == "probe",', extract)
         internal = extract.split('clear_sequence(frozen, mode == "probe",')[1].split('fn clear_admission')[0]

@@ -180,7 +180,7 @@ fn display(r: &MergeReport, block: bool, quiet: bool, started: std::time::Instan
         ui("1", &format!("✅ 數量核對1: 全部 {n} 個 app 皆已分類處理"))?;
         if c.changed {
             ui(
-                "0",
+                (log::Level::Info, "0"),
                 "已將系統預裝應用加入應用清單（預設不勾選，需要備份時請在清單中勾選）",
             )?;
             ui("",&format!("第三方apk數量=\"{n}\"\\n 已過濾=\"{}\"\\n xposed=\"{}\"\\n 黑名單應用=\"{}\"\\n 存在列表中=\"{}\"\\n 已註解略過=\"{}\"\\n 輸出=\"{}\"",c.filtered,c.xposed,c.black,c.existing,c.commented,c.printed))?;
@@ -197,7 +197,7 @@ fn display(r: &MergeReport, block: bool, quiet: bool, started: std::time::Instan
             ui("2", "本次無新增應用 (全部已存在或已註解)")?
         }
         for line in r.missing.lines() {
-            ui_raw("0", &format!("{line}{}", tr("不存在系統，從列表中刪除")))?
+            ui_raw((log::Level::Warn, "0"), &format!("{line}{}", tr("不存在系統，從列表中刪除")))?
         }
         ui("3", "—————— 應用列表結構驗證 ——————")?;
         ui("1", &format!("✅ 列表結構正常 ({} 個有效應用)", r.count))?;
@@ -216,18 +216,64 @@ pub(super) fn report_dir(j: &Session, dir: &Path) -> Result {
     }
     Ok(())
 }
+pub(super) fn picker_refresh() -> String {
+    let value = crate::session_config::options().opt_background_apps_ignore().to_owned();
+    if (value == "1" || value.eq_ignore_ascii_case("true"))
+        && crate::session_config::options().opt_activity() != "false"
+    {
+        "picker-active".into()
+    } else {
+        "picker".into()
+    }
+}
 pub(super) fn generate(j: &Session, args: &[String]) -> Result {
-    let started = std::time::Instant::now();
     let [target, white, black, mode, user, system, quiet, report] = args else {
         return Err(invalid());
     };
+    generate_request(
+        j,
+        Generate {
+            target,
+            white,
+            black,
+            mode,
+            user,
+            system,
+            quiet,
+            report,
+        },
+    )
+}
+#[derive(Clone, Copy)]
+pub(super) struct Generate<'a> {
+    pub(super) target: &'a str,
+    pub(super) white: &'a str,
+    pub(super) black: &'a str,
+    pub(super) mode: &'a str,
+    pub(super) user: &'a str,
+    pub(super) system: &'a str,
+    pub(super) quiet: &'a str,
+    pub(super) report: &'a str,
+}
+pub(super) fn generate_request(j: &Session, request: Generate<'_>) -> Result {
+    let started = std::time::Instant::now();
+    let Generate {
+        target,
+        white,
+        black,
+        mode,
+        user,
+        system,
+        quiet,
+        report,
+    } = request;
     let dest = Path::new(target);
     if !dest.is_absolute() {
         return Err(invalid());
     }
     ui("", "正在掃描應用，請等待完成")?;
     ui(
-        "0",
+        (log::Level::Info, "0"),
         "提示：預設會略過預裝應用，如需備份請加入預裝應用白名單",
     )?;
     let before = snapshot(dest)?;
@@ -240,12 +286,20 @@ pub(super) fn generate(j: &Session, args: &[String]) -> Result {
         .collect::<Vec<_>>()
         .join(",");
     use crate::unixsock::root_daemon_client::{current_user, Client};
-    let socket = crate::native_ui::env("SB_ROOT_SOCKET");
+    let socket = crate::session_config::current().sb_root_socket.clone();
     let client = Client { socket: &socket };
     let Some(reply) = client
         .inventory(
             "appInventoryGetlist",
-            &[current_user(), filter, "refresh".into()],
+            &[
+                current_user(),
+                filter,
+                if report.is_empty() {
+                    "refresh".into()
+                } else {
+                    picker_refresh()
+                },
+            ],
         )
         .ok()
         .filter(|reply| reply.code == 0)
@@ -309,21 +363,8 @@ fn update(j: &Session, data: &str, root: &str, selected: &mut Vec<String>) -> Re
         && matches!(endpoint.protocol.as_str(), "webdav" | "smb");
     let base = if remote {
         fs::create_dir(&stage)?;
-        let bin = crate::native_ui::env("filepath");
         let base = backup_directory()?;
-        if metadata_index::run(
-            j,
-            &[
-                bin,
-                "fetch".into(),
-                base,
-                text(&stage)?.into(),
-                String::new(),
-                "known".into(),
-            ],
-        )
-        .is_err()
-        {
+        if metadata_index::fetch_known(j, &base, &stage).is_err() {
             return fail("無法讀取遠端備份版本：備份索引 缺失、損壞或連線失敗；已中止，未判定為無更新。首次備份請開啟「備份應用」");
         }
         &stage
@@ -362,7 +403,7 @@ fn update(j: &Session, data: &str, root: &str, selected: &mut Vec<String>) -> Re
             Ok(Some(raw)) if !raw.is_empty() => profile::update_identity(&raw),
             Ok(_) => {
                 stats.missing += 1;
-                log(&format!(
+                log(log::Level::Info, &format!(
                     "UPDATE_BACKUP_SKIP package={pkg} reason=no_backup_metadata"
                 ))?;
                 continue;
@@ -386,7 +427,7 @@ fn update(j: &Session, data: &str, root: &str, selected: &mut Vec<String>) -> Re
         };
         if record != pkg || !digits(&old) || !digits(&current) {
             stats.failed += 1;
-            log(&format!(
+            log(log::Level::Warn, &format!(
                 "UPDATE_BACKUP_COMPARE_FAIL package={pkg} reason=invalid_version_or_identity"
             ))?;
             continue;
@@ -404,7 +445,7 @@ fn update(j: &Session, data: &str, root: &str, selected: &mut Vec<String>) -> Re
         }
     }
     ui(
-        "2",
+        (crate::sblog::optional(stats.failed == 0), "2"),
         &format!(
             "版本比對：已比對 {}、版本變更 {}、未有備份紀錄 {}、無法判定 {}",
             stats.checked,
@@ -456,12 +497,7 @@ pub(super) fn sync_list(root: &Path, staged: &Path, kind: &str) -> Result {
         _ => return Err(invalid()),
     };
     let target = root.join(format!("{stem}.json"));
-    crate::speedscan::applist_web::sync_selection(&[
-        "--sync".into(),
-        text(&target)?.into(),
-        text(staged)?.into(),
-        kind.into(),
-    ])?;
+    crate::speedscan::applist_web::sync_selection(Path::new(text(&target)?), Path::new(text(staged)?), kind)?;
     prescan::align_generated(&target)?;
     let legacy = root.join(format!("{stem}.txt"));
     match fs::remove_file(legacy) {
@@ -529,13 +565,55 @@ pub(super) fn backup_plan(
     let [file, root, entry, home, updates, confirmed, extras] = args else {
         return Err(invalid());
     };
+    backup_plan_request(
+        j,
+        PlanInput {
+            file,
+            root,
+            entry,
+            home,
+            updates,
+            confirmed,
+            extras,
+        },
+        inventory,
+    )
+}
+#[derive(Clone, Copy)]
+pub(super) struct PlanInput<'a> {
+    pub(super) file: &'a str,
+    pub(super) root: &'a str,
+    pub(super) entry: &'a str,
+    pub(super) home: &'a str,
+    pub(super) updates: &'a str,
+    pub(super) confirmed: &'a str,
+    pub(super) extras: &'a str,
+}
+pub(super) fn backup_plan_request(
+    j: &Session,
+    request: PlanInput<'_>,
+    inventory: &str,
+) -> Result<Option<(Vec<String>, usize)>> {
+    let PlanInput {
+        file,
+        root,
+        entry,
+        home,
+        updates,
+        confirmed,
+        extras,
+    } = request;
     let path = Path::new(file);
     let single = Path::new(entry).join("app_details.json").is_file();
     if inventory.trim().is_empty() {
         return fail("Apk_info變量為空").map(|_| None);
     }
     let json = path.extension().is_some_and(|ext| ext == "json");
-    let original = if json {
+    let receipt = crate::session_config::options().opt_selection_exec_list().to_owned();
+    let masked = confirmed == "backup" && !receipt.is_empty() && !single && updates.is_empty();
+    let original = if masked {
+        snapshot(Path::new(&receipt))?.ok_or_else(invalid)?
+    } else if json {
         super::super::super::applist_web::backup_app_lines(path)?
     } else if path.extension().is_some_and(|ext| ext == "txt") {
         snapshot(path)?.ok_or_else(invalid)?
@@ -583,11 +661,11 @@ pub(super) fn backup_plan(
     };
     let rows = active_lines(effective, home)?;
     // JSON is the editable document. Its execution projection is never published.
-    if !json && original != source {
+    if !masked && !json && original != source {
         commit(path, Some(&original), &source)?;
     }
     for line in removed.lines() {
-        ui_raw("0", &format!("{line}{}", tr("不存在系統，從列表中刪除")))?;
+        ui_raw((log::Level::Warn, "0"), &format!("{line}{}", tr("不存在系統，從列表中刪除")))?;
     }
     if unchanged && !(confirmed == "backup" && extras.contains('1')) {
         ui(

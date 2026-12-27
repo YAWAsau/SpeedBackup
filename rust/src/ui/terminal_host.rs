@@ -86,7 +86,7 @@ fn console_origin_at(path: &std::path::Path) -> Option<(u32, u64)> {
     let before = identity(&root).ok()?;
     // The applet may run from the per-job copy; compare against the pinned
     // supervisor executable inherited by the worker, not that applet's inode.
-    let executable = std::env::var_os("SPEEDBACKUP_NATIVE_EXE")
+    let executable = crate::session_config::inputs().os_speedbackup_native_exe()
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())?;
     let own = fs::metadata(executable).ok()?;
@@ -152,7 +152,7 @@ pub(super) fn capture() -> bool {
 }
 fn probe(mut pid: u32, console: Option<(u32, u64)>) -> io::Result<bool> {
     let start_pid = pid;
-    if std::env::var_os("TERMUX_VERSION").is_some_and(|v| !v.is_empty()) {
+    if crate::session_config::inputs().os_termux_version().is_some_and(|v| !v.is_empty()) {
         return Ok(false);
     }
     for key in [
@@ -348,7 +348,7 @@ mod tests {
         let origin = console_origin_at(std::path::Path::new(&path)).unwrap();
         let accepted = probe(std::process::id(), Some(origin)).unwrap();
         assert_eq!(restore_nonhost(), accepted);
-        assert_eq!(accepted, std::env::var_os("TERMUX_VERSION").is_none());
+        assert_eq!(accepted, crate::session_config::inputs().os_termux_version().is_none());
         // A live endpoint alone must not authorize an unrelated ancestry walk.
         assert!(!probe(1, Some(origin)).unwrap());
         assert!(!probe(std::process::id(), Some((origin.0, origin.1 + 1))).unwrap());

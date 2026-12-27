@@ -7,6 +7,8 @@ struct Receipts {
     count: [usize; 3],
     last_ok: [bool; 3],
     invalid_warning: bool,
+    tar_rc: Option<u8>,
+    zstd_stopped: bool,
 }
 impl Receipts {
     fn read(reader: impl BufRead) -> io::Result<Self> {
@@ -24,11 +26,21 @@ impl Receipts {
                 _ => continue,
             };
             let rc = fields.nth(4).unwrap_or_default();
+            if index == 0 {
+                result.tar_rc = match rc { b"1" => Some(1), b"2" => Some(2), _ => None };
+            }
+            if index == 1 { result.zstd_stopped = rc == b"137"; }
             result.count[index] += 1;
             result.last_ok[index] = rc == b"0";
             result.invalid_warning |= rc != if index == 0 { b"1" } else { b"0" };
         }
         Ok(result)
+    }
+    fn tar_failed(&self, rc: u8, stream: bool, compressed: bool) -> bool {
+        self.count[0] == 1 && self.tar_rc == Some(rc)
+            && self.count[2] == usize::from(stream) && (!stream || self.last_ok[2])
+            && self.count[1] == usize::from(compressed)
+            && (!compressed || self.last_ok[1] || rc == 2 && self.zstd_stopped)
     }
     fn warning(&self, compressed: bool, stream: bool) -> bool {
         !self.invalid_warning
@@ -97,8 +109,28 @@ pub(super) fn decision(args: &[String]) -> io::Result<i32> {
     let [perf, comp, stream, raw, pkg, entry, enabled, allow, retry, guard, payload] = args else {
         return Ok(1);
     };
-    if !matches!(stream.as_str(), "0" | "1")
-        || !matches!(guard.as_str(), "0" | "1")
+    // Only the legacy CLI carries a guard field. Preserve its conservative
+    // warning policy without passing a freezer state through the producer.
+    if !matches!(guard.as_str(), "0" | "1") { return Ok(1); }
+    decision_request(ArchiveDecision { perf, comp, stream, raw, pkg, entry, enabled, allow, retry,
+        accept_warning: guard == "0", payload })
+}
+pub(super) struct ArchiveDecision<'a> {
+    pub(super) perf: &'a str,
+    pub(super) comp: &'a str,
+    pub(super) stream: &'a str,
+    pub(super) raw: &'a str,
+    pub(super) pkg: &'a str,
+    pub(super) entry: &'a str,
+    pub(super) enabled: &'a str,
+    pub(super) allow: &'a str,
+    pub(super) retry: &'a str,
+    pub(super) accept_warning: bool,
+    pub(super) payload: &'a str,
+}
+pub(super) fn decision_request(input: ArchiveDecision<'_>) -> io::Result<i32> {
+    let ArchiveDecision { perf, comp, stream, raw, pkg, entry, enabled, allow, retry, accept_warning, payload } = input;
+    if !matches!(stream, "0" | "1")
         || !matches!(comp.to_ascii_lowercase().as_str(), "tar" | "zstd")
     {
         return Ok(1);
@@ -110,13 +142,13 @@ pub(super) fn decision(args: &[String]) -> io::Result<i32> {
     }
     let strict = streaming || allow != "1";
     let can_accept =
-        guard == "0" && payload == "1" && (!strict || xlog_allowed(pkg, entry, enabled));
+        accept_warning && payload == "1" && (!strict || xlog_allowed(pkg, entry, enabled));
     let log = || File::open(raw).map(BufReader::new);
     if can_accept && changed(log()?, strict)? {
         return Ok(0);
     }
     if !matches!(
-        retry.as_str(),
+        retry,
         "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF" | "disable" | "DISABLE"
     ) && changed(log()?, false)?
     {
@@ -125,10 +157,30 @@ pub(super) fn decision(args: &[String]) -> io::Result<i32> {
     Ok(1)
 }
 
+pub(super) fn tar_failed(perf: &str, rc: u8, stream: bool, compressed: bool) -> io::Result<bool> {
+    Ok(Receipts::read(BufReader::new(File::open(perf)?))?.tar_failed(rc, stream, compressed))
+}
+
+#[test]
+fn retry_requires_this_tar_child_error() {
+    for (tar, zstd, upload, expect) in [(0,1,0,false),(0,0,1,false),(1,0,0,true),
+        (1,1,0,false),(2,1,0,false),(2,137,0,true),(137,0,0,false),(2,0,1,false)] {
+        let rows = format!("child\ttar\tt\t0\t0\t0\t{tar}\nchild\tzstd\tz\t0\t0\t0\t{zstd}\nchild\tupload\tu\t0\t0\t0\t{upload}\n");
+        let proof = Receipts::read(rows.as_bytes()).unwrap();
+        assert_eq!(proof.tar_failed(tar,true,true),expect);
+        assert!(!proof.tar_failed(0,true,true));
+        assert!(!proof.tar_failed(tar,true,false));
+        assert!(!Receipts::read(rows.repeat(2).as_bytes()).unwrap().tar_failed(tar,true,true));
+    }
+}
+
+pub(super) fn ready(perf: &str, cmd: &str) -> io::Result<bool> {
+    Ok(Receipts::read(BufReader::new(File::open(perf)?))?.ready(cmd))
+}
 pub(super) fn check(args: &[String]) -> io::Result<bool> {
     let reader = |path: &str| File::open(path).map(BufReader::new);
     match args {
-        [op, perf, cmd] if op == "ready" => Ok(Receipts::read(reader(perf)?)?.ready(cmd)),
+        [op, perf, cmd] if op == "ready" => ready(perf, cmd),
         [op, raw] if op == "changed" => changed(reader(raw)?, false),
         [op, rest @ ..] if op == "warning" && rest.len() == 8 => {
             // Old CLI clients have no retry request. Share the same receipt classifier.
@@ -207,10 +259,23 @@ fn bytes(value: &str) -> Option<u128> {
     value.parse().ok()
 }
 pub(super) fn stream_summary(args: &[String]) -> Option<String> {
-    use super::{shell_helpers::format_human_bytes, terminal_text as tr};
     let [entry, compression, expected, actual, input, output, source] = args else {
         return None;
     };
+    stream_summary_request(StreamSummary { entry, compression, expected, actual, input, output, source })
+}
+pub(super) struct StreamSummary<'a> {
+    pub(super) entry: &'a str,
+    pub(super) compression: &'a str,
+    pub(super) expected: &'a str,
+    pub(super) actual: &'a str,
+    pub(super) input: &'a str,
+    pub(super) output: &'a str,
+    pub(super) source: &'a str,
+}
+pub(super) fn stream_summary_request(input: StreamSummary<'_>) -> Option<String> {
+    use super::{shell_helpers::format_human_bytes, terminal_text as tr};
+    let StreamSummary { entry, compression, expected, actual, input, output, source } = input;
     if !actual.is_empty() && actual != expected {
         return None;
     }
@@ -355,6 +420,14 @@ mod tests {
         ]
         .map(String::from);
         assert_eq!(decision(&args)?, 0);
+        // The native packer disables the legacy filename exception.
+        for allow in ["0", "1"] {
+            assert_eq!(decision_request(ArchiveDecision {
+                perf: &args[0], comp: "zstd", stream: "0", raw: &args[3],
+                pkg: "com.tencent.mm", entry: "user", enabled: "1", allow,
+                retry: "1", accept_warning: false, payload: "1",
+            })?, 75);
+        }
         args[9] = "1".into();
         assert_eq!(decision(&args)?, 75);
         args[8] = "off".into();

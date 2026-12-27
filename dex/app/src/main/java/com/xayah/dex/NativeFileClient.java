@@ -163,7 +163,7 @@ final class NativeFileClient {
             }
             // Never forward informational receipts to protocol stdout. Reuse the
             // bounded run log, which does not recreate finalized run directories.
-            DiagnosticLog.write("root_daemon_diagnostic.log", diagnostics
+            DiagnosticLog.write(DiagnosticLog.Level.DEBUG, "root_daemon_diagnostic.log", diagnostics
                 + "FILE_RPC_OK command="+args[0]+" elapsedMs="+(SystemClock.elapsedRealtime()-begin)+" ensureMs="+ensureMs);
             return true;
         } catch(ClearedThenLive live) {

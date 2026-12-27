@@ -87,7 +87,7 @@ impl<'a> Runtime<'a> {
             cache: dir.join(".webdav_daemon.ready_fast"),
             out: dir.join(".webdav_daemon_out"),
         };
-        let watch = std::env::var_os("_DEX_WATCHDOG_DIR")
+        let watch = crate::session_config::inputs().os_dex_watchdog_dir()
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| dir.join(".speedbackup_dex_watchdog"));
@@ -101,16 +101,16 @@ impl<'a> Runtime<'a> {
         })
     }
     fn configure(&self, c: &mut Command) {
-        let files = PathBuf::from(env("SPEEDBACKUP_FILES", ""));
+        let files = PathBuf::from(crate::session_config::inputs().text_speedbackup_files().unwrap_or_default());
         c.env("SB_UPLOAD_CLEANUP_JOB", self.dir)
             .env(
                 "SB_DAV_CLEANUP_DIR",
                 files.join(".speedbackup/upload-cleanup/dav"),
             )
-            .env("WEBDAV_TCP_ID", env("_SB_DAV_TRACE_ID", ""))
+            .env("WEBDAV_TCP_ID", crate::session_config::inputs().text_sb_dav_trace_id().unwrap_or_default())
             .env(
                 "WEBDAV_DAEMON_INFO_LOG",
-                env("SB_DAV_INFO_LOG", "/dev/null"),
+                crate::session_config::inputs().text_sb_dav_info_log().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/dev/null".into()),
             );
         for (suffix, default) in [
             ("HEARTBEAT_SEC", "30"),
@@ -127,7 +127,7 @@ impl<'a> Runtime<'a> {
             "WEBDAV_STREAM_POST_BODY_TIMEOUT_SEC",
             env(
                 "webdav_stream_post_body_timeout_sec",
-                &env("webdav_stream_finalize_timeout_sec", ""),
+                &crate::session_config::inputs().text_webdav_stream_finalize_timeout_sec().unwrap_or_default(),
             ),
         );
     }
@@ -142,10 +142,10 @@ impl<'a> Runtime<'a> {
         .update(start, |cmd| self.configure(cmd))
     }
     fn blocked(&self) -> bool {
-        env("remote_type", "") == "webdav"
+        crate::session_config::inputs().text_remote_type().unwrap_or_default() == "webdav"
             && [
                 self.dir.join(".remote_stream_fatal"),
-                PathBuf::from(env("REMOTE_NETWATCH_FLAG", "")),
+                PathBuf::from(crate::session_config::inputs().text_remote_netwatch_flag().unwrap_or_default()),
             ]
             .iter()
             .any(|p| p.metadata().is_ok_and(|m| m.len() > 0))
@@ -156,15 +156,8 @@ impl<'a> Runtime<'a> {
         self.ep.valid(pid, tick).then_some((pid, tick))
     }
     fn hot(&self) -> bool {
-        if env("SPEEDBACKUP_WEBDAV_DAEMON_READY_FAST_CACHE", "1") != "1" || !self.ep.socket_ready()
-        {
-            return false;
-        }
-        let ttl = env("SPEEDBACKUP_WEBDAV_DAEMON_READY_FAST_TTL_MS", "")
-            .parse()
-            .ok()
-            .filter(|n| *n > 0)
-            .unwrap_or(10000);
+        let Some(ttl) = crate::session_config::dav_cache_ms() else { return false };
+        if !self.ep.socket_ready() { return false; }
         self.current()
             .is_some_and(|(pid, tick)| self.ep.fresh(pid, tick, now(), ttl))
     }
@@ -300,8 +293,8 @@ impl<'a> Runtime<'a> {
             return Ok(Started::default());
         }
         self.retire()?;
-        let mut cmd = Command::new(env("DEX_APP_PROCESS_BIN", "/system/bin/app_process"));
-        cmd.arg(env("DEX_APP_PROCESS_BASE", "/system/bin")).args([
+        let mut cmd = Command::new(crate::session_config::inputs().text_dex_app_process_bin().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/system/bin/app_process".into()));
+        cmd.arg(crate::session_config::inputs().text_dex_app_process_base().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/system/bin".into())).args([
             "com.xayah.dex.WebDavUtil",
             "daemonunix",
             self.ep.socket,
@@ -312,7 +305,7 @@ impl<'a> Runtime<'a> {
         let mut child = process::spawn(
             cmd,
             process::output(&self.ep.out, false)?,
-            process::output(Path::new(&env("SB_DAV_ERR_LOG", "/dev/null")), true)?,
+            process::output(Path::new(&crate::session_config::inputs().text_sb_dav_err_log().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/dev/null".into())), true)?,
             self.ep.owner,
         )?;
         let pid = child.id();
@@ -374,6 +367,13 @@ fn receipt_text_is_single_field() {
         assert!(!text.is_empty() && !text.contains(['|', '\n', '\r']));
     }
 }
+pub(super) fn stop(dir: &str, socket: &str, owner: &str, pid_file: &str) -> io::Result<()> {
+    let runtime = Runtime::new(dir, socket, owner, pid_file)?;
+    stop_runtime(&runtime)
+}
+fn stop_runtime(runtime: &Runtime<'_>) -> io::Result<()> {
+    process::lock(&runtime.lock).and_then(|_lock| runtime.retire())
+}
 pub(super) fn run(args: &[OsString]) -> i32 {
     if let [op, code] = args {
         if op == "reason" {
@@ -404,7 +404,7 @@ pub(super) fn run(args: &[OsString]) -> i32 {
         });
     }
     if action == "stop" {
-        return match process::lock(&runtime.lock).and_then(|_lock| runtime.retire()) {
+        return match stop_runtime(&runtime) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("WebDAV stop failed: {e}");

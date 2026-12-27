@@ -14,7 +14,7 @@ fn setting(key: &str, default: &str) -> String {
     }
 }
 fn display_control_mode() -> &'static str {
-    if env("display_control_mode") == "volume" {
+    if crate::session_config::options().opt_display_control_mode() == "volume" {
         "volume"
     } else {
         "power"
@@ -23,7 +23,11 @@ fn display_control_mode() -> &'static str {
 pub(super) fn config(j: &Session, flags: Option<(&str, &str)>, paths: &str) -> Result {
     let line = |k: &str, v: &str| ui_raw("1", &format!(" {}: {v}", tr(k)));
     ui("1", "設定詳細:")?;
-    line("壓縮方式", &env("Compression_method"))?;
+    line("壓縮方式", &crate::session_config::current().compression_method.clone())?;
+    crate::cpu_affinity::follow_console(affinity_update);
+    let affinity = crate::cpu_affinity::console_summary();
+    line("核心排程", &affinity)?;
+    let _ = log(log::Level::Info, &format!("CPU_AFFINITY_SUMMARY decision={} summary={affinity}", crate::cpu_affinity::worker_decision()));
     if let Some((flags, black)) = flags {
         let count = |s: &str| {
             format!(
@@ -44,7 +48,7 @@ pub(super) fn config(j: &Session, flags: Option<(&str, &str)>, paths: &str) -> R
         line("備份模式", on(0))?;
         line("黑名單模式", on(1))?;
         line("黑名單", &count(black))?;
-        line("白名單", &count(&env("whitelist")))?;
+        line("白名單", &count(crate::session_config::options().opt_whitelist()))?;
         line("自定義目錄備份", on(2))?;
         line("存在進程忽略備份", on(3))?;
         line("關閉螢幕", "true")?;
@@ -54,13 +58,13 @@ pub(super) fn config(j: &Session, flags: Option<(&str, &str)>, paths: &str) -> R
         }
         line("關閉螢幕", "true")?;
     }
-    line("通知欄", &env("notification_enable"))?;
+    line("通知欄", crate::session_config::options().opt_notification_enable())?;
     if !j.protocol.is_empty() {
         line("遠端類型", &j.protocol)?;
         let url = Endpoint::current()?.raw;
         let addr = url.split(['?', '#']).next().unwrap_or_default();
         line("遠端位址", addr.rsplit('@').next().unwrap_or_default())?;
-        line("保留本地檔", &env("remote_keep_local"))?;
+        line("保留本地檔", crate::session_config::options().opt_remote_keep_local())?;
     }
     Ok(())
 }
@@ -176,7 +180,7 @@ fn countdown(web: bool, cancelled: Option<UnixStream>) -> Result {
         if control == "volume" {
             ui("2", "即將進入備份/恢復期間螢幕關閉邏輯。")?;
             ui("1", "喚醒螢幕：短按音量上；再次關閉螢幕：短按音量下。")?;
-            ui("0", "不要按電源鍵：真正鎖屏可能干擾備份/恢復。")?;
+            ui((log::Level::Warn, "0"), "不要按電源鍵：真正鎖屏可能干擾備份/恢復。")?;
         } else {
             ui("2", "即將進入備份/恢復期間偽裝息屏模式。")?;
             ui(
@@ -210,11 +214,11 @@ fn countdown(web: bool, cancelled: Option<UnixStream>) -> Result {
 }
 fn timeout(tmp: &Path, start: bool) -> bool {
     let mut args = vec![
-        env("SB_ROOT_SOCKET"),
+        crate::session_config::current().sb_root_socket.clone(),
         if start { "start" } else { "finish" }.into(),
         tmp.to_string_lossy().into_owned(),
-        env("SPEEDBACKUP_DISPLAY_SETTINGS_GET_TIMEOUT_MS"),
-        env("SPEEDBACKUP_DISPLAY_SETTINGS_PUT_TIMEOUT_MS"),
+        crate::session_config::options().opt_speedbackup_display_settings_get_timeout_ms().to_owned(),
+        crate::session_config::options().opt_speedbackup_display_settings_put_timeout_ms().to_owned(),
         setting("_DISPLAY_TIMEOUT_REQUESTED_MS", "2147483647"),
     ];
     if start {
@@ -266,7 +270,7 @@ fn display_fallback_exit_and_timeout() -> Result {
 fn power(mode: &str) -> Result {
     let result = crate::unixsock::root_daemon_client::display_power(mode);
     if let Err(e) = &result {
-        let _ = log(&format!("DISPLAY_DAEMON_ERROR kind={:?}", e.kind()));
+        let _ = log(log::Level::Warn, &format!("DISPLAY_DAEMON_ERROR kind={:?}", e.kind()));
     }
     match result {
         Ok(0) => Ok(()),
@@ -353,7 +357,7 @@ impl Screen {
             .arg(setting("DEX_APP_PROCESS_BIN", "/system/bin/app_process"))
             .arg(setting("DEX_APP_PROCESS_BASE", "/system/bin"))
             .arg(setting("SPEED_DEBUG_MAIN_LOG", "/dev/null"))
-            .arg(env("SPEEDBACKUP_TZ_OFFSET_SEC"))
+            .arg(crate::session_config::options().opt_speedbackup_tz_offset_sec())
             .arg(self.task)
             .arg(display_control_mode())
             .arg("sync")
@@ -382,7 +386,7 @@ impl Screen {
                     b'1' => true,
                     b'V' => {
                         if display_control_mode() == "power" {
-                            let _ = ui("1", "電源鍵控制不可用，已改用音量上鍵亮屏、音量下鍵息屏。");
+                            let _ = ui((log::Level::Warn, "1"), "電源鍵控制不可用，已改用音量上鍵亮屏、音量下鍵息屏。");
                         }
                         true
                     }
@@ -412,8 +416,8 @@ impl Screen {
         match self.watch(&mode) {
             Ok(child) => self.watcher = Some(child),
             Err(_) => {
-                let _ = log("DISPLAY_VOLUME_WATCH_SKIP reason=watcher_unavailable");
-                let _ = ui("1", "無法監聽喚醒按鍵，已取消偽裝息屏。");
+                let _ = log(log::Level::Warn, "DISPLAY_VOLUME_WATCH_SKIP reason=watcher_unavailable");
+                let _ = ui((log::Level::Warn, "1"), "無法監聽喚醒按鍵，已取消偽裝息屏。");
                 return;
             }
         }
@@ -423,7 +427,7 @@ impl Screen {
             .is_err()
         {
             self.stop_watcher();
-            let _ = log("DISPLAY_POWER_SKIP reason=recovery_marker");
+            let _ = log(log::Level::Warn, "DISPLAY_POWER_SKIP reason=recovery_marker");
             return;
         }
         if !startup::running().unwrap_or(false) {
@@ -440,7 +444,7 @@ impl Screen {
                 .and_then(|child| child.stdin.take())
                 .is_some_and(|mut pipe| pipe.write_all(b"D").is_ok())
         {
-            let _ = log("DISPLAY_POWER_MODE_SET failed");
+            let _ = log(log::Level::Warn, "DISPLAY_POWER_MODE_SET failed");
             self.stop_watcher();
             self.dark = !restore_display(&marker);
             return;
@@ -463,14 +467,14 @@ impl Screen {
                                 if !crate::native_ui::power_hint_claimed(task, power_hint(task))
                                     && !crate::unixsock::root_daemon_client::power_key_hint(task)
                                 {
-                                    let _ = log("POWER_KEY_HINT unavailable");
+                                    let _ = log(log::Level::Warn, "POWER_KEY_HINT unavailable");
                                 }
                             }
                             _ => (),
                         }
                     }
                     if state.exists() {
-                        let _ = log("DISPLAY_VOLUME_WATCH_LOST restoring");
+                        let _ = log(log::Level::Warn, "DISPLAY_VOLUME_WATCH_LOST restoring");
                         return restore_display(&marker);
                     }
                     false
@@ -508,12 +512,12 @@ fn emit_dark(dark: bool) {
 }
 fn restore_display(marker: &Path) -> bool {
     if power("2").is_err() {
-        let _ = log("DISPLAY_POWER_RESTORE_FAILED");
+        let _ = log(log::Level::Error, "DISPLAY_POWER_RESTORE_FAILED");
         return false;
     }
     emit_dark(false);
     if unlink(marker).is_err() {
-        let _ = log("DISPLAY_POWER_MARKER_CLEANUP_FAILED");
+        let _ = log(log::Level::Warn, "DISPLAY_POWER_MARKER_CLEANUP_FAILED");
         return false;
     }
     true
@@ -535,10 +539,10 @@ impl Drop for Screen {
             restore_display(&self.tmp.join(".display_power_restore_pending"));
         }
         let defer = setting("SPEEDBACKUP_DISPLAY_RESTORE_AFTER_DEBUG_PACK", "1") == "1"
-            && env("SPEED_DEBUG_PACKED") != "1"
-            && Path::new(&env("SPEED_DEBUG_RUN_DIR")).is_dir();
+            && crate::session_config::options().opt_speed_debug_packed() != "1"
+            && Path::new(&crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default()).is_dir();
         if self.active && !defer && !timeout(&self.tmp, false) {
-            let _ = log("DISPLAY_TIMEOUT_RESTORE_FAILED");
+            let _ = log(log::Level::Error, "DISPLAY_TIMEOUT_RESTORE_FAILED");
         }
     }
 }

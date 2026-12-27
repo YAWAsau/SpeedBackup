@@ -13,7 +13,7 @@
 
 ## 排除內容
 
-建置時沿用 `tools/zstd`、`tools/smbclient` 和 `tools/tar`。根目錄建置不會重新編譯這三項工具。zstd 與 tar 的來源樹另行管理。版本與授權資訊見授權索引。
+建置時沿用 `tools/zstd`、`tools/smbclient` 和 `tools/tar`。根目錄建置不會重新編譯這三項工具。zstd 的來源樹另行管理。[GNU tar 的重建說明](../third_party/gnu-tar/README.md)與原始工具包、SpeedBackup 補丁及腳本一併提供。版本與授權資訊見授權索引。
 
 ## 完整性與打包
 
@@ -23,7 +23,7 @@
 
 ## Android smbclient 對應源碼
 
-v1683 直接在 [third_party/samba](../third_party/samba/README.md) 提供 Samba 4.26.0pre1 的原始碼與相依來源。基準提交為 `90457660b180e435e95dd0a1f46c6aa63b50af50`。請從完整的 Git 工作樹依重建說明執行，無須另找 Release 附件。
+本專案在 [third_party/samba](../third_party/samba/README.md) 提供 Samba 4.26.0pre1 的原始碼與相依來源。基準提交為 `90457660b180e435e95dd0a1f46c6aa63b50af50`。請從完整的 Git 工作樹依重建說明執行，無須另找 Release 附件。
 
 - [完整差異](../third_party/samba/speedbackup-samba.patch) 涵蓋 36 個變更檔，包含 Android 相容、發布服務、串流、診斷輸出與具名登入保護。[清單](../third_party/samba/tools/samba_android/patch-manifest.json) 另核對一個內容未變的標頭檔。
 - [登入差異](../third_party/samba/auth.patch) 是完整差異的一部分。具名登入拒絕 Guest、Null 及匿名降級，只有兩欄皆空才要求匿名。

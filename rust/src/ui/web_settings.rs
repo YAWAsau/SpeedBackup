@@ -289,8 +289,8 @@ pub fn serialize_fields(fields: &[Field]) -> io::Result<String> {
     Ok(out)
 }
 
-/// Normalize any supported settings document (JSON or legacy .conf) into canonical JSON.
-
+/// Settings exposed by the setup guide, in the same order as the defaults
+/// paired with them in `guide`.
 const GUIDE_KEYS: [&str; 5] = [
     "Backup_Mode",
     "backup_messages",
@@ -537,9 +537,8 @@ pub fn language(text: &str, lang: &str) -> io::Result<String> {
     let code = match lang {
         "zh-Hant" => "0",
         "zh-Hans" => "1",
-        "en" => "en",
-        "ru" => "ru",
         "auto" => "",
+        value if super::opencc::script_language::valid_ui(value) => value,
         _ => return Err(err("invalid language")),
     };
     let mut fields = parse(text)?;
@@ -793,6 +792,22 @@ mod review_tests {
     fn non_ascii_tail_is_rejected() {
         assert!(parse("Key=\"x\"\u{3000}#comment\n").is_err());
         assert!(parse("Key=\"x\" \t#comment\n").is_ok());
+    }
+
+    #[test]
+    fn language_writes_only_canonical_ui_choices() {
+        let input = "Shell_LANG=0\n";
+        for (ui, expected) in [
+            ("auto", ""), ("zh-Hant", "0"), ("zh-Hans", "1"),
+            ("en", "en"), ("ru", "ru"), ("id", "id"), ("pt-BR", "pt-BR"),
+            ("es", "es"), ("ja", "ja"),
+        ] {
+            let fields = parse(&language(input, ui).unwrap()).unwrap();
+            assert_eq!(fields[0].value, expected);
+        }
+        for invalid in ["in", "id_ID", "PT", "pt", "pt_BR", "es-ES", "ja\nen"] {
+            assert!(language(input, invalid).is_err());
+        }
     }
 
     #[test]

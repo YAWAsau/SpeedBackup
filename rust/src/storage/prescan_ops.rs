@@ -6,58 +6,39 @@ use std::{
     process::{Command, Stdio},
     time::Instant,
 };
-// Selection bodies stay in memory. The slot keeps CLI positional indexes stable.
+// Selection bodies stay in memory. No backing file is needed when ScanIo supplies the input.
 const INPUT: &str = "";
+fn checked_plan(action: impl FnOnce() -> std::result::Result<(), i32>) -> Result {
+    use crate::speedscan::COMMAND_IO_FAILED;
+    let prior = COMMAND_IO_FAILED.replace(false);
+    let result = action();
+    let failed = COMMAND_IO_FAILED.replace(prior);
+    if failed || result.is_err() { return Err(invalid()); }
+    Ok(())
+}
+#[test]
+fn checked_plan_isolates_io_failures() {
+    use crate::speedscan::COMMAND_IO_FAILED;
+    let previous = COMMAND_IO_FAILED.replace(true);
+    assert!(checked_plan(|| Ok(())).is_ok());
+    assert!(COMMAND_IO_FAILED.get());
+    assert!(checked_plan(|| { COMMAND_IO_FAILED.set(true); Ok(()) }).is_err());
+    assert!(checked_plan(|| Err(4)).is_err());
+    COMMAND_IO_FAILED.set(previous);
+}
+use crate::speedscan as engine;
 fn scan(
-    name: &str,
-    args: &[&str],
     input: Option<&str>,
     options: &[(&str, &str)],
+    run: impl FnOnce(&mut engine::ScanIo<'_>) -> std::result::Result<(), i32>,
 ) -> Result<Vec<u8>> {
-    use crate::speedscan as engine;
-    let argv: Vec<String> = ["speedscan", name]
-        .into_iter()
-        .chain(args.iter().copied())
-        .map(String::from)
-        .collect();
     let mut output = Vec::new();
-    let mut flow = engine::ScanIo {
-        input,
-        options,
-        output: &mut output,
-    };
-    let prior = engine::COMMAND_IO_FAILED.replace(false);
-    let rc = match name {
-        "dir-size-map" if !args.is_empty() => engine::cmd_dir_size_map(&mut flow, &argv[2]),
-        "dir-size-manifest" => engine::cmd_dir_size_manifest(&mut flow, &argv),
-        "backup-entry-presence-map" => engine::cmd_backup_entry_presence_map(&mut flow, &argv),
-        "remote-stream-local-read-final-plan" => {
-            engine::cmd_remote_stream_local_read_final_plan(&mut flow, &argv)
-        }
-        "selected-apps-map" => engine::cmd_selected_apps_map(&mut flow, &argv),
-        "appdetails-summary-map" => engine::cmd_appdetails_summary_map(&mut flow, &argv),
-        "appstate-match-map" => engine::cmd_appstate_match_map(&mut flow, &argv),
-        "local-fastskip-presize-bundle-v1" => {
-            engine::cmd_local_fastskip_presize_bundle_v1(&mut flow, &argv)
-        }
-        "remote-fastskip-presize-bundle-v1" => {
-            engine::cmd_remote_fastskip_presize_bundle_v1(&mut flow, &argv)
-        }
-        "manifest-diff-cache-index" => engine::cmd_manifest_diff_cache_index(&mut flow, &argv),
-        "remote-stream-local-read-plan" => engine::cmd_remote_stream_local_read_plan(&argv),
-        "remote-stream-local-read-plan-v2" => engine::cmd_remote_stream_local_read_plan_v2(&argv),
-        "local-fastskip-join" => engine::cmd_local_fastskip_join(&argv),
-        "backup-done-append-dedup" => engine::backup_helpers::run(&argv[1..]),
-        _ => 2,
-    };
-    let failed = engine::COMMAND_IO_FAILED.replace(prior);
-    if rc != 0 || failed {
-        return Err(error(&format!("{name}: rc={rc} io={failed}")));
-    }
+    let mut flow = engine::ScanIo { input, options, output: &mut output };
+    checked_plan(|| run(&mut flow))?;
     Ok(output)
 }
-fn invoke(name: &str, args: &[&str]) -> Result {
-    scan(name, args, None, &[]).map(drop)
+fn invoke(run: impl FnOnce(&mut engine::ScanIo<'_>) -> std::result::Result<(), i32>) -> Result {
+    scan(None, &[], run).map(drop)
 }
 fn remove(file: &str) -> Result {
     match fs::remove_file(file) {
@@ -137,7 +118,6 @@ impl Plan<'_> {
             "dirsize_presize_stats.tsv",
             "dir_exists_presize.tsv",
             "dirsize_presize_diag.tsv",
-            "fastskip_presize_stdout.log",
             "selected_apps.tsv",
             "appdetails_summary.tsv",
             "appstate_match.tsv",
@@ -189,14 +169,6 @@ impl Plan<'_> {
             "-"
         };
         let ver = self.t("pkg_ver");
-        let mut args = vec![INPUT, &ver, root, current, &black];
-        let name = if remote && !first {
-            args.extend([rels.as_str(), payload.as_str()]);
-            "remote-fastskip-presize-bundle-v1"
-        } else {
-            args.push(root);
-            "local-fastskip-presize-bundle-v1"
-        };
         let files = [
             "selected_apps.tsv",
             "appdetails_summary.tsv",
@@ -209,15 +181,30 @@ impl Plan<'_> {
             "dirsize_presize_tiny.tsv",
         ]
         .map(|v| self.p(v));
-        args.extend(files.iter().map(String::as_str));
-        args.extend([self.mode, self.blackmode]);
-        args.extend(self.roots);
         let prep = start.elapsed().as_millis();
         let start = Instant::now();
-        let result = scan(name, &args, Some(&self.raw), &[])?;
+        let [out_selected, out_summary, out_state, out_exists, out_archives,
+             out_manifest, out_stats, out_diag, out_tiny] = &files;
+        let [android_root, user_root, user_de_root] = self.roots;
+        let result = scan(Some(&self.raw), &[], |flow| {
+            if remote && !first {
+                engine::remote_fastskip_presize_bundle_v1(flow, engine::RemoteFastskipPresizeBundleV1Request {
+                    raw_applist: INPUT, pkg_ver: &ver, appdetails_root: root, current_appstate: current,
+                    blackset: &black, remote_payload_rels: &rels, out_payload_set: &payload,
+                    out_selected, out_summary, out_state, out_exists, out_archives,
+                    out_manifest, out_stats, out_diag, out_tiny, backup_mode: self.mode,
+                    blacklist_mode: self.blackmode, android_root, user_root, user_de_root,
+                })
+            } else {
+                engine::local_fastskip_presize_bundle_v1(flow, engine::LocalFastskipPresizeBundleV1Request {
+                    raw_applist: INPUT, pkg_ver: &ver, appdetails_root: root, current_appstate: current,
+                    blackset: &black, backup_root: root, out_selected, out_summary, out_state,
+                    out_exists, out_archives, out_manifest, out_stats, out_diag, out_tiny,
+                    backup_mode: self.mode, blacklist_mode: self.blackmode, android_root, user_root, user_de_root,
+                })
+            }
+        })?;
         let elapsed = start.elapsed().as_millis();
-        let output = self.p("fastskip_presize_stdout.log");
-        fs::write(&output, result)?;
         let [_, summary, _, exists, archives, manifest, stats, diag, tiny] = files;
         let source = if first {
             "local-firstfull-existence-prune"
@@ -236,50 +223,30 @@ impl Plan<'_> {
         } else {
             "speedscan.local_fastskip_presize_bundle_v1.v1"
         };
-        let timing = format!(
-            "{},{prep},{elapsed}",
-            if first { "1,disabled" } else { "0,ready" }
-        );
-        for msg in helpers::presize_plan_finalize(&[
-            self.scope.into(),
-            stats,
-            manifest,
-            tiny,
-            diag,
-            output,
-            self.p("fastskip_presize_facts_ok"),
-            if remote {
-                self.p("firstfull_presize_active")
-            } else {
-                "-".into()
-            },
-            summary,
-            self.debug.into(),
-            exists,
-            archives,
-            engine.into(),
-            schema.into(),
-            source.into(),
-            timing,
-        ])? {
+        for msg in helpers::presize_plan_finalize(helpers::PresizeReport {
+            scope: self.scope, stats_p: Path::new(&stats), manifest_p: Path::new(&manifest),
+            tiny_p: Path::new(&tiny), diag_p: Path::new(&diag), native_out: &result,
+            facts_ok_p: Path::new(&self.p("fastskip_presize_facts_ok")),
+            firstfull_marker_p: Path::new(&self.p("firstfull_presize_active")),
+            summary_p: Path::new(&summary), debug_dir: self.debug, exists_s: &exists,
+            archives_s: &archives, engine, schema, plan_source: source,
+            remote_firstfull: first, input_prep_ms: prep, rust_invoke_ms: elapsed,
+        })? {
             if (msg.starts_with("REMOTE_FIRST_FULL_PRESIZE_PLAN_OK")
                 && msg.contains("rust-local-firstfull-bundle-v1"))
                 || msg.starts_with("REMOTE_FIRST_FULL_PRESIZE_FACTS_REUSE_DISABLED")
             {
-                log(&format!("{msg} remoteType={}", self.protocol))?;
+                log(log::Level::Info, &format!("{msg} remoteType={}", self.protocol))?;
             } else {
-                log(&msg)?;
+                log(log::Level::Info, &msg)?;
             }
         }
         Ok(())
     }
     fn selected(&self, out: &str) -> Result {
-        scan(
-            "selected-apps-map",
-            &[INPUT, &self.t("pkg_ver"), out],
-            Some(&self.raw),
-            &[],
-        )?;
+        scan(Some(&self.raw), &[], |flow| engine::selected_apps_map(flow, engine::SelectedAppsMapRequest {
+            raw_file: INPUT, pkgver_file: &self.t("pkg_ver"), out_s: out,
+        }))?;
         if !has(out) {
             return Err(invalid());
         }
@@ -288,7 +255,7 @@ impl Plan<'_> {
     fn state(&self, root: &str, out: &str) -> Result {
         let current = self.t("pkg_appstate");
         if self.mode == "true" && has(&current) {
-            invoke("appstate-match-map", &[root, &current, out])
+            invoke(|flow| engine::appstate_match_map(flow, engine::AppstateMatchMapRequest { root_path: root, state_path: &current, out_s: out }))
         } else {
             fs::write(out, "")
         }
@@ -322,14 +289,13 @@ impl Plan<'_> {
                 .all(|p| Path::new(p).is_file()))
         {
             self.selected(&selected)?;
-            invoke("appdetails-summary-map", &[self.backup, &summary])?;
+            invoke(|flow| engine::appdetails_summary_map(flow, engine::AppdetailsSummaryMapRequest { root_path: self.backup, out_s: &summary }))?;
             self.state(self.backup, &state)?;
             if !Path::new(&exists).is_file() {
                 let [a, u, d] = self.roots;
-                invoke(
-                    "backup-entry-presence-map",
-                    &[&selected, &exists, self.mode, a, u, d],
-                )?;
+                invoke(|flow| engine::backup_entry_presence_map(flow, engine::BackupEntryPresenceMapRequest {
+                    selected: &selected, out_s: &exists, backup_mode: self.mode, android_root: a, user_root: u, user_de_root: d,
+                }))?;
             }
             let mut pairs = String::new();
             for row in read(Path::new(&selected))?.lines() {
@@ -348,23 +314,11 @@ impl Plan<'_> {
         let n = rows(&read(Path::new(&selected))?);
         let stage = "prepare_local_fast_skip_map";
         progress(stage, n, false, "正在批量比對本地備份是否變更")?;
-        let result = invoke(
-            "local-fastskip-join",
-            &[
-                &selected,
-                &summary,
-                &state,
-                &self.t("dir_sizes"),
-                &exists,
-                &archives,
-                &black,
-                &map,
-                &diag,
-                &stats,
-                self.mode,
-                self.blackmode,
-            ],
-        );
+        let result = checked_plan(|| crate::speedscan::join_local(crate::speedscan::LocalJoin {
+            selected: &selected, summary: &summary, state: &state, dirsizes: &self.t("dir_sizes"),
+            exists: &exists, archives: &archives, blackset: &black, out_s: &map,
+            diag_s: &diag, stats_s: &stats, backup_mode: self.mode, blacklist_mode: self.blackmode,
+        }));
         progress(
             stage,
             n,
@@ -419,9 +373,13 @@ impl Plan<'_> {
         remove(&staged)?;
         let planlog = self.p("stream_local_read_plan.log");
         fs::write(&planlog, "")?;
-        let publish = |name: &str, args: &[&str]| -> Result {
+        let publish = || -> Result {
             remove(&staged)?;
-            let bytes = scan(name, args, None, &[])?;
+            let bytes = scan(None, &[], |flow| engine::remote_stream_local_read_final_plan(flow,
+                engine::RemoteStreamLocalReadFinalPlanRequest {
+                    selected: &selected, dirsizes: &sizes, exists: &exists, summary: &summary,
+                    payloadset: &payload, out_s: &staged, stats_s: &stats, backup_mode: self.mode,
+                }))?;
             fs::OpenOptions::new()
                 .append(true)
                 .open(&planlog)?
@@ -432,38 +390,30 @@ impl Plan<'_> {
             Path::new(&exists).is_file()
                 && has(&summary)
                 && has(&payload)
-                && publish(
-                    "remote-stream-local-read-final-plan",
-                    &[
-                        &selected, &sizes, &exists, &summary, &payload, &staged, &stats, self.mode,
-                    ],
-                )
-                .is_ok()
+                && publish().is_ok()
         };
-        let [a, u, d] = self.roots;
+        use crate::speedscan::{Presence, ReadPlan, read_plan};
+        let conservative = |presence| -> Result {
+            remove(&staged)?;
+            checked_plan(|| read_plan(ReadPlan {
+                selected: &selected, sizes: &sizes, output: &staged, mode: self.mode, presence,
+            }))?;
+            fs::rename(&staged, &plan)
+        };
         let mut source = if reuse && final_plan() {
             "rust-final-plan-presize-v1"
         } else if Path::new(&exists).is_file()
-            && publish(
-                "remote-stream-local-read-plan-v2",
-                &[&selected, &sizes, &exists, &staged, self.mode],
-            )
-            .is_ok()
+            && conservative(Presence::Index(&exists)).is_ok()
         {
             "rust-v2-conservative"
-        } else if publish(
-            "remote-stream-local-read-plan",
-            &[&selected, &sizes, &staged, self.mode, a, u, d],
-        )
-        .is_ok()
-        {
+        } else if conservative(Presence::Paths(self.roots)).is_ok() {
             "rust-v1-local-dirs-conservative"
         } else {
             "none"
         };
         let ready = self.inventory() && (reuse || metadata_index::ready(self.work));
         if ready && !reuse {
-            invoke("appdetails-summary-map", &[&self.bundle, &summary])?;
+            invoke(|flow| engine::appdetails_summary_map(flow, engine::AppdetailsSummaryMapRequest { root_path: &self.bundle, out_s: &summary }))?;
             let rels = self.t("remote_manifest_plan.remote_payload_rels.lst");
             if has(&rels) {
                 fs::copy(rels, &payload)?;
@@ -478,7 +428,7 @@ impl Plan<'_> {
                 source = "rust-final-plan-rebuilt-v1";
             }
         }
-        log(&format!(
+        log(log::Level::Info, &format!(
             "REMOTE_STREAM_LOCAL_READ_PLAN_READY source={source} release=last-entry-only"
         ))?;
         self.diagnostics(&plan, "remote_stream_local_read_plan.tsv");
@@ -489,21 +439,20 @@ impl Plan<'_> {
         if !Path::new(&changed).is_file() {
             fs::write(&changed, "")?;
         }
-        let state = self.p("appstate_match.tsv");
-        remove(&state)?;
-        if self.mode == "true" {
-            self.state(&self.bundle, &state)?;
+        let current = self.t("pkg_appstate");
+        let mut states = std::collections::HashMap::new();
+        if self.mode == "true" && has(&current) {
+            invoke(|flow| engine::collect_appstate(flow, &self.bundle, &current, "memory",
+                |app, _, old, current, equal| { states.insert(app, old && current && equal); }))?;
         }
         let prefix = self.t("manifest_diff_cache_index");
         let n = rows(&read(Path::new(&selected))?);
         let stage = "prepare_remote_fast_skip_map";
         progress(stage, n, false, "正在批量比對遠端是否變更")?;
-        let result = invoke(
-            "manifest-diff-cache-index",
-            &[
-                &selected, &summary, &sizes, &payload, &changed, &prefix, self.mode, &state,
-            ],
-        );
+        let result = invoke(|flow| engine::manifest_diff_cache_index(flow, engine::ManifestDiffCacheIndexRequest {
+            selected: &selected, remote_summary: &summary, dirsizes: &sizes, payload_set: &payload,
+            changed: &changed, out_prefix: &prefix, backup_mode: self.mode, states,
+        }));
         progress(
             stage,
             n,
@@ -515,14 +464,7 @@ impl Plan<'_> {
             },
         )?;
         result?;
-        let diag = self.p("fast_skip_batch_diag.tsv");
         for (key, target, name) in [
-            ("diag.tsv", diag.as_str(), "manifest_diff_cache_diag.tsv"),
-            (
-                "stats",
-                &self.p("fast_skip_batch_stats.tsv"),
-                "manifest_diff_cache_index_stats.tsv",
-            ),
             (
                 "payload_missing_map",
                 &missing,
@@ -538,6 +480,9 @@ impl Plan<'_> {
             &format!("{prefix}.diff.tsv"),
             "manifest_diff_cache_index.tsv",
         );
+        let diag = format!("{prefix}.diag.tsv");
+        self.diagnostics(&diag, "manifest_diff_cache_diag.tsv");
+        self.diagnostics(&format!("{prefix}.stats"), "manifest_diff_cache_index_stats.tsv");
         self.diagnostics(&diag, "remote_fast_skip_batch.tsv");
         Ok(())
     }
@@ -557,6 +502,7 @@ impl Plan<'_> {
         fs::write(self.t("local_dir_exists.tsv"), "")
     }
     fn sizes(&self, single: &str, media: bool, workers: &str) -> Result {
+        crate::cpu_affinity::work_event();
         self.reset_sizes()?;
         let packages = if !single.is_empty() {
             format!("{single}\n")
@@ -602,12 +548,10 @@ impl Plan<'_> {
         } else {
             let [a, u, d] = self.roots;
             let start = Instant::now();
-            let out = scan(
-                "dir-size-manifest",
-                &[INPUT, &manifest, &exists, self.mode, a, u, d],
-                Some(&packages),
-                &[],
-            )?;
+            let out = scan(Some(&packages), &[], |flow| engine::dir_size_manifest(flow, engine::DirSizeManifestRequest {
+                pkg_list: INPUT, out_manifest: &manifest, out_exists: &exists, backup_mode: self.mode,
+                android_root: a, user_root: u, user_de_root: d,
+            }))?;
             (
                 String::from_utf8(out).map_err(io::Error::other)?,
                 "rust-dir-size-manifest-v1".into(),
@@ -618,6 +562,7 @@ impl Plan<'_> {
         if media && !self.entry {
             let mut index = 0;
             for path in self.extra.lines().filter_map(media_path) {
+                crate::cpu_affinity::work_event();
                 let lower = crate::speedscan::backup_storage::lower(path).unwrap_or_default();
                 let actual = if Path::new(&lower).is_dir() {
                     &lower
@@ -677,8 +622,6 @@ impl Plan<'_> {
         }
         progress(stage, total, false, "正在預掃數據大小")?;
         let data = scan(
-            "dir-size-map",
-            &[&manifest],
             None,
             &[
                 ("SPEEDSCAN_DIRSIZE_TAR_INPUT_MAP_FILE", &tar),
@@ -689,6 +632,7 @@ impl Plan<'_> {
                     if has(&hints) { &hints } else { "" },
                 ),
             ],
+            |flow| engine::plan_status(engine::cmd_dir_size_map(flow, &manifest)),
         )?;
         fs::write(&map, data)?;
         let metric = |key: &str| {
@@ -698,34 +642,22 @@ impl Plan<'_> {
                 .and_then(|(_, v)| v.parse::<usize>().ok())
                 .unwrap_or_default()
         };
-        let details = format!(
-            "{label},{elapsed},{},{}",
-            metric("primaryRows"),
-            metric("auxiliaryRows")
-        );
-        let (rc, logs) = helpers::dirsize_map_finalize(&[
-            stats,
-            map,
-            exists,
-            if reuse { tiny } else { "-".into() },
-            roots,
-            self.debug.into(),
-            std::env::args().next().ok_or_else(invalid)?,
-            count.to_string(),
-            tiny_count.to_string(),
-            u8::from(reuse).to_string(),
-            source.into(),
-            details,
-            workers.into(),
-        ])?;
+        let (rc, logs) = helpers::dirsize_map_finalize(helpers::DirsizeReport {
+            stats_p: Path::new(&stats), map_p: Path::new(&map), exists_p: Path::new(&exists),
+            tiny_p: Path::new(if reuse { tiny.as_str() } else { "-" }), root_stats_p: Path::new(&roots),
+            debug_dir: self.debug, ss_bin: &std::env::args().next().ok_or_else(invalid)?,
+            rows: count as u64, tiny_rows: tiny_count as u64, two_phase: reuse,
+            two_phase_source: source, manifest_source: &label, manifest_elapsed_ms: &elapsed,
+            manifest_primary: metric("primaryRows"), manifest_aux: metric("auxiliaryRows"), workers,
+        })?;
         for msg in logs {
             if msg.starts_with("DIRSIZE_MAP_STATS_SINGLEPASS") {
-                log(&format!(
+                log(log::Level::Info, &format!(
                     "{msg} SPEEDSCAN_DIRSIZE_HINTS_FILE={}",
                     if has(&hints) { &hints } else { "-" }
                 ))?;
             } else {
-                log(&msg)?;
+                log(log::Level::Info, &msg)?;
             }
         }
         if rc != 0 {
@@ -779,7 +711,7 @@ fn snapshot(command: &str, packages: &Path, out: &Path, extra: &str) -> Result<b
         text(out)?,
         extra,
     )?;
-    log(&format!("APPSTATE_ROOT_PROTOCOL_TIMING command={command} workerMs={} {status} ensureMode=session requestBytesSource=native-snapshot schema=speedbackup.appstate_root_protocol_timing.v1",start.elapsed().as_millis()))?;
+    log(crate::sblog::outcome(rc == 0), &format!("APPSTATE_ROOT_PROTOCOL_TIMING command={command} workerMs={} {status} ensureMode=session requestBytesSource=native-snapshot schema=speedbackup.appstate_root_protocol_timing.v1",start.elapsed().as_millis()))?;
     Ok(rc == 0)
 }
 pub(super) fn selected_state(
@@ -802,7 +734,7 @@ pub(super) fn selected_state(
     })
     .inspect_err(|_| {
         let _ = cleanup_direct(j.tmp);
-        let _ = log("APPSTATE_STRUCTURED_PRESCAN_FATAL");
+        let _ = log(log::Level::Error, "APPSTATE_STRUCTURED_PRESCAN_FATAL");
     })
 }
 fn metadata_packages(packages: &BTreeSet<String>) -> bool {
@@ -828,7 +760,7 @@ pub(super) fn metadata_state(j: &Session, packages: BTreeSet<String>) -> Result 
     }
     startup::start(j.tmp)?;
     let features = appstate_run::verified_features(j)?;
-    let debug = crate::native_ui::env("SPEED_DEBUG_RUN_DIR");
+    let debug = crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default();
     let mut args = vec![if debug.is_empty() { "-".into() } else { debug }];
     args.extend(packages);
     j.isolated("metadata-prescan", |scope| {
@@ -836,7 +768,7 @@ pub(super) fn metadata_state(j: &Session, packages: BTreeSet<String>) -> Result 
     })
     .inspect_err(|_| {
         let _ = cleanup_direct(j.tmp);
-        let _ = log("APPSTATE_STRUCTURED_PRESCAN_FATAL");
+        let _ = log(log::Level::Error, "APPSTATE_STRUCTURED_PRESCAN_FATAL");
     })
 }
 fn appstate(j: &Session, args: &[String], selection: Option<&str>, direct_enabled: bool) -> Result {
@@ -874,7 +806,7 @@ fn appstate(j: &Session, args: &[String], selection: Option<&str>, direct_enable
     let stage = "prepare_appstate_prescan";
     progress(stage, total, false, "正在預掃應用狀態")?;
     if prep.split_whitespace().any(|s| s == "cacheHit=1") {
-        log(&format!("APPSTATE_PRESCAN_CACHE_HIT packages={total}"))?;
+        log(log::Level::Info, &format!("APPSTATE_PRESCAN_CACHE_HIT packages={total}"))?;
         return progress(stage, total, true, "應用狀態預掃完成（快取命中）");
     }
     let summary = j.root.join("summary");
@@ -893,10 +825,10 @@ fn appstate(j: &Session, args: &[String], selection: Option<&str>, direct_enable
     let valid = direct_stats(&raw, total)
         .filter(|_| request && present(&direct) && present(&state) && errors.is_file());
     let (snapshot, published) = if let Some(fields) = valid {
-        log(&format!("APPSTATE_PRESCAN_DIRECT_FILES_OK workers={} dexBatchElapsedMs={} snapshotBytes={} stateRows={} errorRows={} dexTotalMs={} publishMs={}",fields[1],fields[2],fields[9],fields[10],fields[11],fields[14],fields[13]))?;
+        log(crate::sblog::optional(fields[11] == "0"), &format!("APPSTATE_PRESCAN_DIRECT_FILES_OK workers={} dexBatchElapsedMs={} snapshotBytes={} stateRows={} errorRows={} dexTotalMs={} publishMs={}",fields[1],fields[2],fields[9],fields[10],fields[11],fields[14],fields[13]))?;
         (direct, fields.get(20) == Some(&"published=1"))
     } else {
-        log("APPSTATE_PRESCAN_DIRECT_FILES_FALLBACK action=relay-reducer")?;
+        log(log::Level::Warn, "APPSTATE_PRESCAN_DIRECT_FILES_FALLBACK action=relay-reducer")?;
         cleanup_direct(j.tmp)?;
         if !snapshot("snapshotAppStateBatch", &pkgs, &relay, "")? {
             diagnostic(debug, &relay, "appstate_snapshot_invalid.ndjson");
@@ -924,22 +856,14 @@ fn appstate(j: &Session, args: &[String], selection: Option<&str>, direct_enable
         } else {
             "failed"
         };
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(Path::new(debug).join("appstate_prescan_batch.log"))
-        {
-            let _ = writeln!(
-                f,
-                "APPSTATE_SNAPSHOT_OK packages={total} reducer={engine} debugPersist={method}"
-            );
-        }
+        crate::sblog::at(&Path::new(debug).join("appstate_prescan_batch.log"),true,||
+            log::info!("APPSTATE_SNAPSHOT_OK packages={total} reducer={engine} debugPersist={method}"));
     }
     if published || snapshot != relay {
         let _ = fs::remove_file(snapshot);
     }
     progress(stage, total, true, "應用狀態預掃完成")?;
-    log(&format!("APPSTATE_PRESCAN_WRAPPER_TIMING daemonCallMs={daemon_ms} requestBodyBytes={} reducer={engine} internalTotalMs={}",pkgs.metadata()?.len(),start.elapsed().as_millis()))
+    log(log::Level::Info, &format!("APPSTATE_PRESCAN_WRAPPER_TIMING daemonCallMs={daemon_ms} requestBodyBytes={} reducer={engine} internalTotalMs={}",pkgs.metadata()?.len(),start.elapsed().as_millis()))
 }
 fn diagnostic(dir: &str, src: &Path, name: &str) {
     if dir != "-" && Path::new(dir).is_dir() && present(src) {
@@ -1027,11 +951,11 @@ fn device_list(j: &Session, args: &[String]) -> Result {
         ("oppo_en", "oppo_global_en"),
     ];
     let deadline = Instant::now() + std::time::Duration::from_secs(300);
-    for (event, display) in [("dex", "Dex 獲取品牌"), ("retry", "獲取品牌")] {
+    for (event, display) in [("dex", tr("Dex 獲取品牌")), ("retry", tr("獲取品牌"))] {
         let mut good = 0;
         for &(brand, file) in BRANDS {
             remove(text(&body)?)?;
-            ui_raw("", &format!("{display}{brand}"))?;
+            ui_raw("", &format!("{display} {brand}"))?;
             let url=format!("https://raw.githubusercontent.com/KHwang9883/MobileModels/refs/heads/master/brands/{file}.md");
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1050,11 +974,11 @@ fn device_list(j: &Session, args: &[String]) -> Result {
                 }
                 good += 1;
             } else {
-                log(&format!("DEVICE_LIST_BRAND_FAIL name={brand}"))?;
+                log(log::Level::Warn, &format!("DEVICE_LIST_BRAND_FAIL name={brand}"))?;
             }
         }
         if !models.is_empty() {
-            log(&format!(
+            log(log::Level::Info, &format!(
                 "DEVICE_LIST_OK mode={event} okBrands={good} failedBrands={}",
                 BRANDS.len() - good
             ))?;
@@ -1081,7 +1005,7 @@ fn device_list(j: &Session, args: &[String]) -> Result {
     publish_file::publish_bytes_guarded(&data, &dest, Some(0o600), false, &mut || Ok(()))?;
     ui_raw(
         "",
-        &format!("{text0}{}", text(&dest)?, text0 = tr("已下載機型列表在")),
+        &format!("{} {}", tr("已下載機型列表在"), text(&dest)?),
     )
 }
 
@@ -1093,7 +1017,42 @@ pub(super) fn collapse(
     let [kind, stream, entry, mode, blacklist, codec] = args else {
         return Err(invalid());
     };
-    if !matches!(kind.as_str(), "remote" | "local") {
+    collapse_request(
+        j,
+        Collapse {
+            kind,
+            stream,
+            entry,
+            mode,
+            blacklist,
+            codec,
+        },
+        raw,
+    )
+}
+#[derive(Clone, Copy)]
+pub(super) struct Collapse<'a> {
+    pub(super) kind: &'a str,
+    pub(super) stream: &'a str,
+    pub(super) entry: &'a str,
+    pub(super) mode: &'a str,
+    pub(super) blacklist: &'a str,
+    pub(super) codec: &'a str,
+}
+pub(super) fn collapse_request(
+    j: &Session,
+    request: Collapse<'_>,
+    raw: String,
+) -> Result<(String, Option<usize>)> {
+    let Collapse {
+        kind,
+        stream,
+        entry,
+        mode,
+        blacklist,
+        codec,
+    } = request;
+    if !matches!(kind, "remote" | "local") {
         return Err(invalid());
     }
     let remote = kind == "remote";
@@ -1115,23 +1074,16 @@ pub(super) fn collapse(
     if !present(&fast) || !present(&selected) {
         return Ok((raw, None));
     }
-    let keep = j.root.join("keep");
-    let pairs = j.root.join("pairs");
-    let (skipped, remaining) = helpers::local_fast_skip_collapse(
-        &selected,
-        &fast,
-        &raw,
-        &keep,
-        &j.root.join("skip"),
-        &pairs,
-    )?;
+    let plan=helpers::local_fast_skip_collapse(&selected,&fast,&raw)?;
+    let skipped=plan.skipped.len();
+    let remaining=plan.remaining;
     if skipped == 0 {
         return Ok((raw, None));
     }
     let done = j.tmp.join(".backup_done");
     let black = j.tmp.join(format!(".{kind}_blacklist_set.tsv"));
     let events = j.tmp.join(".backup_run.events");
-    if !present(&pairs) || !present(&selected) {
+    if !present(&selected) {
         return Err(invalid());
     }
     {
@@ -1140,40 +1092,15 @@ pub(super) fn collapse(
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_millis();
-        let rc = super::super::super::backup_helpers::append_fast_batch(
-            &[
-                text(&pairs)?.into(),
-                if black.is_file() { text(&black)? } else { "-" }.into(),
-                text(&selected)?.into(),
-                text(&events)?.into(),
-                if data {
-                    "|apk|user|user_de|data|obb|media|"
-                } else {
-                    "|apk|"
-                }
-                .into(),
-                "|apk|".into(),
-                if data && blacklist == "true" {
-                    "|"
-                } else {
-                    "|apk|"
-                }
-                .into(),
-                codec.clone(),
-                if remote {
-                    j.protocol.clone()
-                } else {
-                    "local".into()
-                },
-                ts.to_string(),
-            ],
-            true,
-        );
-        if rc != 0 {
-            return Err(error("backup event append failed"));
-        }
+        let batch=super::super::super::backup_helpers::FastBatch {
+            black_path:&black,selected_path:&selected,events_path:&events,
+            normal:if data {"|apk|user|user_de|data|obb|media|"}else{"|apk|"},
+            nodata:"|apk|",blocked:if data && blacklist=="true" {"|"}else{"|apk|"},
+            codec,source:if remote {&j.protocol}else{"local"},now:&ts.to_string(),existing:true,
+        };
+        batch.append(plan.skipped.iter().map(|(app,pkg)|(pkg.clone(),app.clone())).collect())?;
     }
-    invoke("backup-done-append-dedup", &[text(&done)?, text(&pairs)?])?;
+    super::super::super::backup_helpers::append_done(&done,plan.skipped.into_iter().map(|(app,pkg)|format!("{app}\t{pkg}")).collect())?;
     if remote && remaining == 0 {
         fs::write(j.tmp.join(".stream_all_apps_fast_skipped"), "")?;
     }
@@ -1190,10 +1117,10 @@ pub(super) fn collapse(
         &skipped.to_string(),
         &tr(&format!("已快速跳過 {skipped}/{total} 個{place}無變化應用")),
     );
-    log(&format!(
+    log(log::Level::Info, &format!(
         "FAST_SKIP_BATCH_COLLAPSE scope={kind} skipped={skipped} remain={remaining}"
     ))?;
-    Ok((read(&keep)?, Some(remaining)))
+    Ok((plan.kept, Some(remaining)))
 }
 
 pub(super) fn run(j: &mut Session, args: &[String]) -> Result {
@@ -1206,7 +1133,7 @@ pub(super) fn run(j: &mut Session, args: &[String]) -> Result {
                 let result = appstate(j, rest, None, appstate_run::verified_features(j)?);
                 if result.is_err() {
                     let _ = cleanup_direct(j.tmp);
-                    let _ = log("APPSTATE_STRUCTURED_PRESCAN_FATAL");
+                    let _ = log(log::Level::Error, "APPSTATE_STRUCTURED_PRESCAN_FATAL");
                 }
                 return result;
             }
@@ -1229,8 +1156,61 @@ pub(super) fn prepare(j: &Session, args: &[String], raw: &str, extra: &str) -> R
     else {
         return Err(invalid());
     };
+    prepare_request(
+        j,
+        Prepare {
+            op,
+            backup,
+            mode,
+            blackmode,
+            a,
+            u,
+            d,
+            stream,
+            entry,
+            debug,
+            single,
+            media,
+            workers,
+        },
+        raw,
+        extra,
+    )
+}
+#[derive(Clone, Copy)]
+pub(super) struct Prepare<'a> {
+    pub(super) op: &'a str,
+    pub(super) backup: &'a str,
+    pub(super) mode: &'a str,
+    pub(super) blackmode: &'a str,
+    pub(super) a: &'a str,
+    pub(super) u: &'a str,
+    pub(super) d: &'a str,
+    pub(super) stream: &'a str,
+    pub(super) entry: &'a str,
+    pub(super) debug: &'a str,
+    pub(super) single: &'a str,
+    pub(super) media: &'a str,
+    pub(super) workers: &'a str,
+}
+pub(super) fn prepare_request(j: &Session, request: Prepare<'_>, raw: &str, extra: &str) -> Result {
+    let Prepare {
+        op,
+        backup,
+        mode,
+        blackmode,
+        a,
+        u,
+        d,
+        stream,
+        entry,
+        debug,
+        single,
+        media,
+        workers,
+    } = request;
     let remote = stream == "1" && !j.protocol.is_empty();
-    let scope = match op.as_str() {
+    let scope = match op {
         "remote-fastskip-presize-bundle-v1" | "remote-stream-local-read-plan-v2" => "remote",
         "sizes" if remote => "remote",
         _ => "local",
@@ -1252,7 +1232,7 @@ pub(super) fn prepare(j: &Session, args: &[String], raw: &str, extra: &str) -> R
         raw,
         extra,
     };
-    let kind = op.as_str();
+    let kind = op;
     let result = (|| match kind {
         "local-fastskip-presize-bundle-v1" | "remote-fastskip-presize-bundle-v1" => p.presize(),
         "local-join" => p.local_join(),
@@ -1270,7 +1250,7 @@ pub(super) fn prepare(j: &Session, args: &[String], raw: &str, extra: &str) -> R
             "sizes" => p.reset_sizes()?,
             _ => p.clear_plan()?,
         }
-        log(&format!("PRESCAN_FALLBACK op={kind} reason={e}"))?;
+        log(log::Level::Warn, &format!("PRESCAN_FALLBACK op={kind} reason={e}"))?;
     }
     if kind == "sizes" {
         for k in [
@@ -1293,14 +1273,13 @@ mod tests {
         let ver = root.join("versions");
         let selected = root.join("selected");
         fs::write(&ver, b"")?;
-        let args = [INPUT, text(&ver)?, text(&selected)?];
-        assert!(scan("dir-size-map", &[text(&root.join("not-found"))?], None, &[]).is_err());
-        let reply = scan(
-            "selected-apps-map",
-            &args,
-            Some("!Test a.b\n#comment\n"),
-            &[],
-        )?;
+        let missing = root.join("not-found");
+        let missing = text(&missing)?;
+        assert!(scan(None, &[], |flow| engine::plan_status(engine::cmd_dir_size_map(flow, missing))).is_err());
+        let request = engine::SelectedAppsMapRequest {
+            raw_file: INPUT, pkgver_file: text(&ver)?, out_s: text(&selected)?,
+        };
+        let reply = scan(Some("!Test a.b\n#comment\n"), &[], |flow| engine::selected_apps_map(flow, request))?;
         assert!(reply.starts_with(b"SELECTED_APPS_MAP\tOK\trows=1\t"));
         assert!(fs::read_to_string(&selected)?.contains("\ta.b\t1\t"));
         fs::remove_dir_all(root)?;
@@ -1402,27 +1381,27 @@ pub(super) fn installed_set(raw: &str) -> Result<BTreeSet<&str>> {
     Ok(installed)
 }
 
-// AppInventoryUtil caches package names for the daemon lifetime. A new
-// request by itself does not invalidate the cache after install/uninstall.
+// Both consumers validate and sort the complete set in installed_set. A
+// fresh PM query needs no labels, installer lookups or module inspection.
 fn inventory_request(user: &str) -> [String; 4] {
     [
         user.into(),
-        "pkgName".into(),
+        "installedSet".into(),
         "all".into(),
         "refresh".into(),
     ]
 }
 #[test]
 fn restore_inventory_requires_fresh_names() {
-    assert_eq!(inventory_request("10"), ["10", "pkgName", "all", "refresh"]);
+    assert_eq!(inventory_request("10"), ["10", "installedSet", "all", "refresh"]);
 }
 pub(super) fn current_installed() -> Result<String> {
-    let socket = crate::native_ui::env("SB_ROOT_SOCKET");
+    let socket = crate::session_config::current().sb_root_socket.clone();
     let client = crate::unixsock::root_daemon_client::Client { socket: &socket };
     let reply = client
         .inventory(
             "appInventorySnapshot",
-            &inventory_request(&crate::native_ui::env("SB_ROOT_USER")),
+            &inventory_request(&crate::session_config::current().sb_root_user.clone()),
         )
         .map_err(|_| error("package inventory unavailable"))?;
     if reply.code != 0 {
@@ -1463,9 +1442,9 @@ fn archive_identity(path: &Path) -> Result<String> {
     }
     // CLI-only fallback when no daemon can be reached.
     let mut cmd = Command::new(
-        std::env::var_os("DEX_APP_PROCESS_BIN").unwrap_or_else(|| "/system/bin/app_process".into()),
+        crate::session_config::inputs().os_dex_app_process_bin().unwrap_or_else(|| "/system/bin/app_process".into()),
     );
-    cmd.arg(std::env::var_os("DEX_APP_PROCESS_BASE").unwrap_or_else(|| "/system/bin".into()))
+    cmd.arg(crate::session_config::inputs().os_dex_app_process_base().unwrap_or_else(|| "/system/bin".into()))
         .args(["com.xayah.dex.HiddenApiUtil", "getPackageArchiveInfo"])
         .arg(path);
     crate::speedscan::command_lifecycle::parent_guard(&mut cmd);
@@ -1509,7 +1488,7 @@ fn catalog(j: &Session, args: &[String]) -> Result {
         && user_root
             .canonicalize()
             .is_ok_and(|p| p == user_root || p == Path::new("/data/data"));
-    let socket = std::env::var("SB_ROOT_SOCKET").map_err(io::Error::other)?;
+    let socket = crate::session_config::inputs().text_sb_root_socket().map_err(io::Error::other)?;
     let client = crate::unixsock::root_daemon_client::Client { socket: &socket };
     let (reply, details) = speedbackup_native_rs::read_pair(
         || {
@@ -1637,7 +1616,7 @@ fn catalog(j: &Session, args: &[String]) -> Result {
         let hint = j.root.join("orphans");
         fs::write(&hint, orphans)?;
         if let Err(e) = local_session::orphans(j, root, apps, Some(&hint)) {
-            log(&format!(
+            log(log::Level::Warn, &format!(
                 "ORPHAN_BACKUP_CLEANUP_SKIP context=restore_list_regen error={e}"
             ))?;
         }
@@ -1780,16 +1759,19 @@ impl Drop for PreparingPage {
         }
     }
 }
-fn selector_inventory(dir: &Path) -> u8 {
+fn selector_inventory(dir: &Path, mode: &str) -> u8 {
     use crate::unixsock::root_daemon_client::{current_user, Client};
-    let Ok(socket) = std::env::var("SB_ROOT_SOCKET") else {
+    let Ok(socket) = crate::session_config::inputs().text_sb_root_socket() else {
         return 125;
     };
     let client = Client { socket: &socket };
-    let Ok(reply) = client.inventory(
-        "appInventoryGetlist",
-        &[current_user(), String::new(), "refresh".into()],
-    ) else {
+    let mut request = list_session::picker_refresh();
+    if mode == "restore" {
+        // Local restore takes display labels and order from the backup catalog.
+        // The live inventory is used only for per-package badges and roles.
+        request.push_str("-badges");
+    }
+    let Ok(reply) = client.inventory("appInventoryGetlist", &[current_user(), String::new(), request]) else {
         return 125;
     };
     if reply.code != 0 {
@@ -1807,10 +1789,10 @@ fn selector_inventory(dir: &Path) -> u8 {
     )
 }
 pub(super) fn align_generated(path: &Path) -> Result {
-    let user = std::env::var("SPEEDBACKUP_HOST_USER").unwrap_or_else(|_| "0".into());
+    let user = crate::session_config::inputs().text_speedbackup_host_user().unwrap_or_else(|_| "0".into());
     let dir = PathBuf::from(format!("/data/media/{user}/Download"));
     if user.parse::<u32>().is_err() || publish_file::align_list_owner(path, &dir).is_err() {
-        log(&format!(
+        log(log::Level::Warn, &format!(
             "GENERATED_LIST_OWNER_WARNING rc=1 path={}",
             path.display()
         ))?;
@@ -1828,12 +1810,7 @@ pub(super) fn align_generated(path: &Path) -> Result {
 fn sync_restore(root: &Path, report: &Path) -> Result {
     let targets = [("appList.json", "apps"), ("mediaList.json", "media")];
     for (file, kind) in targets {
-        crate::speedscan::applist_web::sync_selection(&[
-            "--sync".into(),
-            text(&root.join(file))?.into(),
-            text(&report.join(kind))?.into(),
-            kind.into(),
-        ])?;
+        crate::speedscan::applist_web::sync_selection(Path::new(text(&root.join(file))?), Path::new(text(&report.join(kind))?), kind)?;
     }
     for (file, _) in targets {
         align_generated(&root.join(file))?;
@@ -1974,8 +1951,8 @@ fn edit_selection(
             let link = Endpoint::current()?;
             format!("{}|{}|{}", link.protocol, link.raw, link.user)
         }
-    } else if std::env::var("SB_PICKER_SCHEDULE").is_ok_and(|s| !s.is_empty()) {
-        std::env::var("SB_SCHEDULE_ORIGIN").map_err(io::Error::other)?
+    } else if crate::session_config::inputs().text_sb_picker_schedule().is_ok_and(|s| !s.is_empty()) {
+        crate::session_config::inputs().text_sb_schedule_origin().map_err(io::Error::other)?
     } else {
         text(root)?.to_owned()
     };
@@ -2023,11 +2000,11 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
     let cancel = |rc: u8| -> Result { session_code(if rc == 21 { "21" } else { "130" }) };
     let list = match mode {
         "backup" => {
-            let schedule = std::env::var("SB_PICKER_SCHEDULE").unwrap_or_default();
+            let schedule = crate::session_config::options().opt_sb_picker_schedule().to_owned();
             if schedule.is_empty() {
                 crate::speedscan::applist_web::resolve_list(
                     root,
-                    &std::env::var("SB_PICKER_LIST").unwrap_or_default(),
+                    crate::session_config::options().opt_sb_picker_list(),
                 )?
             } else {
                 PathBuf::from(schedule)
@@ -2055,7 +2032,7 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
     if mode == "backup" {
         match picker_blacklist(
             root,
-            &std::env::var("SB_PICKER_BLACK_MODE").unwrap_or_default(),
+            crate::session_config::options().opt_sb_picker_black_mode(),
         ) {
             Ok(value) => blackmode = value,
             Err(_) => rc = 2,
@@ -2067,26 +2044,23 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
         let user = crate::unixsock::root_daemon_client::current_user();
         let prepared = match mode {
             "backup" => {
-                let env = |key| std::env::var(key).unwrap_or_default();
-                list_session::generate(
-                    j,
-                    &[
-                        list.into(),
-                        env("SB_PICKER_WHITE"),
-                        env("SB_PICKER_BLACK"),
-                        blackmode,
-                        user,
-                        env("SB_PICKER_SYSTEM"),
-                        "1".into(),
-                        text(&report)?.into(),
-                    ],
+                list_session::generate_request(j, list_session::Generate {
+                    target: list,
+                    white: crate::session_config::options().opt_sb_picker_white(),
+                    black: crate::session_config::options().opt_sb_picker_black(),
+                    mode: &blackmode,
+                    user: &user,
+                    system: crate::session_config::options().opt_sb_picker_system(),
+                    quiet: "1",
+                    report: text(&report)?,
+                },
                 )
             }
             "remote" => {
-                let base = std::env::var("SB_PICKER_BACKUP").map_err(io::Error::other)?;
-                let suffix = std::env::var("SB_PICKER_SUFFIX").unwrap_or_default();
+                let base = crate::session_config::inputs().text_sb_picker_backup().map_err(io::Error::other)?;
+                let suffix = crate::session_config::options().opt_sb_picker_suffix().to_owned();
                 let (inventory, result) = speedbackup_native_rs::read_pair(
-                    || selector_inventory(&report),
+                    || selector_inventory(&report, mode),
                     || {
                         j.open_catalog("catalog").and_then(|_| {
                             j.catalog(&[base.clone(), suffix.clone(), list.into()], Some(&report))
@@ -2099,13 +2073,13 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
             _ => regenerate(j, root, &report, &user),
         };
         if let Err(e) = prepared {
-            log(&format!("SELECTION_SYNC_FAILED mode={mode} error={e}"))?;
+            log(log::Level::Error, &format!("SELECTION_SYNC_FAILED mode={mode} error={e}"))?;
             rc = 65;
         }
     }
     if rc != 0 {
         if let Err(e) = page.finish("failed") {
-            let _ = log(&format!("SELECTION_PREPARATION_CLOSE_FAILED error={e}"));
+            let _ = log(log::Level::Error, &format!("SELECTION_PREPARATION_CLOSE_FAILED error={e}"));
         }
         owner.failure(rc)?;
         return cancel(130);
@@ -2122,13 +2096,13 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
             std::thread::scope(|scope| {
                 let worker = std::thread::Builder::new()
                     .name("picker-inventory".into())
-                    .spawn_scoped(scope, || selector_inventory(&report));
+                    .spawn_scoped(scope, || selector_inventory(&report, mode));
                 let timeline = timeline_session::picker(j, mode, list, &report, "");
                 let inventory = worker.ok().and_then(|h| h.join().ok()).unwrap_or(125);
                 (timeline, inventory)
             })
         };
-        log(&format!("SELECTION_INVENTORY_JOIN rc={inventory}"))?;
+        log(crate::sblog::outcome(inventory == 0), &format!("SELECTION_INVENTORY_JOIN rc={inventory}"))?;
         if timeline.is_err() {
             fs::write(
                 report.join("timeline-error"),
@@ -2142,7 +2116,7 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
         } else {
             rescue_media::record(&report, &Default::default())?;
         }
-        let _ = selector_inventory(&report);
+        let _ = selector_inventory(&report, mode);
     }
     let rc = page.finish("ready")?;
     if rc != 0 {
@@ -2181,7 +2155,7 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
             &j.tmp.join(format!("selection-approved.{suffix}.media")),
         )?;
     }
-    if mode == "remote" || ssaid || has_recovery {
+    if mode == "remote" || ssaid || has_recovery || report.join("picker-filtered").try_exists()? {
         let path = j.tmp.join(format!("selection-approved.{suffix}"));
         receipts.copy(&report.join("approved"), &path)?;
         approved = text(&path)?.to_owned();
@@ -2202,6 +2176,10 @@ fn selection(j: &mut Session, args: &[String]) -> Result {
             text(&report.join("inventory"))?,
             &path,
         )?;
+        // Same private, suffix-bound receipt as the module map. This optional
+        // file is consumed by the scheduler only, never by fast-skip or TAR.
+        let _ = fs::rename(report.join(".picker-costs"), path.join(".picker-costs"));
+        let _ = fs::rename(report.join(".picker-scan"), path.join(".picker-scan"));
         modules = text(&path)?.to_owned();
     }
     // Publish a single terminal result. No controller requests are accepted

@@ -11,8 +11,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-#[path = "owner_policy.rs"]
-mod owner_policy;
+use super::owner_policy;
+#[path = "private_extract.rs"]
+pub(crate) mod private_extract;
 
 #[link(name = "dl")]
 extern "C" {
@@ -80,22 +81,23 @@ pub(super) struct Partition {
     pub(super) leaves: usize,
     pub(super) children: Vec<usize>,
 }
-fn owners(
+fn owners_at(
     root: &Path,
     target: u32,
     previous: u32,
     api: i32,
     collect_partitions: bool,
+    cache_root: bool,
 ) -> io::Result<OwnerStats> {
     let dev = fs::symlink_metadata(root)?.dev();
-    let root_gid = owner_policy::mapped(target, previous, previous, previous, true, false, api).1;
+    let root_gid = owner_policy::mapped(target, previous, previous, previous, !cache_root, cache_root, api).1;
     let mut out = OwnerStats::default();
     enum Task {
         Visit(PathBuf, usize, bool, Option<usize>),
         Leave(u64, u64, Option<usize>, Option<usize>),
     }
     let mut ancestors = HashSet::new();
-    let mut pending = vec![Task::Visit(root.to_path_buf(), 0usize, false, None)];
+    let mut pending = vec![Task::Visit(root.to_path_buf(), 0usize, cache_root, None)];
     let mut collect = collect_partitions;
     while let Some(task) = pending.pop() {
         let (p, depth, cache, parent) = match task {
@@ -255,8 +257,12 @@ impl FileContextCache {
             let found = (|| -> io::Result<(FileHandle, SetHandle)> {
                 unsafe {
                     Ok((
-                        std::mem::transmute(symbol(b"selinux_android_file_context_handle\0")?),
-                        std::mem::transmute(symbol(b"selinux_android_set_sehandle\0")?),
+                        std::mem::transmute::<*mut c_void, FileHandle>(
+                            symbol(b"selinux_android_file_context_handle\0")?,
+                        ),
+                        std::mem::transmute::<*mut c_void, SetHandle>(
+                            symbol(b"selinux_android_set_sehandle\0")?,
+                        ),
                     ))
                 }
             })();
@@ -997,12 +1003,13 @@ fn run(args: &[String], mode: &str) -> io::Result<()> {
                 })?;
             }
             let owner_start = Instant::now();
-            let out = owners(
+            let out = owners_at(
                 &root,
                 target,
                 previous,
                 api,
                 mode == "permissions" && args[3] != "-",
+                false,
             )?;
             let owner_ms = owner_start.elapsed().as_millis();
             let label_start = Instant::now();

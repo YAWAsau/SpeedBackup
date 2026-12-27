@@ -412,10 +412,9 @@ fn queue(
     defer(stage)
 }
 fn retry(j: &Session, path: &str) -> Result {
-    let env = crate::native_ui::env;
-    let exe = env("DEX_APP_PROCESS_BIN");
-    let base = env("DEX_APP_PROCESS_BASE");
-    let home = env("SPEEDBACKUP_FILES");
+    let exe = crate::session_config::current().dex_app_process_bin.clone();
+    let base = crate::session_config::current().dex_app_process_base.clone();
+    let home = crate::session_config::current().files.clone();
     let user = startup::user()?;
     let cp = connection::tool("classes.dex")?;
     if cp.is_empty()
@@ -452,7 +451,7 @@ fn flush(j: &Session, d: &Dex, path: &str, discard: bool, owned: bool) -> Result
     if discard {
         return Ok(());
     }
-    ui("3", "重試尚未完成的 Google 地圖時間軸...")?;
+    ui((log::Level::Warn, "3"), "重試尚未完成的 Google 地圖時間軸...")?;
     let result = (|| -> Result<_> {
         let mode = read(&dir.join("mode"))?;
         let archive = dir.join("archive.sbtimeline");
@@ -477,7 +476,7 @@ fn flush(j: &Session, d: &Dex, path: &str, discard: bool, owned: bool) -> Result
         execute(d, mode.trim_end(), &archive, &rows)
     })();
     let (rc, n, _) = result.unwrap_or((1, 0, false));
-    log(&format!("TIMELINE_DEFERRED_RESULT completed={n} rc={rc}"))?;
+    log(crate::sblog::outcome(rc == 0), &format!("TIMELINE_DEFERRED_RESULT completed={n} rc={rc}"))?;
     if rc == 0 {
         return ui("1", &format!("Google 地圖時間軸延後恢復完成：{n} 個帳號。"));
     }
@@ -569,7 +568,7 @@ fn restore(j: &Session, d: &Dex, args: &[String]) -> Result {
     };
     let n = rows.len();
     let skipped = unmatched + unselected;
-    log(&format!("TIMELINE_RESTORE_PLAN mode={mode} planned={n} unmatched={unmatched} unselected={unselected} availableSelectors={}", identifiers(&accounts).count()))?;
+    log(log::Level::Info, &format!("TIMELINE_RESTORE_PLAN mode={mode} planned={n} unmatched={unmatched} unselected={unselected} availableSelectors={}", identifiers(&accounts).count()))?;
     if unselected > 0 {
         note(
             "3",
@@ -581,7 +580,7 @@ fn restore(j: &Session, d: &Dex, args: &[String]) -> Result {
     }
     if n == 0 {
         if mode == "match" {
-            return log(&format!(
+            return log(log::Level::Warn, &format!(
                 "TIMELINE_RESTORE_SKIPPED reason=no_matching_logged_in_account skipped={skipped}"
             ));
         }
@@ -593,7 +592,7 @@ fn restore(j: &Session, d: &Dex, args: &[String]) -> Result {
         d.query("recover", &[])?;
     }
     let (rc, done, checking) = execute(d, mode, &archive, &rows)?;
-    log(&format!("TIMELINE_RESTORE_ACCOUNTS planned={n} completed={done} skipped={skipped} rc={rc} identityMatch=selector"))?;
+    log(crate::sblog::outcome(rc == 0), &format!("TIMELINE_RESTORE_ACCOUNTS planned={n} completed={done} skipped={skipped} rc={rc} identityMatch=selector"))?;
     if rc == 0 {
         return ui(
             "1",
@@ -783,7 +782,7 @@ fn backup(j: &Session, journal: &Journal<'_>, d: &Dex, args: &[String]) -> Resul
     }
     journal.begin()?;
     let input = bytes(&receipt, length).unwrap_or("-");
-    log(&format!("TIMELINE_BACKUP_BYTES input={input} stored={length} basis=snapshot-files-plus-collection-index compressedPartsCountedOnce=1"))?;
+    log(log::Level::Info, &format!("TIMELINE_BACKUP_BYTES input={input} stored={length} basis=snapshot-files-plus-collection-index compressedPartsCountedOnce=1"))?;
     let Ok(sources) = d.query("sources", &[path]) else {
         return failure(
             1,
@@ -840,6 +839,8 @@ pub(super) fn retire_published(j: &Session, base: &str) -> Result {
         accounting: Default::default(),
         sizes: Default::default(),
         resume: Default::default(),
+        config: crate::session_config::current(),
+        smb_reader: Default::default(),
         roots: Default::default(),
         restore_docs: Default::default(),
         dav_delete: Default::default(),
@@ -855,10 +856,9 @@ pub(super) fn app(
     stream: bool,
 ) -> Result {
     let restore_mode = journal.is_none();
-    let env = crate::native_ui::env;
-    let exe = env("DEX_APP_PROCESS_BIN");
-    let base = env("DEX_APP_PROCESS_BASE");
-    let home = env("SPEEDBACKUP_FILES");
+    let exe = crate::session_config::current().dex_app_process_bin.clone();
+    let base = crate::session_config::current().dex_app_process_base.clone();
+    let home = crate::session_config::current().files.clone();
     let user = startup::user()?;
     if !Path::new(&exe).is_absolute()
         || !Path::new(&home).is_absolute()
@@ -883,7 +883,7 @@ pub(super) fn app(
         text(&folder.join("app_details.json"))?.into(),
     ];
     if restore_mode {
-        args.push(env("_MAPS_TIMELINE_CHOICE_FILE"));
+        args.push(crate::session_config::options().opt_maps_timeline_choice_file().to_owned());
     }
     args.push(u8::from(stream).to_string());
     let stage = Scope::child(j.root, "app-timeline")?;
@@ -897,12 +897,14 @@ pub(super) fn app(
         accounting: Default::default(),
         sizes: Default::default(),
         resume: Default::default(),
+        config: crate::session_config::current(),
+        smb_reader: Default::default(),
         roots: Default::default(),
         restore_docs: Default::default(),
         dav_delete: Default::default(),
     };
     if restore_mode {
-        args.push(env("_RESTORE_SUBDIR"));
+        args.push(crate::session_config::current().restore_subdir.clone());
         restore(&task, &d, &args)
     } else {
         backup(&task, journal.ok_or_else(invalid)?, &d, &args)
@@ -910,9 +912,9 @@ pub(super) fn app(
 }
 
 pub(super) fn picker(j: &Session, mode: &str, list: &str, report: &Path, root: &str) -> Result {
-    let exe = std::env::var("DEX_APP_PROCESS_BIN").map_err(io::Error::other)?;
-    let base = std::env::var("DEX_APP_PROCESS_BASE").map_err(io::Error::other)?;
-    let home = std::env::var("SPEEDBACKUP_FILES").map_err(io::Error::other)?;
+    let exe = crate::session_config::inputs().text_dex_app_process_bin().map_err(io::Error::other)?;
+    let base = crate::session_config::inputs().text_dex_app_process_base().map_err(io::Error::other)?;
+    let home = crate::session_config::inputs().text_speedbackup_files().map_err(io::Error::other)?;
     let user = startup::user()?;
     if user.parse::<u32>().is_err() {
         return Err(invalid());

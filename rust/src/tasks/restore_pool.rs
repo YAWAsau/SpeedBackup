@@ -33,12 +33,12 @@ pub(super) fn work(job: &Session, args: &[String]) -> Result {
         || !workflow::valid_package(pkg)
         || !safe_label(label)
         || !uid.parse::<u32>().is_ok_and(|v| v > 0)
-        || env("LOCAL_WORKER_PKG") != *pkg
-        || Path::new(&env("SPEEDBACKUP_RUN_TMPDIR"))
+        || crate::session_config::options().opt_local_worker_pkg() != pkg.as_str()
+        || Path::new(&crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default())
             .join("local-restore")
             .join(slot)
             != job.tmp
-        || env("LOCAL_POOL_JOB_DIR") != text(job.tmp)?
+        || crate::session_config::current().local_pool_job_dir.clone() != text(job.tmp)?
     {
         return Err(invalid());
     }
@@ -63,12 +63,16 @@ pub(super) fn work(job: &Session, args: &[String]) -> Result {
         return Err(invalid());
     }
     let mut items = Payloads::new(root, pkg, label);
-    local_items(job, &mut items, Some(index))?;
+    job.restore_docs.eta_index.set(index);
+    let result = local_items(job, &mut items, Some(index));
+    job.restore_docs.eta_index.set(0);
+    result?;
     publish("payload.result", format!("{}\n", items.failures)).map(drop)
 }
 
 struct Row {
     worker: Worker,
+    eta: AppEta,
     dir: PathBuf,
     label: String,
     trimmed: bool,
@@ -79,6 +83,7 @@ pub(super) struct Keys {
     keys: String,
 }
 pub(super) struct Pool {
+    pub(super) results: AppResults,
     path: PathBuf,
     limit: usize,
     total: usize,
@@ -90,7 +95,7 @@ pub(super) struct Pool {
 fn wait(worker: &mut Worker) -> Result<bool> {
     use std::time::Duration;
     let exit = crate::speedscan::command_lifecycle::ExitWait::new(worker.watcher_pid()?);
-    let run = env("SPEEDBACKUP_RUN_TMPDIR");
+    let run = crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default();
     let marker = Path::new(&run).join(".restore-stream-cancel");
     // Arm before checking cancellation. Creation, rename and deletion of the
     // run directory all require the same admission check as before.
@@ -114,6 +119,7 @@ fn wait(worker: &mut Worker) -> Result<bool> {
 impl Pool {
     pub(super) fn new(job: &Session, total: usize, limit: Option<&str>) -> Result<Self> {
         let mut p = Self {
+            results: AppResults::new(total),
             path: job.tmp.join("local-restore"),
             limit: 0,
             total,
@@ -127,8 +133,8 @@ impl Pool {
             return Ok(p);
         };
         if !matches!(n, "2" | "3")
-            || env("SPEEDBACKUP_RUN_TMPDIR_OWN") != "1"
-            || job.tmp != Path::new(&env("SPEEDBACKUP_RUN_TMPDIR"))
+            || crate::session_config::options().opt_speedbackup_run_tmpdir_own() != "1"
+            || job.tmp != Path::new(&crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default())
         {
             return Ok(p);
         }
@@ -141,7 +147,7 @@ impl Pool {
             Ok(())
         })();
         if let Err(e) = probe {
-            log(&format!(
+            log(log::Level::Warn, &format!(
                 "RESTORE_LOCAL_SERIAL reason=worker_lease error={e}"
             ))?;
             return Ok(p);
@@ -169,7 +175,7 @@ impl Pool {
                 "restore-task",
                 text(&home)?,
                 text(&home)?,
-                &env("SPEED_DEBUG_RUN_DIR"),
+                &crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default(),
                 "",
                 "local-worker",
                 &slot,
@@ -227,17 +233,17 @@ impl Pool {
             return Ok(None);
         }
         let plan = if !uid.is_empty() && guard::restore_pool_allowed(job, pkg).unwrap_or(false) {
-            workflow::restore_row(&[
-                pkg.into(),
-                uid.into(),
-                text(dir)?.into(),
-                text(&job.tmp.join(".speedbackup_process_observer_batch_pkgs"))?.into(),
-                text(&job.tmp.join(".speedbackup_process_observer_batch_tokens"))?.into(),
-                self.wave.clone(),
-                env("path2"),
-                env("path3"),
-                env("path"),
-            ])
+            workflow::restore_row_request(workflow::RestoreRow {
+                pkg,
+                uid,
+                root: text(dir)?,
+                packages: text(&job.tmp.join(".speedbackup_process_observer_batch_pkgs"))?,
+                state: text(&job.tmp.join(".speedbackup_process_observer_batch_tokens"))?,
+                wave: &self.wave,
+                ce: &crate::session_config::current().ce,
+                de: &crate::session_config::current().de,
+                external: &crate::session_config::current().external,
+            })
             .ok()
         } else {
             None
@@ -259,7 +265,7 @@ impl Pool {
     }
     pub(super) fn submit(
         &mut self,
-        index: usize,
+        eta: AppEta,
         pkg: &str,
         label: &str,
         dir: &Path,
@@ -267,6 +273,7 @@ impl Pool {
         trimmed: bool,
         started: Instant,
     ) -> Result {
+        let index = eta.index;
         if self.rows.len() >= self.limit
             || self.rows.last().is_some_and(|r| r.worker.index >= index)
         {
@@ -277,6 +284,7 @@ impl Pool {
         self.wave.push_str(&plan.keys);
         self.rows.push(Row {
             worker,
+            eta,
             dir: dir.into(),
             label: label.into(),
             trimmed,
@@ -292,7 +300,7 @@ impl Pool {
                 Ok(ok) => ok,
                 Err(e) => {
                     incomplete = true;
-                    eprintln!("restore wait {}: {e}", row.worker.package);
+                    log::error!("restore wait {}: {e}", row.worker.package);
                     row.worker.cancel_and_wait();
                     results.push(1);
                     continue;
@@ -322,7 +330,7 @@ impl Pool {
                 Ok(ok) => ok,
                 Err(e) => {
                     incomplete = true;
-                    eprintln!("restore finalize {pkg}: {e}");
+                    log::error!("restore finalize {pkg}: {e}");
                     if job.restore_docs.failures.borrow().apps == counted {
                         let _ = job
                             .restore_docs
@@ -331,6 +339,8 @@ impl Pool {
                     false
                 }
             };
+            self.results.record(index, AppOutcome::completed(ok));
+            drop(row.eta);
             self.report(index);
             // Presentation errors must never discard later workers or charge an
             // already finalized app a second time.
@@ -345,7 +355,7 @@ impl Pool {
                 )?;
                 let elapsed = row.started.elapsed().as_secs();
                 ui_raw(
-                    "2",
+                    (crate::sblog::outcome(ok), "2"),
                     &backup::display::elapsed(
                         &format!(
                             "{} {}",

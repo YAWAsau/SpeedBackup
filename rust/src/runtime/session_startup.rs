@@ -1,7 +1,7 @@
 //! Admission belongs to the requested operation. No shell round trip is
 //! necessary to reuse the root daemon or coordinate its startup lock.
 use super::*;
-use crate::{native_ui::env, unixsock::root_daemon_client as daemon};
+use crate::{unixsock::root_daemon_client as daemon};
 use std::os::unix::fs::FileTypeExt;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,12 +138,12 @@ fn user_id(s: &str) -> Result<String> {
 }
 impl Context {
     fn load(mode: &str, fields: &[String], tmp: &Path) -> Result<Self> {
-        let files = PathBuf::from(env("SPEEDBACKUP_FILES"));
-        let mut base = PathBuf::from(env("SPEEDBACKUP_TMP_BASE"));
+        let files = PathBuf::from(crate::session_config::current().files.clone());
+        let mut base = PathBuf::from(crate::session_config::current().tmp_base.clone());
         if base.as_os_str().is_empty() {
             base = files.join(".r/t");
         }
-        let run = env("SPEEDBACKUP_RUN_TMPDIR");
+        let run = crate::session_config::current().run_tmpdir.clone();
         let root = if run.is_empty() { tmp } else { Path::new(&run) };
         if !root.is_absolute() {
             return Err(invalid());
@@ -154,19 +154,19 @@ impl Context {
         );
         Ok(Self {
             direct: standalone(mode, fields),
-            user: user_id(&env("user"))?,
+            user: user_id(&crate::session_config::current().user)?,
             cancel: root.join(".restore-stream-cancel"),
-            stopped: env("SPEEDBACKUP_STOP_REQUESTED") == "1",
+            stopped: crate::session_config::current().stop_requested,
             cached_leaf: if fresh {
                 String::new()
             } else {
-                env("_BACKUP_DIRNAME_CACHED")
+                crate::session_config::options().opt_backup_dirname_cached().to_owned()
             },
             guard: freezer_path(
                 &files,
                 &base,
-                Path::new(&env("SPEEDBACKUP_RUN_TMPDIR")),
-                Path::new(&env("SPEEDBACKUP_CGROUP_FREEZER_SOCKET")),
+                Path::new(&crate::session_config::current().run_tmpdir),
+                Path::new(&crate::session_config::inputs().text_speedbackup_cgroup_freezer_socket().unwrap_or_default()),
             ),
         })
     }
@@ -278,19 +278,19 @@ pub(super) fn start(tmp: &Path) -> Result {
 }
 pub(super) fn ensure_root(tmp: &Path, recheck: bool) -> Result {
     use crate::speedscan::process_helpers::protect_worker;
-    let socket = env("SB_ROOT_SOCKET");
+    let socket = crate::session_config::current().sb_root_socket.clone();
     if !tmp.is_absolute() || !Path::new(&socket).is_absolute() {
         return Err(invalid());
     }
     if !recheck
-        && env("_ROOT_DAEMON_READY") == "1"
+        && crate::session_config::options().opt_root_daemon_ready() == "1"
         && fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket())
     {
         return Ok(());
     }
     // Rechecking a lost transport is not a cold start. Do not let
     // root-ensure retire a busy owner on the read-only retry path.
-    if recheck && Path::new(&env("_ROOT_DAEMON_PID_FILE")).is_file() {
+    if recheck && Path::new(&crate::session_config::current().root_daemon_pid_file).is_file() {
         return crate::speedscan::daemon_health::TaskFence::check(
             None,
             false,
@@ -300,15 +300,15 @@ pub(super) fn ensure_root(tmp: &Path, recheck: bool) -> Result {
         )
         .map(drop);
     }
-    let pool = !env("LOCAL_POOL_JOB_DIR").is_empty()
-        || !matches!(env("LOCAL_POOL_ACTIVE").as_str(), "" | "0");
+    let pool = !crate::session_config::current().local_pool_job_dir.is_empty()
+        || !matches!(crate::session_config::options().opt_local_pool_active().to_owned().as_str(), "" | "0");
     let native = connection::tool("speednative")?;
     let dex = connection::tool("classes.dex")?;
-    let owner = env("SPEEDBACKUP_MAIN_PID");
-    let pid_file = env("_ROOT_DAEMON_PID_FILE");
-    let lock = env("_ROOT_DAEMON_START_LOCK");
-    let app = env("DEX_APP_PROCESS_BIN");
-    let base = env("DEX_APP_PROCESS_BASE");
+    let owner = crate::session_config::current().main_pid.clone();
+    let pid_file = crate::session_config::current().root_daemon_pid_file.clone();
+    let lock = crate::session_config::current().root_daemon_start_lock.clone();
+    let app = crate::session_config::current().dex_app_process_bin.clone();
+    let base = crate::session_config::current().dex_app_process_base.clone();
     if !owner.parse::<u32>().is_ok_and(|v| v > 1)
         || [&pid_file, &lock, &app, &base]
             .iter()
@@ -317,8 +317,8 @@ pub(super) fn ensure_root(tmp: &Path, recheck: bool) -> Result {
         return Err(invalid());
     }
     let enable = prewarm(
-        &env("SPEEDBACKUP_CGROUP_FREEZER"),
-        &env("SPEEDBACKUP_ROOT_DAEMON_PREWARM_DISABLE"),
+        &crate::session_config::current().cgroup_freezer,
+        crate::session_config::options().opt_speedbackup_root_daemon_prewarm_disable(),
     );
     let configure = |cmd: &mut std::process::Command| {
         cmd.env("CLASSPATH", &dex)
@@ -328,33 +328,32 @@ pub(super) fn ensure_root(tmp: &Path, recheck: bool) -> Result {
                 if enable { "1" } else { "0" },
             );
     };
-    let debug = PathBuf::from(env("SPEED_DEBUG_RUN_DIR"));
-    let err = if env("SPEED_DEBUG_ENABLE") == "1" && debug.is_absolute() && debug.is_dir() {
+    let debug = PathBuf::from(crate::session_config::current().speed_debug_run_dir.clone());
+    let err = if crate::session_config::current().speed_debug_enable == "1" && debug.is_absolute() && debug.is_dir() {
         debug.join("root_daemon_stderr.log")
     } else {
         PathBuf::from("/dev/null")
     };
     let out = tmp.join(".speedbackup_root_daemon_out");
-    let startup = daemon::start(
-        &[
-            socket.clone(),
-            lock,
-            pid_file.clone(),
-            text(&out)?.into(),
-            text(&err)?.into(),
-            app,
-            base,
-            owner.clone(),
-            env("_helper_session"),
-            if pool { "1" } else { "0" }.into(),
-        ],
+    let startup = daemon::start_request(daemon::DaemonLaunch {
+        socket: &socket,
+        lock: &lock,
+        pid_file: &pid_file,
+        out: text(&out)?,
+        err: text(&err)?,
+        app: &app,
+        base: &base,
+        owner: &owner,
+        session: crate::session_config::options().opt_helper_session(),
+        pool: if pool { "1" } else { "0" },
+    },
         configure,
     )
     .map_err(|_| error("root daemon startup failed"))?;
     if let daemon::Startup::Started(pid) = startup {
         protect_worker(pid, "root_daemon");
         match crate::unixsock::supervise_root(
-            Path::new(&env("_DEX_WATCHDOG_DIR")),
+            Path::new(&crate::session_config::current().dex_watchdog_dir),
             &pid_file,
             &socket,
             &owner,
@@ -362,7 +361,7 @@ pub(super) fn ensure_root(tmp: &Path, recheck: bool) -> Result {
         ) {
             Ok(Some(pid)) => protect_worker(pid, "rootdex_watchdog"),
             Ok(None) => (),
-            Err(_) => log("ROOT_WATCHDOG_UNAVAILABLE")?,
+            Err(_) => log(log::Level::Warn, "ROOT_WATCHDOG_UNAVAILABLE")?,
         }
     }
     Ok(())
@@ -380,14 +379,14 @@ pub(super) fn prepare(mode: &str, fields: &[String], tmp: &Path) -> Result {
         ("system", op) => op != "prune",
         _ => false,
     };
-    if dex && env("CLASSPATH") != connection::tool("classes.dex")? {
+    if dex && crate::session_config::current().classpath != connection::tool("classes.dex")? {
         return Err(error("Dex path changed before session startup"));
     }
     if matches!(
         (mode, action),
         ("backup-task", _) | ("transfer", "archive" | "pack") | ("restore-task", "extract")
     ) {
-        let tag = env("TAR_OOM_TAG");
+        let tag = crate::session_config::options().opt_tar_oom_tag().to_owned();
         crate::speedscan::process_helpers::protect_worker(
             std::process::id(),
             if tag.is_empty() { "tar_child" } else { &tag },
@@ -397,7 +396,7 @@ pub(super) fn prepare(mode: &str, fields: &[String], tmp: &Path) -> Result {
         Requirement::Required => start(tmp),
         Requirement::Optional => {
             if start(tmp).is_err() {
-                log("ROOT_DAEMON_OPTIONAL_UNAVAILABLE")?;
+                log(log::Level::Warn, "ROOT_DAEMON_OPTIONAL_UNAVAILABLE")?;
             }
             Ok(())
         }

@@ -44,7 +44,7 @@ class ArchiveAttemptTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             native = (ROOT / 'rust/src/runtime/process_helpers.rs').read_text(encoding='utf8')
             code = """
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, io, path::Path};
 fn read_lines_lossy(path: &Path) -> std::io::Result<Vec<String>> {
     Ok(std::fs::read_to_string(path)?.lines().map(String::from).collect())
 }
@@ -92,14 +92,82 @@ fn main() { std::process::exit(cmd_cgfreezer_caps_ok(&std::env::args().skip(1).c
     def test_guard_taint_and_retry_boundary(self):
         self.publication_case("guard_taint_is_rechecked_before_publication")
         pack=(Path(__file__).resolve().parents[1]/"rust/src/tasks/pack.rs").read_text("utf8")
-        self.assertIn('guard=="0"&&guard::archive_barrier(j,pkg,entry,true,plan.as_ref().and_then(|p|p.owner).is_some_and(|o|o.frozen()))?&&tainted(j)=="0"', ''.join(pack.split()).replace(',)', ')'))
+        for obsolete in ("guard::", "tainted(", "TaskFence", "read_epoch(", "owner.finish("):
+            self.assertNotIn(obsolete, pack)
+        self.assertIn("archive_receipts::tar_failed(", pack)
+        backup=(ROOT/"rust/src/tasks/backup.rs").read_text("utf8")
+        self.assertIn("guard::prepare_backup_entry(", backup)
+        self.assertIn("owner.finish(false)?", backup)
+
+    def test_confirmed_chrome_apk_is_registered_even_without_trichrome(self):
+        source = (ROOT / "rust/src/tasks/backup.rs").read_text("utf8")
+        start = source.index('apk_error(journal, "apk_metadata_failed", 1)?;')
+        branch = source[start:source.index('\n        }\n    }\n    if !stream && pkg == "bin.mt.plus"', start)]
+        body = r"""
+use std::path::Path;
+mod log { pub(crate) use std::eprintln as warn; }
+fn apk_error(_: (), _: &str, _: i32) -> Result<(), ()> { Err(()) }
+fn completed_app(j: &mut usize, _: &str, _: &str) -> Result<(), ()> { *j += 1; Ok(()) }
+fn trichrome(_: &Path, folder: &Path) -> Result<(), &'static str> {
+    if folder == Path::new("missing") { Err("optional") } else { Ok(()) }
+}
+fn finish(pkg: &str, folder: &Path, confirmed: bool, j: &mut usize) -> Result<(), ()> {
+    let name = "Example";
+    let journal = ();
+    if !confirmed {
+""" + branch + """
+    Ok(())
+}
+#[test]
+fn apk_receipt() {
+    for pkg in ["com.android.chrome", "app.normal"] {
+        for folder in ["missing", "present"] {
+            let mut count = 0;
+            assert!(finish(pkg, Path::new(folder), false, &mut count).is_err());
+            assert_eq!(count, 0);
+            finish(pkg, Path::new(folder), true, &mut count).unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "apk_done.exe"
+            subprocess.run(["rustc", "--test", "--edition=2021", "-", "-o", exe],
+                           input=body.encode(), check=True)
+            subprocess.run([exe], check=True)
 
     def test_freezer_app_admission(self):
-        source = Path(__file__).resolve().parents[1] / "rust/src/guard/guard_orchestrator.rs"
-        code = source.read_text("utf8")
+        src = ROOT / "rust/src"
+        code = (src / "tasks/backup.rs").read_text("utf8")
+        policy = (src / "guard/guard_policy.rs").read_text("utf8")
+        start = code.index("fn freeze(global:")
+        body = "mod policy {\n" + policy + "\n}\n" + code[start:code.index("#[derive", start)]
+        self.assertIn("fn net(policy:", body)
+        body += r"""
+#[test]
+fn backup_dispatch() {
+    for (pkg, risk, mode, should_freeze, should_block) in [
+        ("app.normal", "", "auto", true, false),
+        ("app.risky", "app.risky", "auto", true, true),
+        ("app.normal", "", "off", false, false),
+        ("com.android.systemui", "", "all", false, false),
+        ("my.home", "", "auto", true, false),
+        ("my.ime", "", "auto", true, false),
+    ] {
+        // Second field is the restore-mode switch. Backup protects both selected roles.
+        let args = [pkg, "0", "my.home", "my.ime", "1", "1", "", risk, mode, "1", "smart"].map(String::from);
+        let flags = policy::classify(&args).unwrap();
+        let has = |name| policy::listed(&flags, name);
+        assert_eq!(has("role-backup"), matches!(pkg, "my.home" | "my.ime"));
+        if pkg == "com.android.systemui" { assert!(has("critical") && has("excluded")); }
+        assert_eq!(has("role-backup") || freeze(has("global"), has("scope"), has("excluded")), should_freeze, "{pkg}");
+        assert_eq!(net("smart", has("risk")) && has("net"), should_block, "{pkg}");
+    }
+}
+"""
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "admission.exe"
-            body = code[code.index("fn skip_ordinary("):code.index("pub(super) struct BackupGuard")]
             subprocess.run(["rustc", "--test", "--edition=2021", "-", "-o", exe],
                            input=body.encode(), check=True)
             subprocess.run([exe], check=True)

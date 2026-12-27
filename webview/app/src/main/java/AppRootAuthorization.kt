@@ -3,7 +3,6 @@ package io.github.yawasau.speedbackup.webview
 import android.app.Activity
 import android.os.Handler
 import android.os.Looper
-import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -20,19 +19,12 @@ object AppRootAuthorization {
     private var owner = WeakReference<Activity>(null)
     private var explicitRetry = false
 
-    // Use the explicit app language, not the device locale (including before a catalog loads).
-    private fun localized(hant: String, hans: String, en: String, ru: String) = when (NativeLanguage.get()) {
-        "en" -> en
-        "ru" -> ru
-        "zh-Hans" -> hans
-        else -> hant
-    }
-    fun title(): String = localized("App Root 授權", "App Root 授权", "App Root Access", "Доступ Root")
+    // Return catalog keys so the home card and the toast share the selected language.
     fun value(): String = when (state) {
-        "granted" -> localized("已授權", "已授权", "Granted", "Выдан")
-        "denied" -> localized("未授權（點按重試）", "未授权（点按重试）", "Unauthorized (tap to retry)", "Нет доступа (нажмите для повтора)")
-        "unavailable" -> localized("無法確認（點按重試）", "无法确认（点按重试）", "Unable to verify (tap to retry)", "Не удалось проверить (нажмите для повтора)")
-        else -> localized("檢查中…", "检查中…", "Checking…", "Проверка…")
+        "granted" -> "已授權"
+        "denied" -> "未授權（點按重試）"
+        "unavailable" -> "無法確認（點按重試）"
+        else -> "檢查中…"
     }
     @JvmStatic fun resume(activity: Activity) = check(activity, false)
     fun retry(activity: Activity) = check(activity, true)
@@ -65,7 +57,7 @@ object AppRootAuthorization {
                 val target = owner.get()
                 if (checked != "granted" && (!prompted || explicitRetry) && target != null && !target.isFinishing && !target.isDestroyed) {
                     prompted = true
-                    Toast.makeText(target, NativeLanguage.text(target, failure ?: value()), Toast.LENGTH_LONG).show()
+                    NativeToastBus.show(target, NativeLanguage.text(target, failure ?: value()), long = true, warning = true)
                 }
                 explicitRetry = false
             }

@@ -86,7 +86,7 @@ final class LegacyDeveloperPolicyRecovery {
                 work.delete();
                 dex.delete();
                 if (!container.delete() && container.exists()) {
-                    DiagnosticLog.write("developer_policy.log",
+                    DiagnosticLog.write(DiagnosticLog.Level.WARN, "developer_policy.log",
                             "POLICY_WORKSPACE_RETAINED path=" + container.getPath());
                 }
             }

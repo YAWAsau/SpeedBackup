@@ -51,6 +51,7 @@ rustdoc-args = [
 
 [features]
 async = [
+    "dep:spin1",
     "futures-sink",
     "futures-core",
 ]
@@ -63,8 +64,8 @@ eventual-fairness = [
     "select",
     "fastrand",
 ]
-select = []
-spin = []
+select = ["dep:spin1"]
+spin = ["dep:spin1"]
 
 [lib]
 name = "flume"
@@ -186,6 +187,7 @@ optional = true
 default-features = false
 
 [dependencies.spin1]
+optional = true
 version = "0.12.3"
 features = ["mutex"]
 package = "spin"

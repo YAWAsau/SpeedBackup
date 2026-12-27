@@ -351,7 +351,7 @@ const STREAM_ENTRIES: [(&str, u8); 7] = [
     ("thanox", 84),
     ("hma", 88),
 ];
-fn stream_schedule(mask: &str, overlap: &str) -> io::Result<String> {
+pub(super) fn stream_schedule(mask: &str, overlap: &str) -> io::Result<String> {
     let bad = || io::Error::other("invalid stream mask");
     if !matches!(overlap, "0" | "1") {
         return Err(bad());
@@ -389,7 +389,12 @@ fn stream_schedule(mask: &str, overlap: &str) -> io::Result<String> {
 
 // Reopen the authoritative listing on each dispatch. A missing or unreadable
 // index means "try the preferred codec", never "skip the remote payload".
-fn stream_source(root: &Path, protocol: &str, codec: &str, base: &str) -> io::Result<String> {
+pub(super) fn stream_source(
+    root: &Path,
+    protocol: &str,
+    codec: &str,
+    base: &str,
+) -> io::Result<String> {
     if !safe(base) || !matches!(protocol, "webdav" | "smb") {
         return Err(io::Error::other("invalid stream path"));
     }
@@ -434,7 +439,7 @@ fn live_listing(root: &Path) -> Option<String> {
 }
 // Recheck the exact selected path before destructive extraction. A newly
 // available alternate is not proof that the queued source still exists.
-fn check_source(root: &Path, protocol: &str, rel: &str) -> io::Result<String> {
+pub(super) fn check_source(root: &Path, protocol: &str, rel: &str) -> io::Result<String> {
     if !safe(rel) || !matches!(protocol, "smb" | "webdav") {
         return Err(io::Error::other("invalid restore source"));
     }
@@ -754,7 +759,22 @@ pub(super) fn restore_row(args: &[String]) -> Result<String, &'static str> {
     let [pkg, uid, root, packages, state, wave, ce, de, external] = args else {
         return Err("invalid_arguments");
     };
-    if !valid_package(pkg) || matches!(pkg.as_str(), "bin.mt.plus" | "com.google.android.apps.maps")
+    restore_row_request(RestoreRow { pkg, uid, root, packages, state, wave, ce, de, external })
+}
+pub(super) struct RestoreRow<'a> {
+    pub(super) pkg: &'a str,
+    pub(super) uid: &'a str,
+    pub(super) root: &'a str,
+    pub(super) packages: &'a str,
+    pub(super) state: &'a str,
+    pub(super) wave: &'a str,
+    pub(super) ce: &'a str,
+    pub(super) de: &'a str,
+    pub(super) external: &'a str,
+}
+pub(super) fn restore_row_request(input: RestoreRow<'_>) -> Result<String, &'static str> {
+    let RestoreRow { pkg, uid, root, packages, state, wave, ce, de, external } = input;
+    if !valid_package(pkg) || matches!(pkg, "bin.mt.plus" | "com.google.android.apps.maps")
     {
         return Err("special_or_missing_input");
     }
@@ -818,10 +838,10 @@ pub(super) fn restore_row(args: &[String]) -> Result<String, &'static str> {
     };
     if !load(packages)?
         .lines()
-        .any(|s| s.split('\t').next() == Some(pkg.as_str()))
+        .any(|s| s.split('\t').next() == Some(pkg))
         || !load(state)?.lines().any(|s| {
             s.split_once('\t').is_some_and(|(id, tail)| {
-                !id.is_empty() && tail.split('\t').next() == Some(pkg.as_str())
+                !id.is_empty() && tail.split('\t').next() == Some(pkg)
             })
         })
     {

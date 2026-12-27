@@ -177,11 +177,14 @@ class Check {
         String getAsString(){return value;}
     }
     static class JsonObject extends HashMap<String,JsonElement>{}
+    static String stringMember(JsonObject o,String key){return o.containsKey(key)?o.get(key).value:"";}
+    static Integer nullableIntMember(JsonObject o,String key){return (int)Double.parseDouble(stringMember(o,key));}
 """ + src[src.index("    private static final java.util.regex.Pattern IDLE_PACKAGE"):
           src.index("    private static Set<String> getDeviceIdleWhitelist()")] + "".join(
                 method(src, name) for name in [
                     "IdleResult setDeviceIdleWhitelist(", "boolean recordedModes(",
-                    "boolean optionalMode(", "boolean validMode("]) + r"""
+                    "boolean optionalMode(", "boolean validMode(", "boolean askValue(",
+                    "boolean packageAsk(", "boolean foreignOpName(", "boolean isCanonicalMiuiOp("]) + r"""
     public static void main(String[] args) throws Exception {
         String rows="system-excidle,org.a,9\r\nsystem,android,1000\nuser,org.b,12345\nuser,org.b,12345\n";
         assert parseDeviceIdleWhitelist(rows).equals(Set.of("android","org.b"));
@@ -212,6 +215,27 @@ class Check {
         assert setDeviceIdleWhitelist(p,false)==IdleResult.MISMATCH && commands==1;
         rc=124;
         assert setDeviceIdleWhitelist(p,false)==IdleResult.UNKNOWN && commands==2;
+        assert foreignOpName("vendor:10017") && foreignOpName("OEM:location");
+        assert !foreignOpName("MIUI:10017") && !foreignOpName("android:camera");
+        JsonObject ext=new JsonObject();
+        ext.put("op",new JsonElement("10017"));
+        assert isCanonicalMiuiOp(ext,"MIUI:10017");
+        assert !isCanonicalMiuiOp(ext,"MIUI:10018") && !isCanonicalMiuiOp(ext,"other:10017");
+        ext.put("op",new JsonElement("10017.5"));
+        assert !isCanonicalMiuiOp(ext,"MIUI:10017");
+        ext.put("mode",new JsonElement("5"));ext.put("packageMode",new JsonElement("5"));
+        assert !packageAsk(ext);
+        ext.put("scope",new JsonElement("package"));
+        ext.put("uidMode",new JsonElement("0"));
+        assert packageAsk(ext) && !recordedModes(ext,"mode");
+        for(String field:new String[]{"mode","packageMode","uidMode","appOpStoredMode","appOpRestoreMode"}){
+            JsonElement original=ext.get(field);
+            for(String bad:new String[]{"-1","5.0","6","s5","99"}){
+                ext.put(field,new JsonElement(bad));assert !packageAsk(ext);
+            }
+            ext.put(field,original);
+        }
+        ext.put("uidMode",new JsonElement("5"));assert !packageAsk(ext);
         for(String key:new String[]{"mode","appOpMode"}){
             JsonObject row=new JsonObject();
             assert !recordedModes(row,key);
@@ -233,6 +257,494 @@ class Check {
             path.write_text(code, encoding="utf8")
             subprocess.run(["javac", "-encoding", "UTF-8", str(path)], check=True)
             subprocess.run(["java", "-ea", "-cp", tmp, "Check"], check=True)
+
+    def test_permission_flags_if_needed(self):
+        src = (DEX / "AppStateEngine.java").read_text(encoding="utf8")
+        restore = method(src, "JsonObject restorePackageState(")
+        start = restore.index("int matchedGrantFlags")
+        end = restore.index("if (op != AppOpsManagerHidden.OP_NONE)", start)
+        code = """
+import com.google.gson.*;
+class PermissionWrites {
+    static class PackageManagerHidden {
+        boolean live, ignore;
+        int flags, changes, reads;
+        int getPermissionFlags(String name, String pkg, UserHandle user) { return flags; }
+        void grantRuntimePermission(String pkg, String name, UserHandle user) { changes++; if (!ignore) live = true; }
+        void revokeRuntimePermission(String pkg, String name, UserHandle user) { changes++; if (!ignore) live = false; }
+    }
+    static class UserHandle {}
+    static final PackageManagerHidden PM = new PackageManagerHidden();
+    static final UserHandle USER = new UserHandle();
+    static final int MASK = 0x43;
+    static final Exception FAILURE = new Exception("update rejected");
+    static class PermissionCompat {
+        static int writes, value;
+        static boolean fail;
+        static void updatePermissionFlags(PackageManagerHidden pm, String pkg, String name,
+                                          int mask, int flags, int userId, UserHandle user) throws Exception {
+            assert pm == PM && pkg.equals("org.test") && name.equals("android.permission.CAMERA");
+            assert mask == MASK && userId == 10 && user == USER;
+            writes++;
+            value = flags;
+            if (fail) throw FAILURE;
+        }
+    }
+    enum ResultCode { PARTIAL, PERMISSION_DENIED, BAD_REQUEST, UNSUPPORTED }
+    static class Report {
+        int partial;
+        void note(Object... args) { partial++; }
+        void success(Object... args) {}
+        void failure(String key, String name, Throwable e) { throw new AssertionError(e); }
+    }
+    static boolean permissionGrantedNow(PackageManagerHidden pm, String pkg, String name, int user) {
+        pm.reads++;
+        return pm.live;
+    }
+    static boolean isPolicyFixedPermission(int flags) { return (flags & 4) != 0; }
+    static boolean isNonRestorablePermissionFlags(String name, int flags) { return false; }
+    static boolean recordedBoolean(JsonElement e) { return e.getAsJsonPrimitive().isBoolean(); }
+    static int intMember(JsonObject row, String key, int fallback) { return row.get(key).getAsInt(); }
+    static ResultCode classifyThrowable(Throwable t) { return ResultCode.PARTIAL; }
+    static String failureMessage(Throwable e) { return e.getMessage(); }
+""" + method(src, "void updatePermissionFlagsIfNeeded(") + """
+    static void replay(int test) {
+        boolean before = (test & 1) != 0, wanted = (test & 2) != 0;
+        boolean ignored = (test & 4) != 0, fixed = (test & 8) != 0;
+        boolean runtime = true, development = false, changeableGrant = true, specialAccessOp = false;
+        String packageName = "org.test", name = "android.permission.CAMERA";
+        int permissionMask = MASK, userId = 10;
+        UserHandle user = USER;
+        PackageManagerHidden pmHidden = PM;
+        PM.live = before;
+        PM.flags = fixed ? 5 : 1;
+        PM.ignore = ignored;
+        PM.reads = PM.changes = PermissionCompat.writes = 0;
+        Report report = new Report();
+        JsonObject permission = new JsonObject();
+        permission.addProperty("granted", wanted);
+        permission.addProperty("flags", 1);
+        // Run the production grant and flags branches for one permission.
+        do {
+""" + restore[start:end] + """
+        } while (false);
+        boolean changed = before != wanted && !fixed;
+        assert PM.changes == (changed ? 1 : 0);
+        assert PM.reads == (changed ? 2 : 1);
+        assert PermissionCompat.writes == (changed && !ignored ? 1 : 0);
+        assert report.partial == (before != wanted && (fixed || ignored) ? 1 : 0);
+    }
+    static void apply(int flags, int matched) throws Exception {
+        updatePermissionFlagsIfNeeded(PM, "org.test", "android.permission.CAMERA",
+                                      MASK, flags, 10, USER, matched);
+    }
+    static void check(int flags, int matched, int expectedWrites) throws Exception {
+        PermissionCompat.writes = 0;
+        apply(flags, matched);
+        assert PermissionCompat.writes == expectedWrites;
+        if (expectedWrites != 0) assert PermissionCompat.value == (flags & MASK);
+    }
+    public static void main(String[] args) throws Exception {
+        for (int test = 0; test < 16; test++) replay(test);
+        check(0, 0, 0);
+        check(0x41, 0x41, 0);
+        check(0x81, 0x101, 0); // Differences outside the restorable mask.
+        check(0x83, 0x81, 1);
+        check(0x81, 0xC1, 1);
+        // Missing evidence and a grant/revoke both invalidate pre-change flags.
+        check(0, -1, 1);
+        check(MASK, -1, 1); // Masking the sentinel first would falsely match.
+        PermissionCompat.fail = true;
+        PermissionCompat.writes = 0;
+        try { apply(1, 0); throw new AssertionError("swallowed write failure"); }
+        catch (Exception e) { assert e == FAILURE; }
+        assert PermissionCompat.writes == 1;
+    }
+}
+"""
+        version = (ROOT / "dex/gradle/libs.versions.toml").read_text().split('gson = "')[1].split('"')[0]
+        jar = next((ROOT / "dex/third_party/maven").rglob(f"gson-{version}.jar"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "PermissionWrites.java"
+            path.write_text(code, encoding="utf8")
+            subprocess.run(["javac", "-encoding", "UTF-8", "-cp", str(jar), str(path)], check=True)
+            subprocess.run(["java", "-ea", "-cp", tmp + os.pathsep + str(jar), "PermissionWrites"], check=True)
+
+    def test_appops_ambiguous_write_is_never_replayed(self):
+        src = (DEX / "compat/AppOpsCompat.java").read_text(encoding="utf8")
+        reflection = (DEX / "compat/HiddenApiReflection.java").read_text(encoding="utf8")
+        code = """
+package com.xayah.dex.compat;
+import java.util.List;
+class CompatDebug { static void throwable(String operation, Throwable error) {} }
+class NoReplay {
+    static class AppOpsManagerHidden {
+        int numeric, string, reads;
+        static class PackageOps { List<OpEntry> getOps() { return null; } }
+        static class OpEntry { int getOp() { return 26; } int getMode() { return 3; } }
+        public int getUidMode(int op, int uid) throws android.os.RemoteException {
+            throw new android.os.RemoteException();
+        }
+        public int getUidMode(String op, int uid) { reads++; return 0; }
+        List<PackageOps> getOpsForPackage(int uid, String pkg, int[] ops) throws android.os.RemoteException {
+            throw new android.os.RemoteException();
+        }
+        static String opToPublicName(int op) { return "android:camera"; }
+        public void setUidMode(String key, int uid, int mode) { string++; }
+    }
+    static class Both extends AppOpsManagerHidden {
+        Exception failure;
+        public void setUidMode(int op, int uid, int mode) throws Exception {
+            numeric++;
+            if (failure != null) throw failure;
+        }
+    }
+    static Integer tryGetDefaultMode(int op) { throw new AssertionError("default on dead service"); }
+""" + "".join(method(src, name) for name in [
+            "interface OpNameResolver {", "void setUidMode(", "void throwIfRemoteFailure(",
+            "boolean isBrokenFilteredUidQuery(", "Integer tryGetUidModeRaw(",
+            "private static Integer tryGetPackageModeRaw("]) + """
+    public static void main(String[] args) throws Exception {
+        AppOpsManagerHidden legacy = new AppOpsManagerHidden();
+        setUidMode(legacy, 26, 10120, 1, null);
+        assert legacy.string == 1 && legacy.numeric == 0;
+        try {
+            tryGetUidModeRaw(legacy, 26, 10120, null);
+            throw new AssertionError("reused failed service");
+        } catch (IllegalStateException expected) {
+            assert expected.getCause() instanceof java.lang.reflect.InvocationTargetException;
+        }
+        assert legacy.reads == 0;
+        try {
+            tryGetPackageModeRaw(legacy, 26, 10120, "org.test", false, 3);
+            throw new AssertionError("inferred a default on dead service");
+        } catch (IllegalStateException expected) {
+            assert expected.getCause() instanceof android.os.RemoteException;
+        }
+        Both both = new Both();
+        setUidMode(both, 26, 10120, 1, null);
+        assert both.numeric == 1 && both.string == 0;
+        for (Exception failure : new Exception[]{new java.io.IOException("reply lost"),
+                new android.os.RemoteException(), new SecurityException("denied"), new NoSuchMethodException("thrown inside method")}) {
+            Both uncertain = new Both();
+            uncertain.failure = failure;
+            try {
+                setUidMode(uncertain, 26, 10120, 1, null);
+                throw new AssertionError("write failure hidden, numeric=" + uncertain.numeric
+                        + " fallback=" + uncertain.string);
+            } catch (java.lang.reflect.InvocationTargetException expected) {
+                assert expected.getCause() == failure;
+            }
+            assert uncertain.numeric == 1 && uncertain.string == 0;
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            target = base / "NoReplay.java"
+            helper = base / "HiddenApiReflection.java"
+            target.write_text(code, encoding="utf8")
+            helper.write_text(reflection, encoding="utf8")
+            stub = base / "RemoteException.java"
+            stub.write_text("package android.os; public class RemoteException extends Exception {}", encoding="utf8")
+            subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp, str(stub), str(helper), str(target)],
+                           check=True)
+            subprocess.run(["java", "-ea", "-cp", tmp, "com.xayah.dex.compat.NoReplay"], check=True)
+
+
+    def test_appop_modes_if_needed(self):
+        src = (DEX / "compat/AppOpsCompat.java").read_text(encoding="utf8")
+        code = """
+class ModeWrites {
+    static final int OP = 26, UID = 1012345;
+    static final String PKG = "org.test";
+    static final OpNameResolver RESOLVER = op -> "android:camera";
+    static class AppOpsManagerHidden {
+        Integer pkgMode, uidMode;
+        int pkgReads, uidReads, pkgWrites, uidWrites;
+        void setMode(int op, int uid, String pkg, int mode) {
+            assert op == OP && uid == UID && pkg.equals(PKG) && mode == 3;
+            pkgWrites++;
+        }
+    }
+    static Integer tryGetPackageModeRaw(AppOpsManagerHidden ops, int op, int uid, String pkg) {
+        assert op == OP && uid == UID && pkg.equals(PKG);
+        ops.pkgReads++;
+        return ops.pkgMode;
+    }
+    static Integer tryGetUidModeRaw(AppOpsManagerHidden ops, int op, int uid, OpNameResolver resolver) {
+        assert op == OP && uid == UID && resolver == RESOLVER;
+        ops.uidReads++;
+        return ops.uidMode;
+    }
+    static void setUidMode(AppOpsManagerHidden ops, int op, int uid, int mode, OpNameResolver resolver) {
+        assert op == OP && uid == UID && mode == 0 && resolver == RESOLVER;
+        ops.uidWrites++;
+    }
+""" + "".join(method(src, name) for name in [
+            "interface OpNameResolver {", "void setPackageModeIfNeeded(", "void setUidModeIfNeeded("]) + """
+    public static void main(String[] args) throws Exception {
+        // A failed raw query is not evidence of a package or UID default.
+        for (Integer pkg : new Integer[]{3, 0, null}) {
+            for (Integer uid : new Integer[]{0, 3, null}) {
+                AppOpsManagerHidden ops = new AppOpsManagerHidden();
+                ops.pkgMode = pkg;
+                ops.uidMode = uid;
+                setPackageModeIfNeeded(ops, OP, UID, PKG, 3);
+                setUidModeIfNeeded(ops, OP, UID, 0, RESOLVER);
+                assert ops.pkgReads == 1 && ops.uidReads == 1;
+                assert ops.pkgWrites == (Integer.valueOf(3).equals(pkg) ? 0 : 1);
+                assert ops.uidWrites == (Integer.valueOf(0).equals(uid) ? 0 : 1);
+            }
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "ModeWrites.java"
+            path.write_text(code, encoding="utf8")
+            subprocess.run(["javac", "-encoding", "UTF-8", str(path)], check=True)
+            subprocess.run(["java", "-ea", "-cp", tmp, "ModeWrites"], check=True)
+
+    def test_snapshot_reads_flags_only_for_retained_permissions(self):
+        src = (DEX / "AppStateEngine.java").read_text(encoding="utf8")
+        code = """
+import com.google.gson.*;
+import java.util.*;
+class PermissionRows {
+    static class UserHandle {}
+    static class PackageManager {}
+    static class PackageInfo {
+        static final int REQUESTED_PERMISSION_GRANTED = 2;
+        PackageInfo applicationInfo = this;
+        int uid = 1012345;
+        String packageName = "org.test";
+        String[] requestedPermissions = {"install", "unknown", "special", "devSpecial",
+            "runtimeSpecial", "development", "operation", "unknownOp", "runtimeError"};
+        int[] requestedPermissionsFlags = {0, 0, 0, 0, 2, 0, 0, 0};
+    }
+    static class PermissionInfo {
+        static final int PROTECTION_DANGEROUS = 1, PROTECTION_FLAG_DEVELOPMENT = 32;
+    }
+    static int[] permissionProtection(PackageManager pm, String name) {
+        if (name.startsWith("unknown")) throw new IllegalArgumentException();
+        return new int[]{name.startsWith("runtime") ? 1 : 0, name.startsWith("dev") ? 32 : 0};
+    }
+    static class PackageManagerHidden {
+        final List<String> reads = new ArrayList<>();
+        int getPermissionFlags(String name, String pkg, UserHandle user) {
+            reads.add(name);
+            if (name.equals("runtimeError")) throw new SecurityException("denied");
+            return 7;
+        }
+    }
+    static class AppOpsManagerHidden {
+        static final int OP_NONE = -1;
+        static int permissionToOpCode(String name) {
+            if (name.equals("special") || name.endsWith("Special")) return 31;
+            if (name.equals("operation")) return 26;
+            if (name.equals("unknownOp")) return 27;
+            return OP_NONE;
+        }
+    }
+    static String failureMessage(Throwable e) { return e.getMessage(); }
+    static void addJsonNull(JsonObject item, String key) { item.add(key, JsonNull.INSTANCE); }
+    static String publicOpName(int op) { return "op" + op; }
+    static void addScopedOpState(JsonObject item, AppOpsManagerHidden ops, int op, int uid,
+                                 String pkg, String key) { item.addProperty(key, op); }
+""" + method(src, "JsonArray collectPermissions(") + """
+    public static void main(String[] args) {
+        PackageManagerHidden pm = new PackageManagerHidden();
+        Set<Integer> handled = new HashSet<>();
+        Map<Integer,Integer> raw = new HashMap<>(Map.of(26, 0, 27, 1, 31, 2, 99, 3));
+        JsonArray rows = collectPermissions(new PackageManager(), pm, new AppOpsManagerHidden(),
+                new UserHandle(), new PackageInfo(), raw, handled, Set.of(31));
+        List<String> expected = List.of("runtimeSpecial", "development", "operation", "unknownOp", "runtimeError");
+        assert pm.reads.equals(expected) && rows.size() == expected.size();
+        for (int i = 0; i < expected.size(); i++)
+            assert rows.get(i).getAsJsonObject().get("name").getAsString().equals(expected.get(i));
+        JsonObject special = rows.get(0).getAsJsonObject();
+        assert special.get("granted").getAsBoolean() && special.get("flags").getAsInt() == 7;
+        assert special.get("appOpManagedBy").getAsString().equals("specialAccess");
+        assert special.get("appOp").getAsInt() == -1 && !special.has("appOpMode");
+        assert rows.get(1).getAsJsonObject().get("development").getAsBoolean();
+        assert rows.get(2).getAsJsonObject().get("appOpMode").getAsInt() == 26;
+        assert rows.get(3).getAsJsonObject().get("appOpMode").getAsInt() == 27;
+        assert handled.equals(Set.of(26, 27)) && raw.equals(Map.of(31, 2, 99, 3));
+        JsonObject failed = rows.get(4).getAsJsonObject();
+        assert failed.get("granted").isJsonNull() && !failed.has("flags");
+        assert failed.get("flagsError").getAsString().equals("denied");
+    }
+}
+"""
+        version = (ROOT / "dex/gradle/libs.versions.toml").read_text().split('gson = "')[1].split('"')[0]
+        jar = next((ROOT / "dex/third_party/maven").rglob(f"gson-{version}.jar"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "PermissionRows.java"
+            path.write_text(code, encoding="utf8")
+            subprocess.run(["javac", "-encoding", "UTF-8", "-cp", str(jar), str(path)], check=True)
+            subprocess.run(["java", "-ea", "-cp", tmp + os.pathsep + str(jar), "PermissionRows"], check=True)
+
+    def test_special_access_snapshot_and_verify(self):
+        src = (DEX / "AppStateEngine.java").read_text(encoding="utf8")
+        descriptors = src.index("    private static final class SpecialAccessDescriptor {")
+        table = src[descriptors:src.index("\n    ));", descriptors) + 8]
+        # Execute the snapshot caller's ownership loop too. Even filtered special
+        # operations must stay out of otherAppOps, including pre-existing raw rows.
+        start = src.index("            specialAccess = collectSpecialAccess(")
+        collect = src[start:src.index("\n        } catch (Throwable e)", start)]
+        code = """
+import com.google.gson.*;
+import java.util.*;
+class SpecialRows {
+    static class ActivityInfoHidden { static final int FLAG_SUPPORTS_PICTURE_IN_PICTURE = 8; }
+    static class ActivityInfo { int flags; ActivityInfo(int flags) { this.flags = flags; } }
+    static class ApplicationInfo { int uid = 1012345; }
+    static class PackageInfo {
+        String packageName = "org.test";
+        ApplicationInfo applicationInfo = new ApplicationInfo();
+        String[] requestedPermissions;
+        ActivityInfo[] activities;
+    }
+    static class AppOpsManagerHidden {
+        static final int OP_NONE = -1, MODE_ALLOWED = 0, MODE_ERRORED = 2, MODE_DEFAULT = 3, MODE_FOREGROUND = 4;
+        final List<Integer> reads = new ArrayList<>();
+        Integer mode;
+    }
+    enum ResultCode { OK, PARTIAL }
+    static final String WINDOW = "SYSTEM_ALERT_WINDOW", PIP = "PICTURE_IN_PICTURE";
+    static final String UNSUPPORTED = "SCHEDULE_EXACT_ALARM";
+    static final int COVERED = 990, OTHER = 991;
+""" + table + """
+    static int resolveOp(String name) {
+        for (int i = 0; i < SPECIAL_ACCESS.size(); i++) {
+            SpecialAccessDescriptor d = SPECIAL_ACCESS.get(i);
+            if (name.equals(d.publicName)) return d.key.equals(UNSUPPORTED) ? -1 : i + 100;
+        }
+        throw new AssertionError(name);
+    }
+    static String publicOpName(int op) { return "android:test_" + op; }
+    static void addScopedOpState(JsonObject row, AppOpsManagerHidden ops, int op, int uid, String pkg, String key) {
+        assert uid == 1012345 && pkg.equals("org.test") && key.equals("mode") && op >= 0;
+        ops.reads.add(op);
+        row.addProperty(key, ops.mode);
+        row.addProperty("packageMode", 3);
+        row.addProperty("uidMode", 3);
+    }
+    static void addMismatch(JsonArray out, String path, Object expected, Object actual, String message) {
+        out.add(path);
+    }
+    static int savedOp(JsonObject row, String key) { return intMember(row, key, -1); }
+    static boolean specialAccessUnavailable(String key, JsonObject row) { return false; }
+    static boolean backgroundUsesFrameworkDefault(JsonObject row, int op) { throw new AssertionError(); }
+    static boolean isPackageRestrictedSettingsDeny(JsonObject row, int op) { throw new AssertionError(); }
+    static boolean installRequestUsesPackageMode(JsonObject row, int op) { throw new AssertionError(); }
+    static class AppOpsCompat {
+        static Integer tryGetDefaultMode(int op) { throw new AssertionError(); }
+        static boolean legacyPackageModes() { throw new AssertionError(); }
+    }
+    static class AppOpModePolicy {
+        static boolean scopedDefaultMatches(int e, int a, Integer... modes) { throw new AssertionError(); }
+    }
+""" + "".join(method(src, name) for name in [
+            "JsonObject collectSpecialAccess(", "boolean isSpecialAccessRequested(",
+            "Set<Integer> collectRequestedSpecialAccessOps(", "JsonArray collectOtherAppOps(",
+            "void compareSpecialAccessState(", "void compareOpState(", "void compareEffectiveOpState(",
+            "boolean isLegacySpecialAccessPackageFallback(", "boolean isEffectiveModeAdvisory(",
+            "boolean legacyDefaultRow(", "boolean scopedDefaultEquivalent(", "void addEffectiveConstraint(",
+            "boolean modeEquivalent(", "boolean nullableModeEquivalent(", "boolean equivalentAllowedMode(",
+            "boolean allowedMode(", "JsonObject objectMember(", "boolean booleanMember(",
+            "Integer nullableIntMember(", "int intMember(", "void addJsonNull("]) + """
+    static JsonObject snapshot(PackageInfo packageInfo, JsonObject verifyExpected, Integer mode,
+                               Set<String> expectedKeys, boolean partial) {
+        AppOpsManagerHidden appOps = new AppOpsManagerHidden();
+        appOps.mode = mode;
+        JsonObject root = new JsonObject(), specialAccess;
+        ResultCode code = ResultCode.OK;
+        Set<Integer> handledOps = collectRequestedSpecialAccessOps(packageInfo);
+        handledOps.add(COVERED);
+""" + collect + """
+        assert (code == ResultCode.PARTIAL) == partial;
+        assert specialAccess.keySet().equals(expectedKeys) : specialAccess;
+        Set<Integer> expectedHandled = new HashSet<>(Set.of(COVERED));
+        List<Integer> expectedReads = new ArrayList<>();
+        for (SpecialAccessDescriptor d : SPECIAL_ACCESS) {
+            int op = resolveOp(d.publicName);
+            if (op != -1) {
+                expectedHandled.add(op);
+                if (expectedKeys.contains(d.key)) expectedReads.add(op);
+            }
+            if (expectedKeys.contains(d.key)) {
+                JsonObject row = specialAccess.getAsJsonObject(d.key);
+                assert row.get("op").getAsInt() == op && row.get("supported").getAsBoolean() == (op != -1);
+                assert row.get("publicName").getAsString().equals(d.publicName);
+            }
+        }
+        assert appOps.reads.equals(expectedReads) : appOps.reads;
+        assert handledOps.equals(expectedHandled) : handledOps;
+        Map<Integer,Integer> raw = new HashMap<>();
+        for (int op : expectedHandled) raw.put(op, 0);
+        raw.put(OTHER, 1);
+        JsonArray others = collectOtherAppOps(appOps, packageInfo, raw, handledOps);
+        assert others.size() == 1 && others.get(0).getAsJsonObject().get("op").getAsInt() == OTHER;
+        expectedReads.add(OTHER);
+        assert appOps.reads.equals(expectedReads);
+        return root;
+    }
+    static JsonObject row(JsonObject root, String key) {
+        return root.getAsJsonObject("specialAccess").getAsJsonObject(key);
+    }
+    static void verify(JsonObject desired, JsonObject live, String... paths) {
+        JsonArray mismatches = new JsonArray(), notes = new JsonArray(), unsupported = new JsonArray();
+        compareSpecialAccessState(desired, live, mismatches, notes, unsupported);
+        assert notes.size() == 0 && unsupported.size() == 0;
+        assert mismatches.size() == paths.length : mismatches;
+        for (int i = 0; i < paths.length; i++) assert mismatches.get(i).getAsString().equals(paths[i]);
+    }
+    public static void main(String[] args) {
+        Set<String> all = new HashSet<>();
+        for (SpecialAccessDescriptor d : SPECIAL_ACCESS) all.add(d.key);
+        PackageInfo none = new PackageInfo(), window = new PackageInfo();
+        window.requestedPermissions = new String[]{"android.permission.SYSTEM_ALERT_WINDOW"};
+        JsonObject empty = snapshot(none, null, 0, all, false);
+        for (String key : all) assert !row(empty, key).get("requested").getAsBoolean();
+        assert row(empty, PIP).get("manifestPermission").isJsonNull();
+        assert row(empty, UNSUPPORTED).get("scope").getAsString().equals("unsupported");
+        verify(empty, snapshot(none, empty, 2, Set.of(), false));
+        JsonObject sparse = new JsonObject();
+        sparse.add("specialAccess", new JsonObject());
+        snapshot(none, sparse, 0, Set.of(), false);
+
+        JsonObject added = snapshot(window, empty, 2, Set.of(WINDOW), false);
+        assert row(added, WINDOW).get("requested").getAsBoolean();
+        verify(empty, added);
+        JsonObject saved = snapshot(window, null, 0, all, false);
+        JsonObject removed = snapshot(none, saved, 2, Set.of(WINDOW), false);
+        assert !row(removed, WINDOW).get("requested").getAsBoolean();
+        verify(saved, removed, "specialAccess.SYSTEM_ALERT_WINDOW.mode");
+        verify(saved, snapshot(none, saved, 0, Set.of(WINDOW), false));
+        verify(saved, snapshot(window, saved, 0, Set.of(WINDOW), false));
+        verify(saved, snapshot(window, saved, 2, Set.of(WINDOW), false), "specialAccess.SYSTEM_ALERT_WINDOW.mode");
+        snapshot(window, saved, null, Set.of(WINDOW), true);
+
+        PackageInfo pip = new PackageInfo();
+        pip.activities = new ActivityInfo[]{null, new ActivityInfo(0), new ActivityInfo(8)};
+        pip.requestedPermissions = new String[]{"android.permission.SCHEDULE_EXACT_ALARM"};
+        JsonObject mixed = snapshot(pip, saved, 2, Set.of(WINDOW, PIP, UNSUPPORTED), false);
+        assert row(mixed, PIP).get("requested").getAsBoolean();
+        assert row(mixed, UNSUPPORTED).get("requested").getAsBoolean();
+        verify(saved, mixed, "specialAccess.SYSTEM_ALERT_WINDOW.mode");
+    }
+}
+"""
+        version = (ROOT / "dex/gradle/libs.versions.toml").read_text().split('gson = "')[1].split('"')[0]
+        jar = next((ROOT / "dex/third_party/maven").rglob(f"gson-{version}.jar"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "SpecialRows.java"
+            path.write_text(code, encoding="utf8")
+            subprocess.run(["javac", "-encoding", "UTF-8", "-cp", str(jar), str(path)], check=True)
+            subprocess.run(["java", "-ea", "-cp", tmp + os.pathsep + str(jar), "SpecialRows"], check=True)
 
     def test_fresh_ssaid(self):
         src = (DEX / "SsaidUtil.java").read_text(encoding="utf8")
@@ -283,6 +795,13 @@ fn require(ok:bool)->io::Result<()>{if ok{Ok(())}else{Err(invalid())}}
 static PEER:OnceLock<(i32,i64)>=OnceLock::new();
 fn pinned(pid:i32,birth:i64)->bool{pid==23 && birth==42 && MODE.load(Ordering::SeqCst)==5}
 fn checked()->io::Result<PathBuf>{Ok(PathBuf::from("fixture"))}
+mod session_config {
+    pub struct Inputs;
+    pub fn inputs() -> Inputs { Inputs }
+    impl Inputs {
+        pub fn os_speedbackup_cgroup_freezer_state_file(&self) -> Option<std::ffi::OsString> { None }
+    }
+}
 mod freezer_sessions {
     use super::*;
     pub const NAME:&str="test.state";
@@ -325,7 +844,11 @@ mod scope{
         SENDS.fetch_add(1,Ordering::SeqCst);
         Err(ErrorKind::UnexpectedEof.into())
     }
-''' + section(client,'const QUERY:', 'pub(crate) fn socket(') + section(client,'fn remaining(', 'fn identity(') + section(client,'fn request(', 'fn admit(') + section(client,'pub(crate) fn leases(', '#[cfg(test)]') + r'''
+''' + section(client,'const QUERY:', 'pub(crate) fn socket(') + section(client,'fn remaining(', 'pub(crate) fn legacy_address(') + r'''
+    fn legacy_address(_: &str) -> io::Result<(std::fs::File, String)> {
+        panic!("short test socket must not use legacy path translation")
+    }
+''' + section(client,'fn request(', 'fn admit(') + section(client,'pub(crate) fn leases(', '#[cfg(test)]') + r'''
     pub(super) fn try_raw(raw:&[u8])->io::Result<Vec<u8>>{
         request("fixture",raw,&mut None,Instant::now()+TIMEOUT)
     }
@@ -383,7 +906,7 @@ class CheckIdentity {
         String[] peers;
         String[] getPackagesForUid(int uid){assert uid==1012345;return peers;}
     }
-""" + method(src, "UidScope classifyUid(") + method(src, "UidScope restoreUidScope(") + method(src, "boolean signingHistoryMatches(") + method(src, "boolean rotationProofMatches(") + """
+""" + method(src, "final class Syntax {") + method(src, "UidScope classifyUid(") + method(src, "UidScope restoreUidScope(") + method(src, "boolean signingHistoryMatches(") + method(src, "boolean rotationProofMatches(") + """
     public static void main(String[] args) {
         String p="app.example";
         PackageManager pm=new PackageManager();PackageInfo info=new PackageInfo();
@@ -441,6 +964,208 @@ class CheckIdentity {
                        "void routePill(")
         self.assertLess(route.index("show && !pillRequested"), route.index('call("live-dismissed"'))
         self.assertLess(route.index('call("live-dismissed"'), route.index("new DaemonTaskPill"))
+
+    def test_runtime_rechecks_actual_manager_binders_before_reuse(self):
+        engine = (DEX / "AppStateEngine.java").read_text(encoding="utf8")
+        services = engine[engine.index("    private static final Object RUNTIME_LOCK"):
+                          engine.index("    private static final class ForegroundProcess")]
+        body = """
+class RuntimeCheck {
+    static class android {
+        static class os {
+            interface IBinder { boolean isBinderAlive(); }
+            interface IInterface { IBinder asBinder(); }
+            static class DeadObjectException extends java.io.IOException {}
+        }
+    }
+    static class Endpoint implements android.os.IBinder, android.os.IInterface {
+        boolean live = true;
+        public boolean isBinderAlive(){return live;}
+        public Endpoint asBinder(){return this;}
+    }
+    static class PackageManagerHidden {}
+    static class PackageManager extends PackageManagerHidden {
+        private final Endpoint mPM = new Endpoint();
+        PackageManager packageManager(){return this;}
+    }
+    static class VendorPackageManager extends PackageManager {}
+    static class AppOpsManagerHidden {
+        private final Endpoint mService = new Endpoint();
+    }
+    static class Context {
+        static final String APP_OPS_SERVICE = "appops";
+        AppOpsManagerHidden ops = new AppOpsManagerHidden();
+        PackageManager pm = new VendorPackageManager();
+        Object getSystemService(String name){return ops;}
+    }
+    static class HiddenApiHelper {
+        static int calls;
+        static Context context = new Context();
+        static Context initializeContext(){calls++;return context;}
+    }
+    static class HiddenApiServices {
+        static final String SERVICE_PACKAGE="package", SERVICE_APP_OPS="appops";
+        static Object binder(String name){throw new AssertionError("unrelated service");}
+    }
+    static class PackageManagerUtil {
+        static PackageManager getPackageManager(Context c){return c.pm;}
+    }
+    static class Refine {static PackageManagerHidden unsafeCast(PackageManager p){return p;}}
+""" + services + method(engine, "RuntimeServices runtimeServices(") + """
+    public static void main(String[] args)throws Exception{
+        Context c=HiddenApiHelper.context;
+        assert HiddenApiHelper.calls==0;
+        RuntimeServices first=runtimeServices();
+        assert first==runtimeServices() && HiddenApiHelper.calls==1;
+        c.pm.mPM.live=false;
+        try{runtimeServices();throw new AssertionError("dead PM reused");}
+        catch(android.os.DeadObjectException wanted){}
+        assert RUNTIME_SERVICES==null && HiddenApiHelper.calls==2;
+        c.pm=new VendorPackageManager();
+        RuntimeServices next=runtimeServices();
+        assert first!=next && next==runtimeServices() && HiddenApiHelper.calls==3;
+        c.ops.mService.live=false;
+        try{runtimeServices();throw new AssertionError("dead AppOps reused");}
+        catch(android.os.DeadObjectException wanted){}
+        assert RUNTIME_SERVICES==null && HiddenApiHelper.calls==4;
+        c.ops=new AppOpsManagerHidden();
+        assert runtimeServices().appOpsManager==c.ops && HiddenApiHelper.calls==5;
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "RuntimeCheck.java"
+            path.write_text(body, encoding="utf8")
+            subprocess.run(["java", "-ea", str(path)], cwd=folder, check=True)
+
+
+    def test_uid_policy_pending_is_fresh_and_fail_closed(self):
+        lock = (DEX / "UidPolicyLock.java").read_text(encoding="utf8")
+        lifecycle = (DEX / "GuardLifecycle.java").read_text(encoding="utf8")
+        # Remap just the three scan roots and lstat. Exercise the real directory
+        # checks, canonical path selection, deduplication and directory reads.
+        lock = lock.split("package com.xayah.dex;", 1)[1].replace(
+            '"/data/local/tmp"', 'GuardLifecycle.hostFiles("/public")')
+        self.assertIn('GuardLifecycle.hostFiles("/public")', lock)
+        identity = lifecycle[lifecycle.index("    private static final String OWNER"):
+                             lifecycle.index("    static boolean hostDirectory(")]
+        code = lock[:lock.index("final class UidPolicyLock")] + """
+class CheckPending {
+    static final String STATE=".speedbackup_uid_netblock_state";
+    static File dir(File parent,String name)throws Exception{
+        return Files.createDirectories(new File(parent,name).toPath()).toFile();
+    }
+    static void expect(File current,File... want)throws Exception{
+        List<File> rows=UidPolicyLock.pendingStateFiles(current);
+        if(rows.size()!=want.length || !rows.containsAll(Arrays.asList(want)))throw new AssertionError(rows);
+    }
+    static void denied(File current, File unavailable)throws Exception{
+        android.system.Os.deny=unavailable;
+        try {UidPolicyLock.pendingStateFiles(current);throw new AssertionError("access error ignored");}
+        catch(android.system.ErrnoException expected){if(expected.errno!=13)throw expected;}
+        finally{android.system.Os.deny=null;}
+    }
+    static void replaced(File current, File changed)throws Exception{
+        android.system.Os.replace=changed;
+        android.system.Os.seen=0;
+        try {UidPolicyLock.pendingStateFiles(current);throw new AssertionError("journal switched "+changed);}
+        catch(IOException expected){}
+        finally{android.system.Os.replace=null;}
+    }
+    public static void main(String[] args)throws Exception{
+        File base=dir(GuardLifecycle.root,".r/t"), legacy=dir(GuardLifecycle.root,".speedbackup_tmp");
+        File current=dir(dir(base,".run_active"),STATE);
+        File a=Files.createFile(current.toPath().resolve("current.properties")).toFile();
+        dir(base,".run_missing");
+        dir(dir(base,".run_other_owner"),STATE);
+        Files.createFile(new File(new File(base,".run_other_owner"),STATE).toPath().resolve("foreign"));
+        expect(current,a);
+        File old=dir(dir(legacy,".run_old"),STATE);
+        File b=Files.createFile(old.toPath().resolve("old.properties")).toFile();
+        File tmp=dir(dir(dir(GuardLifecycle.root,"public"),".run_tmp"),STATE);
+        File c=Files.createFile(tmp.toPath().resolve("temp.properties")).toFile();
+        expect(current,a,b,c);
+        // No current scope: all legacy, managed and public roots still matter.
+        expect(null,a,b,c);
+        File missing=new File(new File(base,".run_missing"),STATE);
+        expect(missing,a,b,c);
+        if(missing.exists() || UidPolicyLock.currentStateFiles(missing).length!=0 || missing.exists())
+            throw new AssertionError("query created a journal");
+        android.system.Os.deny=missing;
+        try{UidPolicyLock.currentStateFiles(missing);throw new AssertionError("denial reported as zero states");}
+        catch(UidPolicyLock.StateUnavailable expected){
+            if(!(expected.getCause() instanceof android.system.ErrnoException))throw expected;
+        }finally{android.system.Os.deny=null;}
+        android.system.Os.symlink=current;
+        try{UidPolicyLock.currentStateFiles(current);throw new AssertionError("linked journal accepted");}
+        catch(UidPolicyLock.StateUnavailable expected){}
+        finally{android.system.Os.symlink=null;}
+        File late=Files.createFile(dir(missing.getParentFile(),STATE).toPath().resolve("late.properties")).toFile();
+        expect(current,a,b,c,late);
+        expect(null,a,b,c,late);
+        Files.delete(late.toPath());
+        expect(current,a,b,c);
+        for(File path:new File[]{base,old,old.getParentFile(),current})
+            replaced(current,path);
+        denied(current,current);
+        denied(current,b);
+        denied(current,legacy);
+        denied(current,old);
+        denied(current,old.getParentFile());
+        for(File bad:new File[]{tmp,b,current,base}){
+            android.system.Os.symlink=bad;
+            try{UidPolicyLock.pendingStateFiles(current);throw new AssertionError("symlink accepted "+bad);}
+            catch(IOException expected){}
+            finally{android.system.Os.symlink=null;}
+        }
+        Files.delete(b.toPath());
+        expect(current,a,c);
+        File alias=new File(current.getPath()){
+            public String getCanonicalPath(){return tmp.getPath();}
+        };
+        if(GuardLifecycle.hostIdentity(alias)||GuardLifecycle.verifiedHostPath(alias)!=null)
+            throw new AssertionError("accepted redirected path");
+        Files.createFile(dir(base,".run_invalid").toPath().resolve(STATE));
+        try{UidPolicyLock.pendingStateFiles(current);throw new AssertionError("non-directory accepted");}
+        catch(IOException expected){}
+    }
+}
+class GuardLifecycle {
+    static File root=new File(".").getAbsoluteFile().getParentFile();
+    static int hostUser(){return 0;}
+    static String hostFiles(String suffix){return new File(root,suffix.substring(1)).getAbsolutePath();}
+""" + identity + """
+}
+class android {
+    static class os {static class Process {static int myUid(){return 0;}}}
+    static class system {
+        static class ErrnoException extends Exception {int errno; ErrnoException(int e){errno=e;}}
+        static class StructStat {int st_mode,st_uid,st_nlink=1; long st_dev=1,st_ino=123;}
+        static class OsConstants {
+            static int ENOENT=2;
+            static boolean S_ISDIR(int mode){return (mode&0170000)==0040000;}
+            static boolean S_ISREG(int mode){return (mode&0170000)==0100000;}
+        }
+        static class Os {
+            static File deny,symlink,replace; static int seen;
+            static StructStat lstat(String s)throws ErrnoException {
+                File file=new File(s);
+                if(file.equals(deny))throw new ErrnoException(13);
+                if(!file.exists())throw new ErrnoException(2);
+                StructStat info=new StructStat();
+                if(file.equals(replace) && ++seen>1)info.st_ino++;
+                info.st_mode=(file.equals(symlink)?0120000:file.isDirectory()?0040000:0100000)|0700;
+                if(file.getName().equals(".run_other_owner"))info.st_uid=2000;
+                return info;
+            }
+        }
+    }
+}
+""" + lock[lock.index("final class UidPolicyLock"):]
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "CheckPending.java"
+            path.write_text(code, encoding="utf8")
+            subprocess.run(["java", str(path)], cwd=folder, check=True)
 
     def test_policy_round_trip_and_batch_counts(self):
         src = (DEX / "AppStateEngine.java").read_text(encoding="utf8")

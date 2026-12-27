@@ -9,6 +9,7 @@
     "low_battery_mode": "",
     "pc_auto_shutdown": "0",
     "notification_enable": "1",
+    "skip_playing_audio": "1",
     "display_control_mode": "power",
     "Shell_LANG": "",
     "Output_path": "",

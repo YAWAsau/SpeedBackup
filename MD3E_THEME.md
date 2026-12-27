@@ -1,3 +1,9 @@
+# 原生外觀與主題色
+
+在「設定 → 主題」選 Miuix 或 Material。介面語言可獨立於風格切換。一般深色模式能選純黑 OLED。關閉莫奈後可從調色盤或滑桿指定主題色。Material 可選調色盤風格及對比度，Miuix 在非動畫背景且啟用莫奈或自訂色時顯示相關選項。星空、夜空和 Crimson ASCII Eye 不提供手動選色。顯示大小為 80% 至 130%，每級 10%。
+
+實作見 `NativeMenuAppearance.kt`、`NativeSeedPicker.kt` 與 `NativeTheme.kt`。下方為已移除的網頁介面歷史，與目前原生 APK 的入口及更新頻率無關。
+
 # MD3E 本機網頁配色與動畫（v975）
 
 維持既有 Rust loopback 網頁與 classes.dex，不新增 APK、模組、CDN 或網路色盤服務。

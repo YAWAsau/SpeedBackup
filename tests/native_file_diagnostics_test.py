@@ -22,7 +22,7 @@ class NativeFileDiagnostics(unittest.TestCase):
         failure = run.index('if(r.rc!=0) {')
         write = run.index('System.err.write(r.body);System.err.flush();', failure)
         throw = run.index('throw new OperationFailure(r.rc);', write)
-        diagnostic = run.index('DiagnosticLog.write("root_daemon_diagnostic.log"', throw)
+        diagnostic = run.index('DiagnosticLog.write(DiagnosticLog.Level.DEBUG, "root_daemon_diagnostic.log"', throw)
         respawn = run.index('} catch(ClearedThenLive live)', diagnostic)
         catch = run.index('} catch(Exception e)', respawn)
         self.assertIn('throw live;', run[respawn:catch])
@@ -76,13 +76,25 @@ class ReceiptTest {
     @unittest.skipUnless(shutil.which('java'), 'JDK required for receipt predicate')
     def test_post_clear_is_a_separate_verified_event(self):
         source = (ROOT / 'dex/app/src/main/java/com/xayah/dex/NativeFileClient.java').read_text(encoding='utf-8')
+        # A v1 post-clear failure must propagate through conditionalClear;
+        # only a verified v2 ClearedThenLive can reach another watch call.
+        hidden = (ROOT / 'dex/app/src/main/java/com/xayah/dex/HiddenApiUtil.java').read_text(encoding='utf-8')
+        clear = hidden.split('private static String conditionalClear(', 1)[1].split('\n    }', 1)[0]
+        initial = clear.split('if (NativeFileClient.run(op,target,policy[0],kind,pkg,"watch-respawn"))', 1)[1]
+        handlers = initial.split('requireSameRestoreTarget(', 1)[0]
+        self.assertEqual(handlers.count('catch ('), 1)
+        self.assertIn('catch (NativeFileClient.ClearedThenLive event)', handlers)
+        self.assertIn('if(r.rc!=0) {', source)
+        self.assertIn('throw new OperationFailure(r.rc);', source)
         predicate = source[source.index('    static boolean confirmedRespawn'):source.index('    static final class OperationFailure')]
         code = "class PostClear {\n" + predicate + r"""
     public static void main(String[] ignored) {
         String[] args={"internal-tree-clear-if-gone","target","10001","user","test.app","watch-respawn"};
         String body="INTERNAL_TREE_CLEAR_OK checked=3\nINTERNAL_CLEAR_COMPLETE_THEN_LIVE\nINTERNAL_QUIET_DONE rc=76 beforeMs=122 clearMs=3 afterMs=40 stableMs=120\n";
         if (!confirmedRespawn("done",76,args,body)) throw new AssertionError();
-        for(int rc:new int[]{0,1,75,124,125}) if(confirmedRespawn("done",rc,args,body)) throw new AssertionError();
+        for(int rc:new int[]{0,1,74,75,124,125}) if(confirmedRespawn("done",rc,args,body)) throw new AssertionError();
+        String refused="INTERNAL_TREE_CLEAR_OK checked=3\nINTERNAL_CLEAR_POST_MUTATION_LIVE retry=false\nINTERNAL_QUIET_DONE rc=74 beforeMs=122 clearMs=3 afterMs=40 stableMs=120\n";
+        if(confirmedRespawn("done",74,args,refused)) throw new AssertionError();
         for(String bad:new String[]{"",body.substring(0,body.length()-1),body.replace("CLEAR_OK","FAILED"),
                 body.replace("THEN_LIVE","THEN_LIVE_extra"),body.replace("rc=76","rc=0")})
             if(confirmedRespawn("done",76,args,bad)) throw new AssertionError();
@@ -98,7 +110,7 @@ class ReceiptTest {
 
     def test_external_policy_info_routing_and_phase_boundaries(self):
         source = (ROOT / 'dex/app/src/main/java/com/xayah/dex/ExternalRestorePolicy.java').read_text(encoding='utf-8')
-        sink = 'DiagnosticLog.write("root_daemon_diagnostic.log", '
+        sink = 'DiagnosticLog.write(DiagnosticLog.Level.DEBUG, "root_daemon_diagnostic.log", '
         self.assertEqual(source.count(sink), 6)
         # Phase-begin receipts must remain before the work, not buffered until success.
         for stage, work in (

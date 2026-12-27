@@ -76,10 +76,12 @@ pub(super) fn scan_details(root: &Path) -> io::Result<Details> {
         }
     }
     folders.sort();
+    let seed = crate::cpu_affinity::inherit();
     let chunks = speedbackup_native_rs::ordered_io_limit(
         &folders,
         speedbackup_native_rs::metadata_workers(),
         |folder| -> io::Result<Details> {
+            seed.event();
             let mut paths = Vec::new();
             for entry in fs::read_dir(folder)? {
                 let e = entry?;

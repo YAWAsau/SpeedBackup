@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-const KNOWN: &str = "Background_apps_ignore|Backup_Mode|Backup_suffix|Compression_method|Custom_path|Output_path|Shell_LANG|Zstd_level|Zstd_size_hint|Zstd_small_max_bytes|Zstd_small_threads|Zstd_threads|backup_calllogs|backup_location|backup_media|backup_messages|blacklist|blacklist_mode|display_control_mode|list_location|local_parallel_apps|low_battery_mode|media_recovery|mount_point|notification_enable|pc_auto_shutdown|recovery_mode|remote_keep_local|remote_stream|remote_address_mode|remote_tracking_preference|remote_smb_identity|remote_webdav_identity|remote_type|remote_upload_per_app|restore_allow_low_target_sdk|restore_calllogs|restore_messages|rgb_a|rgb_b|rgb_c|smb_remote_pass|smb_remote_user|smb_url|system|user|webdav_remote_pass|webdav_remote_user|webdav_url|whitelist";
+const KNOWN: &str = "Background_apps_ignore|Backup_Mode|Backup_suffix|Compression_method|Custom_path|Output_path|Shell_LANG|Zstd_level|Zstd_size_hint|Zstd_small_max_bytes|Zstd_small_threads|Zstd_threads|backup_calllogs|backup_location|backup_media|backup_messages|blacklist|blacklist_mode|display_control_mode|list_location|local_parallel_apps|low_battery_mode|media_recovery|mount_point|notification_enable|skip_playing_audio|pc_auto_shutdown|recovery_mode|remote_keep_local|remote_stream|remote_address_mode|remote_tracking_preference|remote_smb_identity|remote_webdav_identity|remote_type|remote_upload_per_app|restore_allow_low_target_sdk|restore_calllogs|restore_messages|rgb_a|rgb_b|rgb_c|smb_remote_pass|smb_remote_user|smb_url|system|user|webdav_remote_pass|webdav_remote_user|webdav_url|whitelist";
 
 pub fn assignments(text: &str, only: &str) -> io::Result<String> {
     Ok(quoted_assignments(
@@ -157,6 +157,18 @@ pub(super) fn values(
         .collect())
 }
 
+pub(crate) fn migrate_to_json(source: &Path, target: &Path) -> io::Result<()> {
+    let migrated = migrate(&read(source)?, true)?;
+    super::publish_file::publish_bytes_guarded(
+        migrated.as_bytes(), target, Some(0o600), false, &mut || Ok(()),
+    )?;
+    Ok(())
+}
+pub(crate) fn assign_user(target: &Path, user: &str) -> io::Result<()> {
+    let before = read(target)?;
+    let updated = super::web_settings::set_user(&before, user)?;
+    publish(target, &before, &updated)
+}
 pub fn command(args: &[String]) -> i32 {
     let result = (|| -> io::Result<()> {
         match args.first().map(String::as_str) {
@@ -227,26 +239,8 @@ pub fn command(args: &[String]) -> i32 {
             }
             Some("migrate") if args.len() == 2 => transform_file(Path::new(&args[1]), false),
             Some("sanitize") if args.len() == 2 => transform_file(Path::new(&args[1]), true),
-            Some("migrate-to-json") if args.len() == 3 => {
-                let source = Path::new(&args[1]);
-                let target = Path::new(&args[2]);
-                let raw = read(source)?;
-                let migrated = migrate(&raw, true)?;
-                super::publish_file::publish_bytes_guarded(
-                    migrated.as_bytes(),
-                    target,
-                    Some(0o600),
-                    false,
-                    &mut || Ok(()),
-                )?;
-                Ok(())
-            }
-            Some("set-user") if args.len() == 3 => {
-                let target = Path::new(&args[1]);
-                let before = read(target)?;
-                let updated = super::web_settings::set_user(&before, &args[2])?;
-                publish(target, &before, &updated)
-            }
+            Some("migrate-to-json") if args.len() == 3 => migrate_to_json(Path::new(&args[1]), Path::new(&args[2])),
+            Some("set-user") if args.len() == 3 => assign_user(Path::new(&args[1]), &args[2]),
             _ => Err(io::Error::other("conf command arguments")),
         }
     })();
@@ -262,6 +256,7 @@ pub fn command(args: &[String]) -> i32 {
 const BACKUP_INSERTS: &[(&str, &str, &str)] = &[
     ("Backup_Mode", "local_parallel_apps", "1"),
     ("low_battery_mode", "notification_enable", "1"),
+    ("notification_enable", "skip_playing_audio", "1"),
     ("notification_enable", "display_control_mode", "power"),
     ("display_control_mode", "pc_auto_shutdown", "0"),
     ("Compression_method", "Zstd_level", "6"),
@@ -290,6 +285,7 @@ const BACKUP_INSERTS: &[(&str, &str, &str)] = &[
 
 const RESTORE_INSERTS: &[(&str, &str, &str)] = &[
     ("low_battery_mode", "notification_enable", "1"),
+    ("notification_enable", "skip_playing_audio", "1"),
     ("notification_enable", "display_control_mode", "power"),
     ("display_control_mode", "pc_auto_shutdown", "0"),
     ("Compression_method", "rgb_a", "220"),

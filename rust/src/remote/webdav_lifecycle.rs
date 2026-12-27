@@ -17,6 +17,9 @@ mod dex_supervisor;
 mod webdav_runtime;
 pub(crate) use webdav_runtime::reason;
 
+pub(crate) fn stop(dir: &str, socket: &str, owner: &str, pid_file: &str) -> io::Result<()> {
+    webdav_runtime::stop(dir, socket, owner, pid_file)
+}
 pub(crate) fn managed(args: &[std::ffi::OsString]) -> i32 {
     webdav_runtime::run(args)
 }

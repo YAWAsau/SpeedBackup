@@ -2,7 +2,6 @@
 //! touches the launcher's request channel or waits for the foreground loop.
 use super::*;
 use crate::{
-    native_ui::env,
     speedscan::remote_link::{self, tcp_trace::Trace},
 };
 use std::{
@@ -46,7 +45,7 @@ fn own_health(j: &Session) -> Result<String> {
         os::unix::{fs::FileTypeExt, process::CommandExt},
         process::{Command, Stdio},
     };
-    let conf = env("conf_path");
+    let conf = crate::session_config::current().conf_path.clone();
     if !Path::new(&conf).is_absolute() {
         return Err(invalid());
     }
@@ -66,7 +65,7 @@ fn own_health(j: &Session) -> Result<String> {
             &std::process::id().to_string(),
         ])
         .env("SPEEDBACKUP_REMOTE_HEALTH_DIR", &dir)
-        .env("SPEEDBACKUP_DEX_HEALTH_SOCKET", env("SB_ROOT_SOCKET"))
+        .env("SPEEDBACKUP_DEX_HEALTH_SOCKET", crate::session_config::current().sb_root_socket.clone())
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     parent_guard(&mut cmd);
@@ -131,11 +130,11 @@ pub(super) fn diagnostics() -> (String, String, String, String, PathBuf) {
     ACTIVE.with_borrow(|r| {
         if r.host.is_empty() {
             return (
-                env("_SB_TCP_DIR"),
-                env("_SB_LINK_HOST"),
-                env("_SB_LINK_IFACE"),
-                env("_SB_LINK_PEER"),
-                env("REMOTE_NETWATCH_FLAG").into(),
+                crate::session_config::options().opt_sb_tcp_dir().to_owned(),
+                crate::session_config::options().opt_sb_link_host().to_owned(),
+                crate::session_config::options().opt_sb_link_iface().to_owned(),
+                crate::session_config::options().opt_sb_link_peer().to_owned(),
+                crate::session_config::options().opt_remote_netwatch_flag().to_owned().into(),
             );
         }
         let dir = r
@@ -175,7 +174,7 @@ fn stop() -> Result {
             Ok(()) if owned => ("removed", 0),
             _ => ("not_started", 0),
         };
-        log(&format!(
+        log(crate::sblog::optional(code == 0), &format!(
             "TCP_TRACE_END status={state} init={status} rc={code}"
         ))?;
     }
@@ -269,14 +268,14 @@ pub(in crate::speedscan::remote_ops::session) fn start(
     if !reuse {
         stop()?;
         if kind == "stream" {
-            let owner = env("SPEEDBACKUP_MAIN_PID");
+            let owner = crate::session_config::current().main_pid.clone();
             let id = if j.protocol == "webdav" {
-                env("_SB_DAV_TRACE_ID")
+                crate::session_config::options().opt_sb_dav_trace_id().to_owned()
             } else {
                 format!("sb_{owner}_{}", std::process::id())
             };
             if let Some(trace) = Trace::begin(&owner, &id, &j.protocol, port) {
-                log(&trace.status())?;
+                log(log::Level::Info, &trace.status())?;
                 ACTIVE.with_borrow_mut(|r| r.trace = Some(trace));
             }
         }
@@ -291,7 +290,7 @@ pub(in crate::speedscan::remote_ops::session) fn start(
     let mut pin = String::new();
     let mut monitor = None;
     if iface.is_empty() {
-        log(&format!("REMOTE_NETWATCH_SKIP reason=no_lan host={host}"))?;
+        log(log::Level::Info, &format!("REMOTE_NETWATCH_SKIP reason=no_lan host={host}"))?;
     } else if bind {
         use std::os::unix::fs::FileTypeExt;
         let dir = if link
@@ -318,9 +317,9 @@ pub(in crate::speedscan::remote_ops::session) fn start(
         bound = Some(PathBuf::from(&dir));
         let mode = if link.automatic { "auto" } else { "manual" };
         pin = remote_link::bind_transfer(
-            &env("conf_path"),
+            &crate::session_config::current().conf_path.clone(),
             &dir,
-            &env("SPEEDBACKUP_MAIN_PID"),
+            &crate::session_config::current().main_pid.clone(),
             mode,
             host,
             &iface,
@@ -425,11 +424,11 @@ fn release(j: &Session, files: &Path, share: &str) -> Result {
         if !present(&link.flag) && !present(&j.tmp.join(".remote_stream_fatal")) {
             let validated = !share.is_empty() && share == link.url;
             if staged_upload::reconcile(j, files, validated).is_err() {
-                let _ = log("REMOTE_CLEANUP_DEFERRED");
+                let _ = log(log::Level::Warn, "REMOTE_CLEANUP_DEFERRED");
             }
         }
         if smb_runtime::schedule_pending(files, text(j.tmp)?, &j.protocol).is_err() {
-            let _ = log("REMOTE_CLEANUP_SCHEDULE_FAILED");
+            let _ = log(log::Level::Error, "REMOTE_CLEANUP_SCHEDULE_FAILED");
         }
     }
     if claim(j.tmp, &link.flag)? {
@@ -437,7 +436,7 @@ fn release(j: &Session, files: &Path, share: &str) -> Result {
             "0",
             "遠端操作期間偵測到 LAN 路由／位址變更；本次傳輸結果請以協議返回值與校驗為準",
         )?;
-        let _ = crate::speedscan::debug_archive::remote_log_source(
+        let _ = crate::speedscan::debug_archive::remote_log_source(log::Level::Info,
             j.debug,
             "remote_netwatch.log",
             Some(text(&link.flag)?),
@@ -447,7 +446,7 @@ fn release(j: &Session, files: &Path, share: &str) -> Result {
     Ok(())
 }
 pub(super) fn recover(j: &Session, files: &Path, share: &str) -> Result {
-    if files != Path::new(&env("SPEEDBACKUP_FILES")) {
+    if files != Path::new(&crate::session_config::current().files.clone()) {
         return Err(invalid());
     }
     release(j, files, share)
@@ -459,7 +458,7 @@ pub(in crate::speedscan::remote_ops::session) fn finish(j: &Session) -> Result {
     if active {
         release(
             j,
-            Path::new(&env("SPEEDBACKUP_FILES")),
+            Path::new(&crate::session_config::current().files.clone()),
             &Endpoint::current()?.share,
         )?;
     }

@@ -1,6 +1,6 @@
 //! Stream plan and postconditions for a single managed WebDAV request.
 //! Only upload responses are retained. GET bytes flow directly to stdout.
-use super::{env, failure, Runtime};
+use super::{failure, Runtime};
 use crate::speedscan::{
     publish_file::publish_bytes_guarded,
     remote_helpers::remote_entry,
@@ -107,7 +107,7 @@ impl Payload {
             return Err(failure("unsafe stream path"));
         }
         let upload = action == "upload";
-        let base = env("SB_DAV_BASE", "");
+        let base = crate::session_config::inputs().text_sb_dav_base().unwrap_or_default();
         let cache = PathBuf::from(cache);
         let key = cache_key(&base, &rel);
         let mut mode = String::new();
@@ -172,7 +172,7 @@ impl Payload {
                 counters().map_or_else(|| "counters=unavailable".into(), |v| tcp_delta(before, &v));
             let direction = if self.upload { "upload" } else { "download" };
             let bytes = if self.upload { "unknown" } else { length };
-            let _=append(Path::new(&env("SB_DAV_TCP_LOG","")),&format!("id={} direction={direction} protocol=webdav endpoint={} port={} startMs={} endMs={} transportRc={rc} http={status} expectedBodyBytes={bytes} scope=android_netns {delta}",self.id,env("REMOTE_HOST","unknown"),env("REMOTE_PORT","unknown"),self.started,super::now()));
+            let _=append(Path::new(&crate::session_config::inputs().text_sb_dav_tcp_log().unwrap_or_default()),&format!("id={} direction={direction} protocol=webdav endpoint={} port={} startMs={} endMs={} transportRc={rc} http={status} expectedBodyBytes={bytes} scope=android_netns {delta}",self.id,crate::session_config::inputs().text_remote_host().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "unknown".into()),crate::session_config::inputs().text_remote_port().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "unknown".into()),self.started,super::now()));
         }
         if let Some(Receipt(data)) = &self.receipt {
             let publish = |path: &Path| {

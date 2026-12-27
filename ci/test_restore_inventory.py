@@ -97,10 +97,21 @@ def test_backup_maps():
 def test_restore_preflight_order():
     batch = (ROOT / "rust/src/tasks/restore_batch.rs").read_text(encoding="utf8")
     workflow = "".join(batch[batch.index("fn workflow("):].split()).replace(",)", ")")
-    steps = ["installer::recover(", "restore_selection::select(", "installer::prepare(", "execute(job,", "prepare(job,raw,", "apps(job,", "process_helpers::frozen(", "flush(job)", "blocks::release_all(", "guard::after_state(job,false)", "guard::after_state(job,true)", "system_session::restore_system("]
+    steps = [
+        "installer::recover(", "restore_selection::select(", "installer::prepare(",
+        "execute(job,", "prepare(job,raw,", "apps(job,",
+        'process_helpers::frozen_marker(job.tmp,&user,"",None).is_err()',
+        "flush(job)", "blocks::release_all(", "guard::after_state(job,false)",
+        "guard::after_state(job,true)", "system_session::restore_request(job,system)",
+    ]
+    missing = [step for step in steps if step not in workflow]
+    assert not missing, f"missing restore preflight steps: {missing}"
     offsets = [workflow.index(step) for step in steps]
     assert offsets == sorted(offsets), list(zip(steps, offsets))
-    assert "restore_old_process_exit_unconfirmed" in workflow[offsets[6]:offsets[7]]
+    refusal = workflow[offsets[6]:offsets[7]]
+    assert 'operation_problem("restore_old_process_exit_unconfirmed")?;returnErr(invalid());' in refusal
+    assert workflow.count("flush(job)", offsets[9], offsets[10]) == 1
+    assert "Tail::Systemifinterrupted||media_run.cancelled" in workflow[offsets[10]:offsets[11]]
     return len(steps)
 
 

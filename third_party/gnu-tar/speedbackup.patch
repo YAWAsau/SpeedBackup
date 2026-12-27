@@ -1,0 +1,430 @@
+--- a/src/create.c
++++ b/src/create.c
+@@ -22,6 +22,7 @@
+ #include <system.h>
+ 
+ #include <areadlink.h>
++#include <dirent.h>
+ #include <flexmember.h>
+ #include <quotearg.h>
+ #include <same-inode.h>
+@@ -1076,11 +1077,170 @@
+ }
+ 
+ 
++/* SpeedBackup v1717, 2026-12-24.  Only creation uses these records.
++   Borrow names from the existing directory buffer and reuse each child's
++   initial stat. The ordinary path never rereads a directory or file. */
++struct sb_child
++{
++  char const *name;
++  dev_t dev;
++  ino_t ino;
++  off_t size;
++  struct timespec mtime, ctime;
++  mode_t mode;
++  uid_t uid;
++  gid_t gid;
++  bool seen;
++};
++
++struct sb_directory
++{
++  char *names;
++  struct sb_child *children;
++  size_t count, capacity;
++  bool eligible;
++};
++
++/* tar creates entries serially. Bound memory across the active recursion
++   stack. On exhaustion keep GNU tar's ordinary change warning. */
++static size_t sb_reserved;
++enum { SB_MAX_BYTES = 16 * 1024 * 1024 };
++
++static struct sb_child *
++sb_next (struct sb_directory *d)
++{
++  if (!d->eligible)
++    return NULL;
++  if (d->count == d->capacity)
++    {
++      size_t cap = d->capacity ? 2 * d->capacity : 4;
++      size_t bytes = (cap - d->capacity) * sizeof *d->children;
++      if (bytes > SB_MAX_BYTES - sb_reserved)
++        {
++          d->eligible = false;
++          return NULL;
++        }
++      void *buf = realloc (d->children, cap * sizeof *d->children);
++      if (!buf)
++        {
++          d->eligible = false;
++          return NULL;
++        }
++      d->children = buf;
++      d->capacity = cap;
++      sb_reserved += bytes;
++    }
++  struct sb_child *item = &d->children[d->count++];
++  item->name = NULL;
++  return item;
++}
++
++static void
++sb_record (struct sb_child *e, char const *name, struct stat const *s)
++{
++  e->name = name;
++  e->dev = s->st_dev;
++  e->ino = s->st_ino;
++  e->size = s->st_size;
++  e->mode = s->st_mode;
++  e->uid = s->st_uid;
++  e->gid = s->st_gid;
++  e->mtime = get_stat_mtime (s);
++  e->ctime = get_stat_ctime (s);
++  e->seen = false;
++}
++
++static int
++sb_compare (void const *a, void const *b)
++{
++  struct sb_child const *x = a, *y = b;
++  return strcmp (x->name, y->name);
++}
++
++static bool
++sb_matches (struct sb_child const *e, struct stat const *s)
++{
++  return e->dev == s->st_dev && e->ino == s->st_ino
++    && e->mode == s->st_mode && e->uid == s->st_uid && e->gid == s->st_gid
++    && e->size == s->st_size
++    && !timespec_cmp (e->mtime, get_stat_mtime (s))
++    && !timespec_cmp (e->ctime, get_stat_ctime (s));
++}
++
++/* Called only for a changed directory mtime. A new open description avoids
++   sharing the old readdir offset. Never rescan a descendant's file data. */
++static bool
++sb_unchanged (struct sb_directory *d, struct tar_stat_info *st,
++              struct stat const *before, int parentfd, char const *name)
++{
++  if (!d->eligible || st->fd <= 0 || !psame_inode (&st->stat, before))
++    return false;
++  if (d->count > 1)
++    qsort (d->children, d->count, sizeof *d->children, sb_compare);
++  int fd = openat (st->fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++  if (fd < 0)
++    return false;
++  DIR *dir = fdopendir (fd);
++  if (!dir)
++    {
++      close (fd);
++      return false;
++    }
++  bool ok = false;
++  size_t matched = 0;
++  for (;;)
++    {
++      errno = 0;
++      struct dirent *ent = readdir (dir);
++      if (!ent)
++        {
++          ok = !errno && matched == d->count;
++          break;
++        }
++      char const *key = ent->d_name;
++      if (!strcmp (key, ".") || !strcmp (key, ".."))
++        continue;
++      struct sb_child lookup = { .name = key };
++      struct sb_child *e = d->count
++        ? bsearch (&lookup, d->children, d->count, sizeof *e, sb_compare)
++        : NULL;
++      if (!e)
++        {
++          char *full = xmalloc (strlen (st->orig_file_name) + strlen (key) + 1);
++          strcpy (full, st->orig_file_name);
++          strcat (full, key);
++          bool excluded = excluded_name (full, st);
++          free (full);
++          if (excluded)
++            continue;
++          break;
++        }
++      struct stat now;
++      if (e->seen || fstatat (fd, key, &now, AT_SYMLINK_NOFOLLOW) != 0
++          || !sb_matches (e, &now))
++        break;
++      e->seen = true;
++      matched++;
++    }
++  if (closedir (dir) != 0 || !ok)
++    return false;
++  /* Reject replacement and concurrent mutation during the second walk. */
++  struct stat end;
++  struct sb_child baseline;
++  sb_record (&baseline, name, before);
++  return (fstatat (parentfd, name, &end, AT_SYMLINK_NOFOLLOW) == 0
++          && sb_matches (&baseline, &end));
++}
++
++static void sb_dump_member (struct tar_stat_info *, char const *,
++                            char const *, struct sb_child *);
++
+ /* Copy info from the directory identified by ST into the archive.
+    DIRECTORY contains the directory's entries.  */
+ 
+ static void
+-dump_dir0 (struct tar_stat_info *st, char const *directory)
++dump_dir0 (struct tar_stat_info *st, char const *directory,
++           struct sb_directory *snapshot)
+ {
+   bool top_level = ! st->parent;
+   const char *tag_file_name;
+@@ -1168,8 +1328,11 @@
+ 	  break;
+ 
+ 	case exclusion_tag_none:
+-	  {
+-	    name_buf = xstrdup (st->orig_file_name);
++          {
++            snapshot->eligible = (subcommand_option == CREATE_SUBCOMMAND
++                                  && !dereference_option && !interactive_option
++                                  && !remove_files_option && !incremental_option);
++            name_buf = xstrdup (st->orig_file_name);
+ 	    idx_t name_len = name_size = strlen (name_buf);
+ 
+ 	    /* Now output all the files in the directory.  */
+@@ -1185,7 +1348,12 @@
+ 		  }
+ 		strcpy (name_buf + name_len, entry);
+ 		if (!excluded_name (name_buf, st))
+-		  dump_file (st, entry, name_buf);
++		  {
++                    struct sb_child *child = sb_next (snapshot);
++                    sb_dump_member (st, entry, name_buf, child);
++                    if (child && !child->name)
++                      snapshot->eligible = false;
++                  }
+ 	      }
+ 
+ 	    free (name_buf);
+@@ -1269,7 +1437,7 @@
+    diagnostics) otherwise.  Get ST's entries, recurse through its
+    subdirectories, and clean up file descriptors afterwards.  */
+ static bool
+-dump_dir (struct tar_stat_info *st)
++dump_dir (struct tar_stat_info *st, struct sb_directory *snapshot)
+ {
+   char *directory = get_directory_entries (st);
+   if (! directory)
+@@ -1278,10 +1446,10 @@
+       return false;
+     }
+ 
+-  dump_dir0 (st, directory);
++  snapshot->names = directory;
++  dump_dir0 (st, directory, snapshot);
+ 
+   restore_parent_fd (st);
+-  free (directory);
+   return true;
+ }
+ 
+@@ -1596,7 +1764,8 @@
+    exit_status to failure, a clear diagnostic has been issued.  */
+ 
+ static void *
+-dump_file0 (struct tar_stat_info *st, char const *name, char const *p)
++dump_file0 (struct tar_stat_info *st, char const *name, char const *p,
++            struct sb_child *child)
+ {
+   union block *header;
+   char type;
+@@ -1644,6 +1813,8 @@
+     }
+ 
+   struct stat st1 = st->stat;
++  if (child)
++    sb_record (child, name, &st1);
+   st->archive_file_size = st->stat.st_size;
+   st->atime = get_stat_atime (&st->stat);
+   st->mtime = get_stat_mtime (&st->stat);
+@@ -1694,6 +1865,7 @@
+     {
+       bool ok;
+       struct stat st2;
++      struct sb_directory snapshot = { 0 };
+ 
+       xattrs_acls_get (parentfd, name, st, !is_dir);
+       xattrs_selinux_get (parentfd, name, st, fd);
+@@ -1712,7 +1884,7 @@
+ 	      return allocated;
+ 	    }
+ 
+-	  ok = dump_dir (st);
++	  ok = dump_dir (st, &snapshot);
+ 
+ 	  fd = st->fd;
+ 	  parentfd = top_level ? chdir_fd : parent->fd;
+@@ -1787,9 +1959,13 @@
+ 
+ 	  /* Likewise for the file's mtime, but skip this check if it
+ 	     is a directory possibly updated by --remove-files.  */
+-	  if (! (is_dir && remove_files_option))
+-	    ok &= ! timespec_cmp (get_stat_mtime (&st1),
+-				  get_stat_mtime (&st2));
++          if (ok && !(is_dir && remove_files_option)
++              && timespec_cmp (get_stat_mtime (&st1), get_stat_mtime (&st2)))
++            {
++              ok = is_dir && sb_unchanged (&snapshot, st, &st2, parentfd, name);
++              if (ok && child)
++                sb_record (child, name, &st2);
++            }
+ 
+ 	  /* Likewise for the file's size, but skip this check if it
+ 	     is a directory as tar does not output directory sizes.
+@@ -1813,6 +1989,12 @@
+ 	    utime_error (p);
+ 	}
+ 
++      if (is_dir)
++        {
++          sb_reserved -= snapshot.capacity * sizeof *snapshot.children;
++          free (snapshot.children);
++          free (snapshot.names);
++        }
+       ok &= tar_stat_close (st);
+       if (ok && remove_files_option)
+ 	queue_deferred_unlink (p, is_dir);
+@@ -1914,15 +2096,22 @@
+    its full name, possibly relative to the working directory.  NAME
+    may contain slashes at the top level of invocation.  */
+ 
+-void
+-dump_file (struct tar_stat_info *parent, char const *name,
+-	   char const *fullname)
++static void
++sb_dump_member (struct tar_stat_info *parent, char const *name,
++                char const *fullname, struct sb_child *child)
+ {
+   struct tar_stat_info st;
+   tar_stat_init (&st);
+   st.parent = parent;
+-  free (dump_file0 (&st, name, fullname));
++  free (dump_file0 (&st, name, fullname, child));
+   if (parent && listed_incremental_option)
+     update_parent_directory (parent);
+   tar_stat_destroy (&st);
+ }
++
++
++void
++dump_file (struct tar_stat_info *parent, char const *name, char const *fullname)
++{
++  sb_dump_member (parent, name, fullname, NULL);
++}
+--- a/src/extract.c
++++ b/src/extract.c
+@@ -233,6 +233,51 @@
+   return strcmp (dsa->file_name, dsb->file_name) == 0;
+ }
+ 
++/* The supervisor exposes an anonymous status pipe only after a successful
++   pre-exec fscreate. execve clears that attribute, so install it again and
++   check the kernel's answer before accepting private extraction. */
++static int sb_ack = -1;
++static bool sb_first = true;
++
++static void
++sb_private_init (void)
++{
++  char const *opt = getenv ("SPEEDBACKUP_PRIVATE_PIPE");
++  char const *label = getenv ("SPEEDBACKUP_PRIVATE_LABEL");
++  if (!opt || !label || !we_are_root || !numeric_owner_option
++      || owner_option != group_option || owner_option % 100000 < 10000
++      || owner_option % 100000 > 19999 || same_owner_option != 0)
++    return;
++
++  /* Default on every failure: restore archive IDs as in plain root -xmpf.
++     --no-same-owner alone would instead leave everything owned by root. */
++  same_owner_option = 1;
++  char *end;
++  long n = strtol (opt, &end, 10);
++  struct stat st;
++  char buf[256];
++  size_t len = strlen (label);
++  if (*end || n < 3 || n > INT_MAX || fstat (n, &st) || !S_ISFIFO (st.st_mode)
++      || len >= sizeof buf || !strstr (label, "u:object_r:app_data_file:s0:")
++      || strspn (label, "abcdefghijklmnopqrstuvwxyz_0123456789:,") != len)
++    return;
++  int attr = open ("/proc/self/attr/fscreate", O_WRONLY | O_CLOEXEC);
++  if (attr < 0)
++    return;
++  ssize_t done = write (attr, label, len + 1);
++  close (attr);
++  if (done != len + 1)
++    return;
++  attr = open ("/proc/self/attr/fscreate", O_RDONLY | O_CLOEXEC);
++  if (attr < 0)
++    return;
++  done = read (attr, buf, sizeof buf);
++  close (attr);
++  if ((done == len || (done == len + 1 && !buf[len]))
++      && memcmp (buf, label, len) == 0)
++    sb_ack = n;
++}
++
+ /*  Set up to extract files.  */
+ void
+ extr_init (void)
+@@ -240,6 +285,7 @@
+   we_are_root = geteuid () == ROOT_UID;
+   same_permissions_option += we_are_root;
+   same_owner_option += we_are_root;
++  sb_private_init ();
+ 
+   /* Option -p clears the kernel umask, so it does not affect proper
+      restoration of file permissions.  New intermediate directories will
+@@ -439,6 +485,9 @@
+ 	 give files away.  */
+       uid_t uid = st->stat.st_uid;
+       gid_t gid = st->stat.st_gid;
++      /* Never rewrite foreign UIDs. Cache groups are repaired separately. */
++      if (sb_ack >= 0 && uid == owner_option && gid != group_option + 10000)
++        gid = group_option;
+ 
+       if (fd_chown (fd, file_name, uid, gid, atflag) == 0)
+ 	{
+@@ -1816,6 +1865,18 @@
+   bool skip_dotdot_name;
+ 
+   fatal_exit_hook = extract_finish;
++  if (sb_ack >= 0)
++    {
++      char kind = current_header->header.typeflag;
++      if ((sb_first && kind != DIRTYPE)
++          || (kind != REGTYPE && kind != AREGTYPE && kind != DIRTYPE)
++          || current_stat_info.stat.st_uid != owner_option
++          || ((current_stat_info.stat.st_mode & (S_ISUID | S_ISGID))
++              && current_stat_info.stat.st_gid != group_option
++              && current_stat_info.stat.st_gid != group_option + 10000))
++        sb_ack = -1;
++      sb_first = false;
++    }
+ 
+   set_next_block_after (current_header);
+ 
+@@ -1984,6 +2045,13 @@
+      of delayed links.  */
+   apply_nonancestor_delayed_set_stat ("", true);
+ 
++  if (sb_ack >= 0 && !sb_first)
++    {
++      ssize_t sent = write (sb_ack, "1", 1);
++      (void) sent;
++      sb_ack = -1;
++    }
++
+   /* This table should be empty after apply_nonancestor_delayed_set_stat.  */
+   if (false && delayed_set_stat_table)
+     {

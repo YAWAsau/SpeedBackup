@@ -182,8 +182,8 @@ fn self_package(pkg: &str) -> Result<bool> {
     Ok(match pkg {
         "bin.mt.plus" | "bin.mt.plus.canary" => true,
         "com.termux" => {
-            env_value("_SPEEDBACKUP_RESTORE_ACTIVE") != "1"
-                || env_value("SPEEDBACKUP_TERMUX_NONHOST") != "1"
+            crate::session_config::current().restore_active != "1"
+                || crate::session_config::current().termux_nonhost != "1"
                 || !crate::speedscan::terminal_host::runtime_paths_safe()
         }
         _ => false,
@@ -201,15 +201,10 @@ impl Roles {
             return Ok(Self::default());
         }
         Ok(Self {
-            home: if disabled(&setting("home-on")?) {
-                String::new()
-            } else {
-                appstate_run::protected_role(j, "home")?
-            },
-            ime: if disabled(&setting("ime-on")?) {
-                String::new()
-            } else {
-                appstate_run::protected_role(j, "ime")?
+            home: appstate_run::protected_role(j, "home")?,
+            ime: match pinned_ime(j.tmp, &startup::user()?)? {
+                Some(ime) => ime,
+                None => appstate_run::protected_role(j, "ime")?,
             },
             dangerous: enabled(&env_value(
                 "SPEEDBACKUP_RESTORE_HOME_IME_ALLOW_DANGEROUS_GUARD",
@@ -228,6 +223,184 @@ impl Roles {
             || (!self.dangerous && p == "com.sec.android.app.launcher")
     }
 }
+const IME_PIN: &str = ".restore_ime_pin";
+
+// A force-stop can synchronously change DEFAULT_INPUT_METHOD. The extractor
+// runs in a separate process. Keep it on the original protected-writer path.
+// This hint cannot authorize a write without the live, exact freezer token.
+fn pinned_ime(tmp: &Path, user: &str) -> Result<Option<String>> {
+    let row = optional(&tmp.join(IME_PIN))?;
+    if row.is_empty() { return Ok(None); }
+    let (id, pkg) = row.split_once('\t').ok_or_else(invalid)?;
+    check(id == user && crate::speedscan::process_helpers::is_valid_android_pkg(pkg))?;
+    Ok(Some(pkg.into()))
+}
+
+// The writer pin is scoped to a single row. On an early return the
+// selection itself stays in this session until the batch releases guards.
+pub(super) struct ImePin(PathBuf);
+impl Drop for ImePin {
+    fn drop(&mut self) {
+        if remove(&self.0).is_err() { log::error!("RESTORE_IME_PIN_REMOVE_FAILED"); }
+    }
+}
+pub(super) struct ImeSelection {
+    user: String,
+    socket: String,
+    saved: String,
+    fallback: Option<String>,
+    release_uncertain: bool,
+}
+impl ImeSelection {
+    fn matches(&self, pkg: &str) -> bool {
+        self.saved.split_once('/').map(|v| v.0) == Some(pkg)
+    }
+    fn before_stop(&mut self, current: &str) -> bool {
+        if self.fallback.as_deref() != Some(current) { self.fallback = None; }
+        current == self.saved
+    }
+    fn remember(&mut self, observed: Option<String>) {
+        self.fallback = observed.filter(|value| value != &self.saved);
+    }
+    // A failed first stop is NOT proof. Only promote its observation
+    // after the rebound stop was verified, with the same replacement
+    // selected both immediately before that stop and after its receipt.
+    fn confirm_rebound(&mut self, first: &str, before: &str, after: Option<String>) {
+        if first == before && after.as_deref() == Some(first) { self.remember(after); }
+    }
+    fn release_failed(&mut self, pkg: &str) {
+        if self.matches(pkg) { self.release_uncertain = true; }
+    }
+}
+fn ime_before_stop(j: &Session, pkg: &str) -> Option<(bool, String)> {
+    let mut pending = j.restore_docs.ime_selection.borrow_mut();
+    let s = pending.as_mut().filter(|s| s.matches(pkg))?;
+    let current = crate::android_settings::default_ime(&s.socket, &s.user).ok()?;
+    Some((s.before_stop(&current), current))
+}
+pub(super) fn ime_selected(j: &Session, pkg: &str) -> bool {
+    ime_before_stop(j, pkg).is_some_and(|(selected, _)| selected)
+}
+// An APK update and either verified stop can switch the keyboard. Never
+// adopt a value first seen later during extraction or at a batch retry.
+pub(super) fn record_ime_stop(j: &Session, observed: Option<String>) {
+    if let Some(s) = j.restore_docs.ime_selection.borrow_mut().as_mut() {
+        let current = observed.or_else(|| crate::android_settings::stopped_ime(&s.socket, &s.user, &s.saved).ok());
+        s.remember(current);
+    }
+}
+fn confirm_ime(
+    pending: &mut Option<ImeSelection>,
+    select: impl FnOnce(&mut ImeSelection) -> std::result::Result<bool, i32>,
+) -> std::result::Result<bool, i32> {
+    let selection = pending.as_mut().ok_or(74)?;
+    if selection.release_uncertain { return Err(74); }
+    let reselected = select(selection)?;
+    // Both an already correct default and a read-back after set are verified.
+    *pending = None;
+    Ok(reselected)
+}
+pub(super) fn finish_ime(j: &Session, final_pass: bool) -> Result {
+    let mut pending = j.restore_docs.ime_selection.borrow_mut();
+    let Some(selection) = pending.as_ref() else { return Ok(()) };
+    let pkg = selection.saved.split_once('/').ok_or_else(invalid)?.0;
+    check(!j.restore_docs.release_uncertain.get()
+        && restore_token(&optional(&j.tmp.join(CG))?, pkg)?.is_none()
+        && !app_watched(&optional(&j.tmp.join(OBS))?, pkg))?;
+    let user = selection.user.clone();
+    let result = confirm_ime(&mut pending, |s| {
+        crate::android_settings::reselect_ime(&s.socket, &s.user, &s.saved, &mut s.fallback)
+    });
+    let _ = log(crate::sblog::optional(result.is_ok()), &format!(
+        "RESTORE_IME_SELECTION user={user} verified={} reselected={} final={final_pass}",
+        result.is_ok(), result == Ok(true),
+    ));
+    if result.is_err() && !final_pass {
+        let _ = ui_raw((log::Level::Warn, "2"), &tr("暫時無法確認原輸入法，收尾時會再試。"));
+    }
+    Ok(())
+}
+#[test]
+fn ime_retry_retires_only_after_verified_selection() {
+    for changed in [true, false] {
+        let mut pending = Some(ImeSelection {
+            user: "10".into(),
+            socket: "socket".into(),
+            saved: "com.keys/.Original".into(),
+            fallback: Some("com.vendor/.Other".into()),
+            release_uncertain: false,
+        });
+        for _ in 0..2 {
+            assert_eq!(confirm_ime(&mut pending, |_| Err(74)), Err(74));
+            assert!(pending.is_some());
+        }
+        assert_eq!(confirm_ime(&mut pending, |s| {
+            assert_eq!(s.user, "10");
+            assert_eq!(s.socket, "socket");
+            assert_eq!(s.saved, "com.keys/.Original");
+            assert_eq!(s.fallback.as_deref(), Some("com.vendor/.Other"));
+            Ok(changed)
+        }), Ok(changed));
+        assert!(pending.is_none());
+    }
+}
+
+#[test]
+fn ime_rebound_requires_the_same_replacement_around_verified_stop() {
+    let saved = "com.keys/.Original";
+    let first = "com.vendor/.Other";
+    let user = "com.third/.User";
+    let mut s = ImeSelection {
+        user: "10".into(), socket: "socket".into(), saved: saved.into(),
+        fallback: None, release_uncertain: false,
+    };
+    assert!(s.before_stop(saved));
+    assert!(!s.before_stop(first));
+    assert_eq!(s.fallback, None); // no second receipt yet
+    s.confirm_rebound(first, first, None);
+    s.confirm_rebound(first, user, Some(first.into()));
+    s.confirm_rebound(first, first, Some(user.into()));
+    assert_eq!(s.fallback, None);
+    s.confirm_rebound(first, first, Some(first.into()));
+    assert_eq!(s.fallback.as_deref(), Some(first));
+    assert!(!s.before_stop(user));
+    assert!(!s.before_stop(first));
+    assert_eq!(s.fallback, None);
+}
+
+#[test]
+fn ime_unknown_app_release_stays_blocked_across_batch_retries() {
+    let mut s = ImeSelection {
+        user: "10".into(), socket: "socket".into(), saved: "com.keys/.Original".into(),
+        fallback: Some("com.vendor/.Other".into()), release_uncertain: false,
+    };
+    s.release_failed("com.keys.extra");
+    assert!(!s.release_uncertain);
+    s.release_failed("com.keys");
+    let mut pending = Some(s);
+    for _ in 0..2 {
+        assert_eq!(confirm_ime(&mut pending, |_| panic!("unconfirmed release")), Err(74));
+        assert!(pending.is_some());
+    }
+}
+
+pub(super) fn pin_ime(j: &Session, pkg: &str) -> Result<Option<ImePin>> {
+    if guard_policy::critical(pkg) || self_package(pkg)? || appstate_run::protected_role(j, "ime")? != pkg {
+        return Ok(None);
+    }
+    let user = startup::user()?;
+    check(user == root::current_user())?;
+    let socket = j.config.sb_root_socket.clone();
+    let saved = crate::android_settings::default_ime(&socket, &user).map_err(|_| invalid())?;
+    if saved.split_once('/').map(|a| a.0) != Some(pkg) { return Ok(None); }
+    let path = j.tmp.join(IME_PIN);
+    let mut pending = j.restore_docs.ime_selection.borrow_mut();
+    check(pending.is_none() && !path.try_exists()?)?;
+    replace(j, &path, &format!("{user}\t{pkg}"))?;
+    *pending = Some(ImeSelection { user, socket, saved, fallback: None, release_uncertain: false });
+    Ok(Some(ImePin(path)))
+}
+
 struct Policy {
     legacy: bool,
     policy: String,
@@ -243,41 +416,50 @@ impl Policy {
             hard: setting("hard")?,
         })
     }
-    fn action(
-        &self,
-        pkg: &str,
-        restore: bool,
-        batch: bool,
-        fast: bool,
-        roles: &Roles,
-    ) -> Result<String> {
-        let listed = self.hard.split_whitespace().any(|v| v == pkg);
-        let aggressive = guard_policy::hard(
-            pkg,
-            !fast && env_value("_SPEEDBACKUP_RESTORE_ACTIVE") == "1",
-        ) || pkg.starts_with("com.baidu.input")
-            || listed;
-        if restore
-            && (if fast {
-                aggressive
-            } else {
-                roles.guarded(pkg)
-                    || (pkg != "com.baidu.netdisk" && (aggressive || roles.target(pkg)))
-            })
-        {
-            return Ok("cgroup-freeze".into());
+    fn action(&self, pkg: &str, restore: bool, batch: bool, roles: &Roles, freezer: &str) -> String {
+        if !batch && guard_policy::selected_role(pkg, &roles.home, &roles.ime, freezer) {
+            return "role-freeze".into();
         }
-        if guard_policy::never(pkg) {
-            return Ok("monitor".into());
+        if guard_policy::never(pkg) || guard_policy::frozen_writer(pkg, &roles.home, &roles.ime) {
+            return "monitor".into();
         }
-        if !self.action.is_empty() {
-            return Ok(self.action.clone());
+        let configured = if self.action.is_empty() { &self.policy } else { &self.action };
+        if matches!(configured.as_str(), "monitor" | "log" | "off" | "none" | "disable") {
+            return configured.clone();
         }
-        Ok(match self.policy.as_str() {
-            "monitor" | "log" | "off" | "none" | "disable" => self.policy.clone(),
-            _ if batch && restore => "guard-stop:nologd".into(),
-            _ => "guard-stop".into(),
-        })
+        // Before a restore owner exists, never freeze a live writer.
+        // After admission the primary lease takes precedence over this fallback.
+        if !restore && guard_policy::freezer_enabled(freezer) {
+            return "cgroup-freeze".into();
+        }
+        if !self.action.is_empty() && !matches!(self.action.split(':').next(),
+            Some("freeze" | "cgroup-freeze" | "guard-freeze" | "freeze-cgroup")) {
+            return self.action.clone();
+        }
+        if batch && restore { "guard-stop:nologd" } else { "guard-stop" }.into()
+    }
+}
+#[test]
+fn observer_does_not_freeze_before_restore_stop() {
+    let policy = Policy { legacy: false, policy: "smart".into(), action: String::new(), hard: "org.risk".into() };
+    let roles = Roles { home: "org.home".into(), ime: "org.ime".into(), dangerous: false };
+    for pkg in ["org.risk", "org.ordinary", "com.tencent.mobileqq"] {
+        for batch in [true, false] {
+            assert_eq!(policy.action(pkg, false, batch, &roles, "auto"), "cgroup-freeze");
+            assert!(policy.action(pkg, true, batch, &roles, "auto").starts_with("guard-stop"));
+            for disabled in ["none", "0", "off"] {
+                assert_eq!(policy.action(pkg, false, batch, &roles, disabled), "guard-stop");
+            }
+        }
+    }
+    for pkg in ["org.home", "org.ime"] {
+        for restore in [true, false] {
+            assert_eq!(policy.action(pkg, restore, false, &roles, "auto"), "role-freeze");
+            assert_eq!(policy.action(pkg, restore, false, &roles, "off"), "monitor");
+        }
+    }
+    for pkg in ["org.home", "org.ime", "android", "com.miui.home"] {
+        assert_eq!(policy.action(pkg, false, true, &roles, "all"), "monitor");
     }
 }
 fn inactive(action: &str) -> bool {
@@ -312,9 +494,9 @@ fn acquire(
             pkg,
             stage == "restore_app_scope",
             false,
-            false,
-            &Roles::load(j, stage == "restore_app_scope")?,
-        )?;
+            &Roles::load(j, true)?,
+            &j.config.cgroup_freezer,
+        );
         if inactive(&action) {
             return Ok(None);
         }
@@ -389,23 +571,18 @@ struct Held {
     paused: bool,
 }
 
-fn skip_ordinary(direct: bool, status: impl FnOnce() -> Option<(bool, bool)>) -> bool {
-    direct && status().is_some_and(|(_, alive)| !alive)
+fn excluded_target(j: &Session, pkg: &str) -> Result<bool> {
+    Ok(guard_policy::never(pkg) || guard_policy::frozen_writer(
+        pkg, &appstate_run::protected_role(j, "home")?, &appstate_run::protected_role(j, "ime")?,
+    ))
 }
-#[test]
-fn idle_admission_requires_explicit_observer_evidence() {
-    assert!(skip_ordinary(true, || Some((false, false))));
-    assert!(!skip_ordinary(true, || Some((false, true))));
-    assert!(!skip_ordinary(true, || None));
-    assert!(!skip_ordinary(false, || Some((false, false))));
-}
+
 pub(super) struct BackupGuard<'a> {
     j: &'a Session<'a>,
     pkg: &'a str,
     label: &'a str,
     marker: PathBuf,
     restore: bool,
-    provider_respawn: bool,
     run: String,
     held: RefCell<Held>,
     released: std::cell::Cell<bool>,
@@ -424,7 +601,7 @@ impl<'a> BackupGuard<'a> {
             pkg.replace('.', "_")
         ));
         remove(&marker)?;
-        let mut run = env_value("SPEEDBACKUP_RUN_TMPDIR");
+        let mut run = crate::session_config::current().run_tmpdir.clone();
         if run.is_empty() {
             run = text(j.tmp)?.to_owned()
         }
@@ -435,7 +612,6 @@ impl<'a> BackupGuard<'a> {
             label,
             marker,
             restore: false,
-            provider_respawn: false,
             run,
             held: Default::default(),
             released: Default::default(),
@@ -449,7 +625,7 @@ impl<'a> BackupGuard<'a> {
         self.held.borrow().freezer.is_some()
     }
     fn batch(&self) -> Result<Option<(String, String)>> {
-        let inherited = env_value("PROCESS_OBSERVER_BATCH_ACTIVE") == "1";
+        let inherited = crate::session_config::current().process_observer_batch_active == "1";
         let path = |key: &str, name: &str| {
             let raw = env_value(key);
             if inherited && !raw.is_empty() {
@@ -471,20 +647,25 @@ impl<'a> BackupGuard<'a> {
         }
     }
     pub(super) fn policy(&self, freeze: &str, net: &str) -> Result<String> {
-        let role = |kind: &str| appstate_run::protected_role(self.j, kind);
-        let flags = guard_policy::classify(&[
-            self.pkg.into(),
-            if self.restore { "1" } else { "0" }.into(),
-            role("home")?,
-            role("ime")?,
-            env_value("SPEEDBACKUP_CGROUP_FAST_SETTLE_DEFAULT_HOME"),
-            env_value("SPEEDBACKUP_CGROUP_FAST_SETTLE_DEFAULT_IME"),
-            env_value("SPEEDBACKUP_CGROUP_FAST_SETTLE_PACKAGES"),
-            env_value("SPEEDBACKUP_PROCESS_OBSERVER_HIGH_RISK_PACKAGES"),
-            freeze.into(),
-            env_value("SPEEDBACKUP_UID_NETBLOCK"),
-            net.into(),
-        ])
+        let role = |kind: &str| {
+            if self.restore && kind == "ime" {
+                if let Some(ime) = pinned_ime(self.j.tmp, &startup::user()?)? { return Ok(ime); }
+            }
+            appstate_run::protected_role(self.j, kind)
+        };
+        let flags = guard_policy::classify_request(guard_policy::PolicyInput {
+            pkg: self.pkg,
+            restore: if self.restore { "1" } else { "0" },
+            home: &role("home")?,
+            ime: &role("ime")?,
+            use_home: &crate::session_config::current().cgroup_fast_settle_default_home,
+            use_ime: &crate::session_config::current().cgroup_fast_settle_default_ime,
+            extra_fast: &crate::session_config::current().cgroup_fast_settle_packages,
+            extra_risk: &crate::session_config::current().process_observer_high_risk_packages,
+            freeze,
+            net: &crate::session_config::current().uid_netblock,
+            net_policy: net,
+        })
         .ok_or_else(invalid)?;
         Ok(flags)
     }
@@ -499,12 +680,18 @@ impl<'a> BackupGuard<'a> {
             verify: if verify.is_empty() { "700" } else { verify },
         }
     }
-    pub(super) fn freeze(&self, ordinary: bool, fast: bool) -> Result {
+    pub(super) fn freeze(&self) -> Result {
+        self.freeze_mode(false)
+    }
+    fn freeze_mode(&self, writer: bool) -> Result {
+        check(!writer || self.restore)?;
+        let _scope = crate::sblog::scope(self.pkg, "freeze");
+        log::debug!("freeze requested restore={}", self.restore);
         let j = self.j;
         if self_package(self.pkg)? || self.frozen() {
             return Ok(());
         }
-        if !env_value("_AUDIO_PLAYBACK_FILE").is_empty()
+        if !crate::session_config::current().audio_playback_file.is_empty()
             && audio_playback::Playback::default().blocks(self.pkg)?
         {
             return Ok(());
@@ -514,8 +701,8 @@ impl<'a> BackupGuard<'a> {
                 startup::running().unwrap_or(false)
             })
         };
-        let prior = if !env_value("SB_ROOT_SOCKET").is_empty()
-            && !env_value("SPEEDBACKUP_RUN_TMPDIR").is_empty()
+        let prior = if !crate::session_config::current().sb_root_socket.is_empty()
+            && !crate::session_config::current().run_tmpdir.is_empty()
         {
             Some(checkpoint(None, "before_freeze")?)
         } else {
@@ -527,95 +714,56 @@ impl<'a> BackupGuard<'a> {
         }
         let user = root::current_user();
         check(user == startup::user()?)?;
-        let socket = env_value("SB_ROOT_SOCKET");
-        let app = self.app(&socket, &user, "");
-        let direct = !disabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_DIRECT_STATUS"));
-        let mut event = String::from("-1");
-        if ordinary {
-            if skip_ordinary(direct, || app.live()) {
-                return Ok(());
-            }
-        } else if direct {
-            let delay = barrier_delay(
-                fast,
-                &env_value(if fast {
-                    "SPEEDBACKUP_CGROUP_FAST_SETTLE_BARRIER_MS"
-                } else {
-                    "SPEEDBACKUP_PROCESS_OBSERVER_TOP_BARRIER_MS"
-                }),
-            );
-            if let Some(raw) = app.barrier(
-                if self.restore {
-                    "cgroup_freezer_start_restore_app_scope"
-                } else {
-                    "cgroup_freezer_start_backup_app_scope"
-                },
-                j.debug,
-                env_value("SPEED_DEBUG_DEEP") == "1",
-                delay,
-            ) {
-                if let Some(value) =
-                    foreground(&raw, &user, self.pkg).and_then(|f| f.pids.split(',').next())
-                {
-                    event = value.into()
-                }
-            }
-        }
-        check(crate::unixsock::guard_pin::run(&socket, &self.run) == 0)?;
+        let socket = crate::session_config::current().sb_root_socket.clone();
+        // The daemon discovers live PIDs and owns the idle session too.
+        // A foreground hint must never gate arming an empty scope.
+        let pin = if self.restore {
+            crate::unixsock::guard_pin::run(&socket, &self.run)
+        } else {
+            crate::unixsock::guard_pin::backup_read(&socket, &self.run, &user, self.pkg)
+        };
+        check(pin == 0)?;
         let (stage, mode) = if self.restore {
-            let roles = Roles::load(j, true)?;
-            let protect = guard_policy::frozen_writer(self.pkg, &roles.home, &roles.ime);
-            (
-                "restore_app_scope",
-                if protect && legacy_ime(self.pkg, &roles.home, &roles.ime) {
-                    "respawn-guard"
-                } else if protect {
-                    "protect-writes"
-                } else if self.provider_respawn {
-                    "respawn-guard"
-                } else {
-                    ""
-                },
-            )
+            ("restore_app_scope", if writer { "protect-writes" } else { "respawn-guard" })
         } else {
             ("backup_app_scope", "")
         };
         let token = j.isolated("app-freeze", |job| {
-            freeze_token(job, self.pkg, self.label, stage, &event, mode)
+            freeze_token(job, self.pkg, self.label, stage, "-1", mode)
         })?;
         self.held.borrow_mut().freezer = token;
         Ok(())
     }
     pub(super) fn stop_app(&self) -> Result<bool> {
         check(!self.released.get())?;
-        if self.frozen() || self_package(self.pkg)? {
+        if self.frozen() || self_package(self.pkg)? || excluded_target(self.j, self.pkg)? {
             return Ok(true);
         }
-        if !env_value("_AUDIO_PLAYBACK_FILE").is_empty()
+        if !crate::session_config::current().audio_playback_file.is_empty()
             && audio_playback::Playback::default().blocks(self.pkg)?
         {
             return Ok(false);
         }
         let user = root::current_user();
         check(user == startup::user()?)?;
-        let socket = env_value("SB_ROOT_SOCKET");
-        let timeout = env_value("SPEEDBACKUP_FORCE_STOP_VERIFY_TIMEOUT_MS");
+        let socket = crate::session_config::current().sb_root_socket.clone();
+        let timeout = crate::session_config::current().force_stop_verify_timeout_ms.clone();
         let app = self.app(&socket, &user, &timeout);
         let id = user.parse::<u32>().map_err(|_| invalid())?;
         if startup::ensure_root(self.j.tmp, false).is_ok() {
-            if enabled(&env_value("SPEEDBACKUP_KILL_APP_TOP_STATUS_VERIFY")) {
+            if enabled(crate::session_config::options().opt_speedbackup_kill_app_top_status_verify()) {
                 let _ = observe_guard(self.j, self.pkg, "kill_app_before", true);
             }
             match app.live() {
                 Some((false, _)) => return Ok(true),
                 Some((true, _)) => {
-                    if app.force_stop() && app.gone(id, 50, 450) {
+                    if app.stop_for_prepare(id) {
                         ui("1", "事件瞬殺成功")?;
                         return Ok(true);
                     }
-                    let mode = env_value("SPEEDBACKUP_LIVE_APP_PAUSE_MODE");
+                    let mode = crate::session_config::options().opt_speedbackup_live_app_pause_mode().to_owned();
                     let mode = if mode.is_empty() {
-                        env_value("SPEEDBACKUP_LIVE_APP_PAUSE")
+                        crate::session_config::options().opt_speedbackup_live_app_pause().to_owned()
                     } else {
                         mode
                     };
@@ -624,15 +772,10 @@ impl<'a> BackupGuard<'a> {
                         "1" | "true" | "TRUE" | "yes" | "YES" | "auto" | "pause" | "PAUSE"
                     ) && !guard_policy::never(self.pkg)
                         && !self.held.borrow().paused
-                        && crate::cgfreezer::guard_pause::run(&[
-                            "pause".into(),
-                            self.run.clone(),
-                            self.pkg.into(),
-                            user,
-                        ]) == 0
+                        && crate::cgfreezer::guard_pause::change(Path::new(&self.run), crate::cgfreezer::guard_pause::PauseAction::Hold(self.pkg, &user)).is_ok()
                     {
                         self.held.borrow_mut().paused = true;
-                        ui("2", "事件瞬殺失敗，已改用暫停進程")?;
+                        ui((log::Level::Warn, "2"), "事件瞬殺失敗，已改用暫停進程")?;
                         return Ok(true);
                     }
                 }
@@ -647,7 +790,7 @@ impl<'a> BackupGuard<'a> {
             )?;
         } else {
             ui_raw(
-                "2",
+                (log::Level::Warn, "2"),
                 &format!(
                     "{}{}",
                     self.label,
@@ -662,7 +805,7 @@ impl<'a> BackupGuard<'a> {
             return Ok(());
         }
         let watch =
-            !disabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_GUARD")) && self.batch()?.is_none();
+            !disabled(&crate::session_config::current().process_observer_guard) && self.batch()?.is_none();
         if !net && !watch {
             return Ok(());
         }
@@ -681,7 +824,7 @@ impl<'a> BackupGuard<'a> {
             match start("net") {
                 Ok(token) => self.held.borrow_mut().net = token,
                 Err(e) => {
-                    log(&format!(
+                    log(log::Level::Warn, &format!(
                         "BACKUP_NET_GUARD_FAILED pkg={} kind={:?}",
                         self.pkg,
                         e.kind()
@@ -695,6 +838,9 @@ impl<'a> BackupGuard<'a> {
         Ok(())
     }
     pub(super) fn finish(&self, early: bool) -> Result {
+        // The app owner releases after publication and metadata, never on
+        // the last WebDAV producer receipt while work is still pending.
+        if early && !self.restore { return Ok(()); }
         if self.released.get() {
             return Ok(());
         }
@@ -705,7 +851,7 @@ impl<'a> BackupGuard<'a> {
         if early
             && (held.paused
                 || !matches!(
-                    env_value("SPEEDBACKUP_GUARD_RELEASE_DEX").as_str(),
+                    crate::session_config::options().opt_speedbackup_guard_release_dex().to_owned().as_str(),
                     "" | "1"
                 ))
         {
@@ -719,44 +865,45 @@ impl<'a> BackupGuard<'a> {
             || held.net.is_some()
             || batch != "-"
         {
-            let rc = guard_lifecycle::run(&[
-                text(self.j.tmp)?.into(),
-                env_value("SB_ROOT_SOCKET"),
-                root::current_user(),
-                env_value("_ROOT_DAEMON_PID_FILE"),
-                connection::tool("classes.dex")?,
-                env_value("_ROOT_DAEMON_START_LOCK"),
-                format!("{}/rootdex.pid", env_value("_DEX_WATCHDOG_DIR")),
-                "app".into(),
-                self.pkg.into(),
-                held.observer.clone().unwrap_or_else(|| "0".into()),
-                held.freezer.clone().unwrap_or_else(|| "0".into()),
-                held.net.clone().unwrap_or_else(|| "0".into()),
-                "-".into(),
-                batch,
-                packages,
-                if early {
-                    text(&self.marker)?.into()
-                } else {
-                    "-".into()
+            let cfg = self.j.config;
+            let rc = guard_lifecycle::release_guard(guard_lifecycle::Release {
+                dir: text(self.j.tmp)?,
+                socket: &cfg.sb_root_socket,
+                user: &root::current_user(),
+                pidfile: &cfg.root_daemon_pid_file,
+                dex: &connection::tool("classes.dex")?,
+                start_lock: &cfg.root_daemon_start_lock,
+                watchdog: &format!("{}/rootdex.pid", cfg.dex_watchdog_dir),
+                scope: guard_lifecycle::Scope {
+                    mode: "app", pkg: self.pkg,
+                    observer: held.observer.as_deref().unwrap_or("0"),
+                    cgroup: held.freezer.as_deref().unwrap_or("0"),
+                    net: held.net.as_deref().unwrap_or("0"),
+                    paused: "-", batch: &batch, packages: &packages,
+                    marker: if early { text(&self.marker)? } else { "-" },
                 },
-            ]);
+            }).unwrap_or_else(|e| {
+                log::error!("guard lifecycle: {e}");
+                74
+            });
             if rc != 0 {
+                if held.freezer.is_some() {
+                    guard_lifecycle::phase(log::Level::Error, self.pkg, "release_unknown");
+                }
                 self.uncertain.set(true);
                 // Writer reaping already succeeded at this point. The pause
                 // journal is independent of the observer/freezer receipt.
                 if self.restore
                     && held.paused
-                    && crate::cgfreezer::guard_pause::run(&[
-                        "resume".into(),
-                        self.run.clone(),
-                        self.pkg.into(),
-                    ]) == 0
+                    && crate::cgfreezer::guard_pause::change(Path::new(&self.run), crate::cgfreezer::guard_pause::PauseAction::Resume(self.pkg)).is_ok()
                 {
                     held.paused = false;
                 }
                 let _ = release_failure(Path::new(&self.run), self.pkg);
                 return Err(invalid());
+            }
+            if held.freezer.is_some() {
+                guard_lifecycle::phase(log::Level::Info, self.pkg, "released");
             }
             held.observer = None;
             held.freezer = None;
@@ -764,11 +911,7 @@ impl<'a> BackupGuard<'a> {
         }
         if held.paused {
             check(
-                crate::cgfreezer::guard_pause::run(&[
-                    "resume".into(),
-                    self.run.clone(),
-                    self.pkg.into(),
-                ]) == 0,
+                crate::cgfreezer::guard_pause::change(Path::new(&self.run), crate::cgfreezer::guard_pause::PauseAction::Resume(self.pkg)).is_ok(),
             )?;
             held.paused = false;
         }
@@ -779,7 +922,7 @@ impl<'a> BackupGuard<'a> {
                 self.marker.symlink_metadata()?.is_file()
                     && release_marker(&read(&self.marker)?, self.pkg),
             )?;
-            let _ = log(&format!(
+            let _ = log(log::Level::Info, &format!(
                 "APP_LOCAL_READ_RELEASE_DONE app={} package={} remoteResponsePending=1",
                 self.label, self.pkg
             ));
@@ -828,17 +971,13 @@ impl Drop for BackupGuard<'_> {
         }
         if self.finish(false).is_err() {
             let _ = release_failure(Path::new(&self.run), self.pkg);
-            let _ = log(&format!(
+            let _ = log(log::Level::Error, &format!(
                 "BACKUP_GUARD_RELEASE_FAILED pkg={} action=recover-journal",
                 self.pkg
             ));
         }
         if self.held.borrow().paused {
-            let _ = crate::cgfreezer::guard_pause::run(&[
-                "resume".into(),
-                self.run.clone(),
-                self.pkg.into(),
-            ]);
+            let _ = crate::cgfreezer::guard_pause::change(Path::new(&self.run), crate::cgfreezer::guard_pause::PauseAction::Resume(self.pkg));
         }
         let _ = remove(&self.marker);
     }
@@ -885,20 +1024,20 @@ impl<'a> PayloadObserver<'a> {
             entry,
             token: None,
         };
-        if pkg.is_empty() || disabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_GUARD")) {
+        if pkg.is_empty() || disabled(&crate::session_config::current().process_observer_guard) {
             return guard;
         }
         let outcome = job.isolated("payload-observer", |j| {
             if app_watched(&optional(&j.tmp.join(OBS))?, pkg) {
                 return Ok(None);
             }
-            let batch = env_value("PROCESS_OBSERVER_BATCH_PKGS");
-            let path = if env_value("PROCESS_OBSERVER_BATCH_ACTIVE") == "1" && !batch.is_empty() {
+            let batch = crate::session_config::options().opt_process_observer_batch_pkgs().to_owned();
+            let path = if crate::session_config::current().process_observer_batch_active == "1" && !batch.is_empty() {
                 PathBuf::from(batch)
             } else {
                 j.tmp.join(PKGS)
             };
-            if (env_value("PROCESS_OBSERVER_BATCH_ACTIVE") == "1"
+            if (crate::session_config::current().process_observer_batch_active == "1"
                 || !optional(&j.tmp.join(BATCH))?.is_empty())
                 && optional(&path)?
                     .lines()
@@ -912,7 +1051,7 @@ impl<'a> PayloadObserver<'a> {
         match outcome {
             Ok(token) => guard.token = token,
             Err(e) => {
-                let _ = log(&format!(
+                let _ = log(log::Level::Warn, &format!(
                     "PAYLOAD_OBSERVER_START_FAILED pkg={pkg} stage={stage} kind={:?}",
                     e.kind()
                 ));
@@ -935,7 +1074,7 @@ impl<'a> PayloadObserver<'a> {
             )
         });
         if result.is_err() {
-            let _ = log(&format!(
+            let _ = log(log::Level::Warn, &format!(
                 "PAYLOAD_OBSERVER_STOP_FAILED pkg={} recovery=journal",
                 self.pkg
             ));
@@ -949,7 +1088,7 @@ impl Drop for PayloadObserver<'_> {
 }
 
 fn freezer_call(cmd: &str, params: &[&str]) -> Result<(u8, String)> {
-    let socket = std::env::var("SB_ROOT_SOCKET").map_err(io::Error::other)?;
+    let socket = crate::session_config::inputs().text_sb_root_socket().map_err(io::Error::other)?;
     let args = params.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let client = root::Client { socket: &socket };
     let reply = if matches!(cmd, "cgroupFreezeStart" | "cgroupFreezeStop") {
@@ -993,11 +1132,12 @@ fn only_report_known_freezer_versions() {
     }
 }
 
-fn freezer_log(raw: &str, stage: &str) {
-    let persistent = std::env::var("_CGROUP_FREEZER_BATCH_SESSION_ACTIVE").as_deref() == Ok("1");
+fn freezer_log(level: log::Level, raw: &str, stage: &str) {
+    let persistent = crate::session_config::inputs().text_cgroup_freezer_batch_session_active().as_deref() == Ok("1");
     for line in raw.lines().filter(|s| {
         [
             "CGROUP_FREEZER_SUMMARY",
+            "RESTORE_INITIAL_RENAME verified=true",
             "CGROUP_FREEZE_START_OK",
             "CGROUP_FREEZE_START_DONE ok=false",
             "CGROUP_FREEZE_STOP_DONE ok=false",
@@ -1009,13 +1149,40 @@ fn freezer_log(raw: &str, stage: &str) {
         .iter()
         .any(|prefix| s.starts_with(prefix))
     }) {
+        // The full line includes a token and is redacted. Keep a separate
+        // allowlisted reason so a failed admission can be diagnosed safely.
+        if line.starts_with("CGROUP_FREEZE_START_DONE ok=false") {
+            let reason = match member(line, "reason") {
+                Some(v @ ("pending_primary_recovery" | "audio_playback_guard" | "no_cgroup_root"
+                    | "identity_unconfirmed" | "preflight_unconfirmed" | "native_freeze_uncertain"
+                    | "rollback_pending" | "idle_scope_unconfirmed" | "backup_scope_unconfirmed"
+                    | "partial_package_freeze" | "state_write_failed" | "rescan")) => v,
+                Some("no_alive_pid") => "no_alive_pid",
+                _ => "unknown",
+            };
+            if reason != "no_alive_pid" { let _ = log(level, &format!("GUARD_ADMISSION_FAILED reason={reason}")); }
+        }
+        if stage == "backup_app_scope" && line.starts_with("CGROUP_FREEZE_SCOPE command=SCOPE_BEGIN ") {
+            let layer = match line.split_ascii_whitespace().last() {
+                Some("reply=CGFREEZER_SCOPE_result=PARENT") => "uid_parent",
+                Some("reply=CGFREEZER_SCOPE_result=LEAF") => "pid_only",
+                _ => "unknown",
+            };
+            let policy = line.split_ascii_whitespace().find_map(|part| match part {
+                "policy=exclusive-backup" => Some("exclusive-backup"),
+                "policy=opaque" => Some("opaque"),
+                "policy=leaf" => Some("leaf"),
+                _ => None,
+            }).unwrap_or("unknown");
+            let _ = log(level, &format!("BACKUP_FREEZE_COVERAGE layer={layer} policy={policy}"));
+        }
         if persistent && line.starts_with("CGROUP_FREEZE_NATIVE_HELPER_SCAN") {
-            let _ = log(&line.replace(
+            let _ = log(level, &line.replace(
                 " daemonPersistent=false",
                 " daemonSessionPersistent=true daemonPersistentSource=batch-session",
             ));
         } else {
-            let _ = log(line);
+            let _ = log(level, line);
         }
     }
     if !matches!(stage, "backup_app_scope" | "restore_app_scope") {
@@ -1047,11 +1214,11 @@ fn verify_freezer(j: &Session, pkg: &str, phase: &str, expect: &str) {
     if !matches!(wchan(j, pkg, phase, expect), Ok(true))
         && expect != "any"
         && !disabled(
-            &std::env::var("SPEEDBACKUP_CGROUP_FREEZER_WCHAN_CORRECTIVE").unwrap_or_default(),
+            crate::session_config::options().opt_speedbackup_cgroup_freezer_wchan_corrective(),
         )
     {
         let limit =
-            std::env::var("SPEEDBACKUP_CGROUP_FREEZER_WCHAN_CORRECTIVE_MAX").unwrap_or_default();
+            crate::session_config::options().opt_speedbackup_cgroup_freezer_wchan_corrective_max().to_owned();
         let _ = corrective(j, pkg, phase, expect, &limit);
     }
 }
@@ -1086,23 +1253,26 @@ fn end_freezer(
     if !confirmed {
         verify_freezer(j, pkg, &format!("before_freeze_stop_{reason}"), "frozen");
     }
-    freezer_transaction::release(
+    guard_lifecycle::phase(log::Level::Info, pkg, "releasing");
+    let result = freezer_transaction::release(
         token,
         &root::current_user(),
         pkg,
         stage == "backup_app_scope",
         |cmd, args| {
             let reply = freezer_call(cmd, args)?;
-            freezer_log(&reply.1, "");
+            freezer_log(crate::sblog::outcome(reply.0 == 0), &reply.1, "");
             Ok(reply)
         },
         |expected| verify_freezer(j, pkg, &format!("after_freeze_stop_{reason}"), expected),
-    )?;
+    );
+    guard_lifecycle::phase(crate::sblog::outcome(result.is_ok()), pkg, if result.is_ok() { "released" } else { "release_unknown" });
+    result?;
     // Leave unconfirmed tokens for the cleanup pass.
     freezer_journal(j, |path| prune(j, path, &BTreeSet::from([token])))
 }
 fn freeze_timeout(default: u32) -> String {
-    std::env::var("SPEEDBACKUP_CGROUP_FREEZER_TIMEOUT_MS")
+    crate::session_config::inputs().text_speedbackup_cgroup_freezer_timeout_ms()
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(default)
@@ -1112,7 +1282,7 @@ fn freeze_timeout(default: u32) -> String {
 pub(super) fn backup_risk(pkg: &str) -> bool {
     guard_policy::hard(pkg, false)
         || guard_policy::listed(
-            &env_value("SPEEDBACKUP_PROCESS_OBSERVER_HIGH_RISK_PACKAGES"),
+            &crate::session_config::current().process_observer_high_risk_packages,
             pkg,
         )
 }
@@ -1135,23 +1305,96 @@ thread_local! {
     static STABLE_APP:std::cell::RefCell<Option<(u32,String,std::time::Instant)>>=const{std::cell::RefCell::new(None)};
 }
 
-pub(super) fn archive_barrier(
-    j: &Session,
-    pkg: &str,
-    entry: &str,
-    retry: bool,
-    frozen: bool,
-) -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+enum EntryWarning {
+    Unconfirmed,
+    PackageHistory,
+    BatchHistory,
+}
+
+fn entry_warning(run: &Path, user: &str, pkg: &str, prepared: bool, failed: bool) -> Option<EntryWarning> {
+    use std::os::unix::fs::MetadataExt;
+    if !prepared {
+        return Some(EntryWarning::Unconfirmed);
+    }
+    if !super::backup::tainted(run, failed) {
+        return None;
+    }
+    // A first-writer run marker survives across apps. Only a private epoch
+    // from backup_uid_scope::note_breach can attribute history to this package.
+    // Neither marker describes the outcome of the current refresh.
+    let leases = run.join(".cgroup_leases");
+    if run.is_absolute() && speedbackup_native_rs::is_valid_pkg_name(pkg)
+        && user.parse::<u32>().is_ok_and(|id| id.to_string() == user)
+        && [run, leases.as_path()].iter().all(|dir| dir.symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o077 == 0))
+        && leases.join(format!("epoch-{user}-{pkg}")).symlink_metadata().is_ok_and(|m|
+            m.is_file() && m.uid() == 0 && m.mode() & 0o077 == 0 && m.nlink() == 1 && m.len() > 0)
+    {
+        return Some(EntryWarning::PackageHistory);
+    }
+    Some(EntryWarning::BatchHistory)
+}
+
+pub(super) fn prepare_backup_entry(j: &Session, pkg: &str, entry: &str, frozen: bool) {
+    let prepared = matches!(prepare_entry(j, pkg, entry, frozen), Ok(true));
+    let run = if j.config.run_tmpdir.is_empty() { j.tmp } else { Path::new(&j.config.run_tmpdir) };
+    let failed = !matches!(crate::session_config::options().opt_guard_lifecycle_verified_failure(), "" | "0");
+    match entry_warning(run, &root::current_user(), pkg, prepared, failed) {
+        Some(EntryWarning::Unconfirmed) => {
+            log::warn!("BACKUP_QUIESCE_UNCONFIRMED pkg={pkg} entry={entry} action=continue_archive");
+        }
+        Some(EntryWarning::PackageHistory) => {
+            log::warn!("BACKUP_GUARD_HISTORY scope=package pkg={pkg} reason=prior_breach action=continue_archive");
+        }
+        Some(EntryWarning::BatchHistory) => {
+            log::warn!("BACKUP_GUARD_HISTORY scope=batch action=continue_archive");
+        }
+        None => {}
+    }
+}
+
+#[test]
+fn backup_warning_does_not_blame_the_next_package() -> Result {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use EntryWarning::*;
+    let run = Scope::child(&std::env::temp_dir(), "guard-history")?;
+    let leases = run.0.join(".cgroup_leases");
+    fs::DirBuilder::new().mode(0o700).create(&leases)?;
+    let epoch = leases.join("epoch-0-com.android.chrome");
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&epoch)?;
+    file.write_all(b"!")?;
+    let qq = |prepared, failed| entry_warning(&run.0, "0", "com.tencent.mobileqq", prepared, failed);
+    assert_eq!(qq(true, false), None);
+    assert_eq!(qq(true, true), Some(BatchHistory));
+    assert_eq!(qq(false, false), Some(Unconfirmed));
+    for name in [".cgroup_freezer_warning", ".cgroup_freezer_tainted", ".cgroup_attempt_failed"] {
+        let marker = run.0.join(name);
+        fs::write(&marker, "fixture")?;
+        assert_eq!(qq(true, false), Some(BatchHistory));
+        assert_eq!(qq(false, false), Some(Unconfirmed));
+        assert_eq!(entry_warning(&run.0, "10", "com.android.chrome", true, false), Some(BatchHistory));
+        let own = if file.metadata()?.uid() == 0 { PackageHistory } else { BatchHistory };
+        assert_eq!(entry_warning(&run.0, "0", "com.android.chrome", true, false), Some(own));
+        assert_eq!(fs::read_to_string(&marker)?, "fixture");
+        fs::remove_file(marker)?;
+    }
+    fs::write(run.0.join(".cgroup_freezer_warning"), "fixture")?;
+    std::os::unix::fs::symlink(&epoch, leases.join("epoch-0-com.tencent.mobileqq"))?;
+    assert_eq!(qq(true, false), Some(BatchHistory));
+    Ok(())
+}
+fn prepare_entry(j: &Session, pkg: &str, entry: &str, frozen: bool) -> Result<bool> {
     if pkg.is_empty() {
         return Ok(true);
     }
     let risk = backup_risk(pkg);
     let wait = barrier_required(
-        &env_value("SPEEDBACKUP_HARD_QUIESCE_STABLE_WAIT"),
+        crate::session_config::options().opt_speedbackup_hard_quiesce_stable_wait(),
         risk,
         entry,
     );
-    if !retry && !wait {
+    if !wait || excluded_target(j, pkg)? || self_package(pkg)? {
         return Ok(true);
     }
     let held = wait && frozen;
@@ -1163,44 +1406,30 @@ pub(super) fn archive_barrier(
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_')),
     )?;
     let id = user.parse::<u32>().map_err(|_| invalid())?;
-    let socket = env_value("SB_ROOT_SOCKET");
-    let verify = env_value("SPEEDBACKUP_FORCE_STOP_VERIFY_TIMEOUT_MS");
+    let socket = j.config.sb_root_socket.clone();
+    let verify = j.config.force_stop_verify_timeout_ms.clone();
     let app = Package {
         client: root::Client { socket: &socket },
         user: &user,
         name: pkg,
         verify: if verify.is_empty() { "700" } else { &verify },
     };
-    let can_stop = (retry || !held)
-        && (env_value("_AUDIO_PLAYBACK_FILE").is_empty()
+    let can_stop = !held
+        && (j.config.audio_playback_file.is_empty()
             || !audio_playback::Playback::default().blocks(pkg)?)
         && startup::ensure_root(j.tmp, false).is_ok();
-    if retry {
-        log(&format!(
-            "TAR_CHANGED_RETRY_QUIESCE pkg={pkg} entry={entry}"
-        ))?;
-        if can_stop {
-            let direct = !disabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_DIRECT_STATUS"));
-            let stopped = app.stop_receipt(direct).is_some();
-            log(&format!("FORCE_STOP_BEST_EFFORT pkg={pkg} label=tar_changed_retry_quiesce accepted={stopped}"))?;
-        }
-    }
     if held {
-        let phase = if retry {
-            "tar_changed_retry"
-        } else {
-            "before_tar"
-        };
+        let phase = "before_tar";
         if refresh_freezer(pkg, entry, phase).is_err() {
             return Ok(false);
         }
     } else if wait && can_stop {
-        let ms = env_value("SPEEDBACKUP_HARD_QUIESCE_STABLE_MS")
+        let ms = crate::session_config::options().opt_speedbackup_hard_quiesce_stable_ms().to_owned()
             .parse::<i64>()
             .ok()
             .filter(|v| *v >= 0)
             .unwrap_or(2500);
-        let ttl = env_value("SPEEDBACKUP_HARD_QUIESCE_STABLE_CACHE_TTL_MS")
+        let ttl = crate::session_config::options().opt_speedbackup_hard_quiesce_stable_cache_ttl_ms().to_owned()
             .parse::<u64>()
             .unwrap_or(600000);
         let recent = STABLE_APP.with(|s| {
@@ -1214,18 +1443,6 @@ pub(super) fn archive_barrier(
             10 => None,
             _ => STABLE_APP.with(|s| s.take()),
         };
-    }
-    if retry {
-        let delay = env_value("SPEEDBACKUP_TAR_CHANGED_RETRY_SLEEP")
-            .parse::<u64>()
-            .unwrap_or(1);
-        let start = std::time::Instant::now();
-        while let Some(left) = std::time::Duration::from_secs(delay).checked_sub(start.elapsed()) {
-            if !startup::running()? {
-                return Ok(false);
-            }
-            std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
-        }
     }
     Ok(true)
 }
@@ -1242,7 +1459,7 @@ fn refresh_freezer(pkg: &str, entry: &str, phase: &str) -> Result {
     check(code == 0)?;
     let skipped = operation_result(&raw, "cgroup-refresh", "skipped").is_ok();
     check(skipped || operation_result(&raw, "cgroup-refresh", "ok").is_ok())?;
-    let _ = log(&format!(
+    let _ = log(log::Level::Info, &format!(
         "CGROUP_FREEZER_APP_REFRESH pkg={pkg} phase={phase} skipped={skipped}"
     ));
     Ok(())
@@ -1255,6 +1472,7 @@ fn freeze_token(
     event: &str,
     mode: &str,
 ) -> Result<Option<String>> {
+    let _scope = crate::sblog::scope(pkg, stage);
     check(
         valid(pkg)
             && pkg
@@ -1277,39 +1495,49 @@ fn freeze_token(
         check(stage == "restore_app_scope" && matches!(mode, "protect-writes" | "respawn-guard"))?;
         params.push(mode);
     }
-    let (rc, raw) = freezer_call("cgroupFreezeStart", &params)?;
-    let result = freezer_transaction::start(rc, &raw, stage == "backup_app_scope");
-    let action = match result {
-        Ok(Start::Skipped) => return Ok(None),
-        Ok(action) => action,
-        Err(e) => {
-            freezer_log(&raw, stage);
+    guard_lifecycle::phase(log::Level::Info, pkg, "preparing");
+    let freeze = || -> Result<Option<String>> {
+        let (rc, raw) = freezer_call("cgroupFreezeStart", &params)?;
+        let result = freezer_transaction::start(rc, &raw, stage == "backup_app_scope");
+        let action = match result {
+            Ok(Start::Skipped) => return Ok(None),
+            Ok(action) => action,
+            Err(e) => {
+                freezer_log(log::Level::Error, &raw, stage);
+                return Err(e);
+            }
+        };
+        let (token, kind) = match action {
+            Start::Active(t) => (t, "active"),
+            Start::Idle(t) => (t, "idle"),
+            Start::Recovery(t) => (t, "recovery"),
+            Start::Skipped => return Ok(None),
+        };
+        // Journal ownership before publishing the token to the launcher.
+        if let Err(e) = freezer_journal(j, |path| {
+            append(j, path, &format!("{token}\t{pkg}\t{label}\t{stage}\n"))
+        }) {
+            rollback_freezer(j, &token, &user, pkg);
             return Err(e);
         }
+        if kind == "recovery" {
+            freezer_log(log::Level::Error, &raw, stage);
+            // A failed start may still own a live lease. Only the exact token
+            // can undo it. Keep its journal row unless the daemon confirms release.
+            rollback_freezer(j, &token, &user, pkg);
+            return Err(invalid());
+        }
+        freezer_log(log::Level::Info, &raw, stage);
+        verify_freezer(j, pkg, &format!("after_freeze_start_{stage}"), "frozen");
+        Ok(Some(token))
     };
-    let (token, kind) = match action {
-        Start::Active(t) => (t, "active"),
-        Start::Idle(t) => (t, "idle"),
-        Start::Recovery(t) => (t, "recovery"),
-        Start::Skipped => return Ok(None),
-    };
-    // Journal ownership before publishing the token to the launcher.
-    if let Err(e) = freezer_journal(j, |path| {
-        append(j, path, &format!("{token}\t{pkg}\t{label}\t{stage}\n"))
-    }) {
-        rollback_freezer(j, &token, &user, pkg);
-        return Err(e);
+    let result = freeze();
+    match &result {
+        Ok(Some(_)) => guard_lifecycle::phase(log::Level::Info, pkg, "guard_active"),
+        Ok(None) => guard_lifecycle::phase(log::Level::Warn, pkg, "fallback"),
+        Err(_) => guard_lifecycle::phase(log::Level::Error, pkg, "fallback"),
     }
-    if kind == "recovery" {
-        freezer_log(&raw, stage);
-        // A failed start may still own a live lease. Only the exact token
-        // can undo it. Keep its journal row unless the daemon confirms release.
-        rollback_freezer(j, &token, &user, pkg);
-        return Err(invalid());
-    }
-    freezer_log(&raw, stage);
-    verify_freezer(j, pkg, &format!("after_freeze_start_{stage}"), "frozen");
-    Ok(Some(token))
+    result
 }
 fn release(j: &Session, key: &str, token: &str, pkg: &str, entry: &str, reason: &str) -> Result {
     if token.is_empty() {
@@ -1361,7 +1589,7 @@ fn release(j: &Session, key: &str, token: &str, pkg: &str, entry: &str, reason: 
             if !skip {
                 let _ = observe_guard(j, pkg, &format!("{reason}_{entry}_after_stop"), true);
             }
-            log(&format!(
+            log(match verdict { "RETAIN" => log::Level::Error, "DEFER" => log::Level::Warn, _ => log::Level::Info }, &format!(
                 "PROCESS_OBSERVER_STOP pkg={pkg} reason={reason} verdict={verdict}"
             ))?;
             match verdict {
@@ -1420,11 +1648,10 @@ fn batch_verified(fields: &[String], requested: usize) -> bool {
         && fields.get(7).is_some_and(|s| s == "true")
 }
 pub(super) fn skip_playing(j: &Session, pkg: &str, label: &str, operation: &str) -> Result {
-    let env = crate::native_ui::env;
     let user = startup::user()?;
     ui_raw("2", &format!("{label}{}", tr("：應用音訊播放中，忽略處理")))?;
     j.accounting.add_audio(&format!("{label} ({pkg})\n"))?;
-    log(&format!(
+    log(log::Level::Info, &format!(
         "APP_AUDIO_SKIP package={pkg} user={user} state=playing operation={operation}"
     ))?;
     let batch = j.tmp.join(BATCH);
@@ -1436,33 +1663,32 @@ pub(super) fn skip_playing(j: &Session, pkg: &str, label: &str, operation: &str)
     {
         return Ok(());
     }
-    let rc = guard_lifecycle::run(&[
-        text(j.tmp)?.into(),
-        env("SB_ROOT_SOCKET"),
-        user,
-        env("_ROOT_DAEMON_PID_FILE"),
-        connection::tool("classes.dex")?,
-        env("_ROOT_DAEMON_START_LOCK"),
-        format!("{}/rootdex.pid", env("_DEX_WATCHDOG_DIR")),
-        "observer".into(),
-        pkg.into(),
-        "0".into(),
-        "0".into(),
-        "0".into(),
-        "-".into(),
-        text(&batch)?.into(),
-        text(&pkgs)?.into(),
-        "-".into(),
-    ]);
+    let cfg = j.config;
+    let rc = guard_lifecycle::release_guard(guard_lifecycle::Release {
+        dir: text(j.tmp)?,
+        socket: &cfg.sb_root_socket,
+        user: &user,
+        pidfile: &cfg.root_daemon_pid_file,
+        dex: &connection::tool("classes.dex")?,
+        start_lock: &cfg.root_daemon_start_lock,
+        watchdog: &format!("{}/rootdex.pid", cfg.dex_watchdog_dir),
+        scope: guard_lifecycle::Scope {
+            mode: "observer", pkg, observer: "0", cgroup: "0", net: "0", paused: "-",
+            batch: text(&batch)?, packages: text(&pkgs)?, marker: "-",
+        },
+    }).unwrap_or_else(|e| {
+        log::error!("guard lifecycle: {e}");
+        74
+    });
     if rc != 0 {
-        log(&format!("APP_AUDIO_RELEASE_DEFERRED package={pkg} rc={rc}"))?;
+        log(log::Level::Warn, &format!("APP_AUDIO_RELEASE_DEFERRED package={pkg} rc={rc}"))?;
     }
     Ok(())
 }
 
 pub(super) fn backup_warning(j: &Session) -> Result {
     use std::os::unix::fs::OpenOptionsExt;
-    let run = env_value("SPEEDBACKUP_RUN_TMPDIR");
+    let run = j.config.run_tmpdir.clone();
     let root = if run.is_empty() {
         j.tmp
     } else {
@@ -1478,15 +1704,15 @@ pub(super) fn backup_warning(j: &Session) -> Result {
     .find(|path| path.symlink_metadata().is_ok_and(|m| m.is_file())) else {
         return Ok(());
     };
-    log(&format!(
+    log(log::Level::Warn, &format!(
         "BACKUP_FREEZER_WARNING marker={} archivePolicy=continue",
         marker.display()
     ))?;
     ui(
-        "2",
+        (log::Level::Warn, "2"),
         "備份時凍結守護曾異常，來源一致性未驗證。封裝及提交結果請見備份摘要。",
     )?;
-    let dir = env_value("SPEED_DEBUG_RUN_DIR");
+    let dir = j.config.speed_debug_run_dir.clone();
     if Path::new(&dir).symlink_metadata().is_ok_and(|m| m.is_dir()) {
         if let (Ok(input), Ok(mut file)) = (
             fs::File::open(marker),
@@ -1499,15 +1725,42 @@ pub(super) fn backup_warning(j: &Session) -> Result {
             let _ = std::io::copy(&mut std::io::Read::take(input, 65536), &mut file);
         }
         if !Path::new(&dir).join("freezer-system-warning.log").exists() {
-            crate::speedscan::crash_diagnostics::run(&[
-                "freezer".into(),
-                dir,
-                String::new(),
-                "warning".into(),
-            ]);
+            if let Err(e) = crate::speedscan::crash_diagnostics::collect_freezer(Path::new(&dir), "", "warning") {
+                log::warn!("FREEZER_DIAGNOSTICS unavailable: {e}");
+            }
         }
     }
     Ok(())
+}
+
+// Speculative launcher only. The host supervises the pinned RootDaemon
+// and its own reaper, even when this short-lived launcher is cancelled.
+// No batch pin, app command or lease until normal admission.
+pub(super) fn prescan_warm(j: &Session) -> Option<crate::speedscan::command_lifecycle::OwnedChild> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let cfg = crate::session_config::current();
+    let opts = crate::session_config::options();
+    let socket = Path::new(startup::guard_socket().ok()?);
+    if cfg.process_observer_batch_active == "1"
+        || opts.opt_cgroup_freezer_batch_session_active() == "1"
+        || opts.opt_speedbackup_root_daemon_prewarm_disable() == "1"
+        || matches!(cfg.cgroup_freezer.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "no" | "disable" | "none")
+        || !matches!(opts.opt_low_battery_mode().trim().to_ascii_lowercase().as_str(),
+                     "" | "0" | "no" | "false" | "off")
+        || socket != j.tmp.join("cg.sock")
+        || Path::new(&cfg.sb_root_socket) != j.tmp.join(".rd.sock")
+        || !matches!(socket.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        || !startup::running().unwrap_or(false)
+    {
+        return None;
+    }
+    let mut child = Command::new("/proc/self/exe");
+    child.arg0("speednative").args(["speedscan", "guard-prewarm"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    crate::speedscan::command_lifecycle::parent_guard(&mut child);
+    crate::speedscan::command_lifecycle::OwnedChild::spawn(&mut child).ok()
 }
 
 pub(super) struct BackupBatch<'a> {
@@ -1516,15 +1769,15 @@ pub(super) struct BackupBatch<'a> {
 }
 impl<'a> BackupBatch<'a> {
     pub(super) fn open(j: &'a Session<'a>) -> Self {
-        let owned = env_value("PROCESS_OBSERVER_BATCH_ACTIVE") != "1";
-        let mode = env_value("SPEEDBACKUP_CGROUP_FREEZER");
+        let owned = crate::session_config::current().process_observer_batch_active != "1";
+        let mode = crate::session_config::current().cgroup_freezer.clone();
         if !disabled(&mode) && mode != "none" && owned {
             let started = std::time::Instant::now();
             let result = j.isolated("backup-prewarm", |job| {
                 let socket = startup::guard_socket()?;
                 startup::ensure_root(j.tmp, false)?;
-                if env_value("CGROUP_FREEZER_CLEANUP_STALE_DONE") != "1" {
-                    let ttl = env_value("SPEEDBACKUP_CGROUP_FREEZER_CLEANUP_TTL_MS")
+                if crate::session_config::options().opt_cgroup_freezer_cleanup_stale_done() != "1" {
+                    let ttl = crate::session_config::options().opt_speedbackup_cgroup_freezer_cleanup_ttl_ms().to_owned()
                         .parse::<u64>()
                         .unwrap_or(0);
                     let status = root::hidden(
@@ -1532,23 +1785,23 @@ impl<'a> BackupBatch<'a> {
                         &["startup-recover", &ttl.to_string()],
                         &job.root.join("cleanup"),
                     );
-                    log(&format!(
+                    log(crate::sblog::optional(matches!(status, Ok(0))), &format!(
                         "CGROUP_FREEZER_CLEANUP_STALE_ONCE rc={} ttlMs={ttl}",
                         status.unwrap_or(125)
                     ))?;
                 }
-                if env_value("_CGROUP_FREEZER_BATCH_SESSION_ACTIVE") != "1" {
+                if crate::session_config::options().opt_cgroup_freezer_batch_session_active() != "1" {
                     daemon(
                         job,
                         "backup-batch",
                         socket,
-                        &env_value("SPEEDBACKUP_CGROUP_FREEZER_CAP_RETRY_MAX"),
+                        &crate::session_config::current().cgroup_freezer_cap_retry_max,
                         true,
                     )?;
                 }
                 Ok(())
             });
-            let _ = log(&format!(
+            let _ = log(crate::sblog::outcome(result.is_ok()), &format!(
                 "BACKUP_PHASE_TIMING phase=freezer-session rc={} elapsedMs={} clock=monotonic",
                 u8::from(result.is_err()),
                 started.elapsed().as_millis()
@@ -1570,7 +1823,7 @@ impl<'a> BackupBatch<'a> {
 impl Drop for BackupBatch<'_> {
     fn drop(&mut self) {
         if self.stop().is_err() {
-            let _ = log("BACKUP_BATCH_RELEASE_FAILED action=recover-journal");
+            let _ = log(log::Level::Error, "BACKUP_BATCH_RELEASE_FAILED action=recover-journal");
         }
     }
 }
@@ -1675,7 +1928,7 @@ fn batch_result(j: &Session, out: &Path, mode: &str, rc: u8) -> Result<bool> {
         return Ok(false);
     }
 
-    log(&format!(
+    log(log::Level::Info, &format!(
         "PROCESS_OBSERVER_BATCH_START scope={mode} started={n}"
     ))?;
     Ok(true)
@@ -1788,12 +2041,12 @@ pub(super) fn observe(j: &Session, restore: bool, input: &str, blacklist: &str) 
     } else {
         "SPEEDBACKUP_PROCESS_OBSERVER_BATCH_GUARD"
     };
-    if disabled(&env_value(flag)) || env_value("PROCESS_OBSERVER_BATCH_ACTIVE") == "1" {
+    if disabled(&env_value(flag)) || j.config.process_observer_batch_active == "1" {
         return Ok(());
     }
     if !restore
         && (input.trim().is_empty()
-            || !enabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_BATCH_FULL_LIST")))
+            || !enabled(crate::session_config::options().opt_speedbackup_process_observer_batch_full_list()))
     {
         return Ok(());
     }
@@ -1802,18 +2055,18 @@ pub(super) fn observe(j: &Session, restore: bool, input: &str, blacklist: &str) 
     })
 }
 fn batch(j: &Session, restore: bool, input: &str, blacklist: &str) -> Result {
-    if disabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_GUARD")) || !capabilities(j, false)? {
+    if disabled(&j.config.process_observer_guard) || !capabilities(j, false)? {
         return Ok(());
     }
     let state = j.tmp.join(BATCH);
     let pkgs = j.tmp.join(PKGS);
     if present(&state) {
-        return log("PROCESS_OBSERVER_BATCH_RETAIN previous tokens still pending");
+        return log(log::Level::Warn, "PROCESS_OBSERVER_BATCH_RETAIN previous tokens still pending");
     }
     let policy = Policy::load()?;
     let mut candidates = vec![];
     let mut selected = false;
-    let roles = Roles::load(j, restore)?;
+    let roles = Roles::load(j, true)?;
     let home = &roles.home;
     let ime = &roles.ime;
     let out = j.root.join("reply");
@@ -1825,7 +2078,7 @@ fn batch(j: &Session, restore: bool, input: &str, blacklist: &str) -> Result {
         }
         if stream {
             ui("3", "正在比對已選應用的守護清單")?;
-            log(&format!(
+            log(log::Level::Info, &format!(
                 "PROGRESS_HINT tag=restore_guard_selection msg={}",
                 tr("正在比對已選應用的守護清單")
             ))?;
@@ -1851,11 +2104,11 @@ fn batch(j: &Session, restore: bool, input: &str, blacklist: &str) -> Result {
         let ime_on = !disabled(&setting("ime-on")?);
         if use_map {
             let filtered = j.root.join("filtered");
-            let termux = env_value("SPEEDBACKUP_TERMUX_NONHOST") == "1"
+            let termux = j.config.termux_nonhost == "1"
                 && crate::speedscan::terminal_host::runtime_paths_safe();
             let (kept, skipped, _, _) =
                 helpers::restore_filter_compare_map(&cmp, &filtered, &home, &ime, termux)?;
-            log(&format!(
+            log(log::Level::Info, &format!(
                 "RESTORE_GUARD_SESSION_FILTER kept={kept} skipped={skipped}"
             ))?;
             if kept == 0 {
@@ -1932,10 +2185,12 @@ fn batch(j: &Session, restore: bool, input: &str, blacklist: &str) -> Result {
         if !valid(pkg) || !valid(label) || self_package(pkg)? {
             continue;
         }
-        if restore && roles.skip(pkg) {
+        // A role observer binds to its own app session only. A batch
+        // monitor would shadow it and miss the active v1 event source.
+        if (restore && roles.skip(pkg)) || (!restore && roles.target(pkg)) {
             continue;
         }
-        let mut action = policy.action(pkg, restore, true, fast, &roles)?;
+        let mut action = policy.action(pkg, restore, true, &roles, &j.config.cgroup_freezer);
         if fast && roles.target(pkg) && action != "cgroup-freeze" {
             action = "monitor".into()
         }
@@ -1963,7 +2218,7 @@ fn batch(j: &Session, restore: bool, input: &str, blacklist: &str) -> Result {
     replace(j, &pkgs, &names)?;
     if restore {
         ui("3", "正在啟用已準備的批量恢復守護")?;
-        log(&format!(
+        log(log::Level::Info, &format!(
             "PROGRESS_HINT tag=restore_guard_start msg={}",
             tr("正在啟用已準備的批量恢復守護")
         ))?;
@@ -1975,7 +2230,7 @@ fn batch(j: &Session, restore: bool, input: &str, blacklist: &str) -> Result {
     )?;
     if !batch_result(j, &out, if restore { "restore" } else { "backup" }, rc)? {
         remove(&pkgs)?;
-        return log("PROCESS_OBSERVER_BATCH_GUARD_SKIP reason=unconfirmed-start");
+        return log(log::Level::Warn, "PROCESS_OBSERVER_BATCH_GUARD_SKIP reason=unconfirmed-start");
     }
     Ok(())
 }
@@ -2082,7 +2337,7 @@ fn diagnostics(j: &Session, reason: &str) -> Result<String> {
         if i == 0 && parts.is_some() {
             snapshot = flat.clone();
         }
-        log(&format!(
+        log(crate::sblog::outcome(rc == 0), &format!(
             "CGROUP_FREEZER_DAEMON_{cmd} reason={reason} rc={rc} out={flat}"
         ))?;
         if !raw.is_empty() && j.debug.is_dir() {
@@ -2103,18 +2358,15 @@ fn diagnostics(j: &Session, reason: &str) -> Result<String> {
             }
         }
     }
-    log(&format!("CGROUP_FREEZER_DAEMON_DIAGNOSTICS_TIMING reason={reason} requests={} sections=4 totalMs={}",if parts.is_some(){1}else{5},start.elapsed().as_millis()))?;
+    log(log::Level::Info, &format!("CGROUP_FREEZER_DAEMON_DIAGNOSTICS_TIMING reason={reason} requests={} sections=4 totalMs={}",if parts.is_some(){1}else{5},start.elapsed().as_millis()))?;
     Ok(snapshot)
 }
 fn freezer_caps(out: &Path) -> Result<bool> {
-    let caps = std::env::var("SPEEDBACKUP_CGROUP_FREEZER_REQUIRED_CAPS")
+    let caps = crate::session_config::inputs().text_speedbackup_cgroup_freezer_required_caps()
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "cgroup-v2-uid-root-fallback".to_owned());
-    Ok(
-        super::super::super::process_helpers::cmd_cgfreezer_caps_ok(&[text(out)?.into(), caps])
-            == 0,
-    )
+    Ok(super::super::super::process_helpers::freezer_caps(out, &caps).unwrap_or(false))
 }
 fn socket_identity(socket: &str) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -2126,7 +2378,7 @@ fn socket_identity(socket: &str) -> Option<(u64, u64)> {
 fn sweep_daemon(socket: &str) -> Result {
     crate::eventwait::stream_wait::sweep_freezer(
         socket,
-        &std::env::var("SPEEDBACKUP_CGROUP_FREEZER_PROCESS_SWEEP_TIMEOUT_MS").unwrap_or_default(),
+        crate::session_config::options().opt_speedbackup_cgroup_freezer_process_sweep_timeout_ms(),
     )
 }
 fn preflight_freezer(j: &Session, socket: &str, force: bool) -> Result {
@@ -2165,10 +2417,10 @@ pub(super) fn restore_prewarm(job: &Session) -> Result {
         job,
         "restore-batch",
         startup::guard_socket()?,
-        &env_value("SPEEDBACKUP_CGROUP_FREEZER_CAP_RETRY_MAX"),
+        &job.config.cgroup_freezer_cap_retry_max,
         true,
     );
-    let _ = log(&format!("RESTORE_FREEZER_PREWARM ok={} elapsedUs={}", result.is_ok(), started.elapsed().as_micros()));
+    let _ = log(crate::sblog::optional(result.is_ok()), &format!("RESTORE_FREEZER_PREWARM ok={} elapsedUs={}", result.is_ok(), started.elapsed().as_micros()));
     result
 }
 fn warm_binding(row: &str, before: Option<(u64, u64)>, after: Option<(u64, u64)>) -> bool {
@@ -2240,11 +2492,11 @@ fn daemon(j: &Session, reason: &str, socket: &str, max: &str, _native: bool) -> 
         check(ensured)?;
         if caps {
             check(
-                crate::unixsock::guard_pin::run(&env_value("SB_ROOT_SOCKET"), text(j.tmp)?) == 0,
+                crate::unixsock::guard_pin::run(&j.config.sb_root_socket, text(j.tmp)?) == 0,
             )?;
-            freezer_log(&optional(&out)?, "");
+            freezer_log(log::Level::Info, &optional(&out)?, "");
             if let Err(e) = diagnostics(j, &format!("batch_begin_{reason}")) {
-                log(&format!("CGROUP_FREEZER_DIAGNOSTICS_ERROR {e}"))?
+                log(log::Level::Warn, &format!("CGROUP_FREEZER_DIAGNOSTICS_ERROR {e}"))?
             }
             return Ok(());
         }
@@ -2304,7 +2556,7 @@ fn evidence(j: &Session, tag: &str, phase: &str, pkg: &str, raw: &str) {
     }
 }
 fn wchan(j: &Session, pkg: &str, phase: &str, expect: &str) -> Result<bool> {
-    if disabled(&std::env::var("SPEEDBACKUP_CGROUP_FREEZER_WCHAN_CONFIRM").unwrap_or_default()) {
+    if disabled(crate::session_config::options().opt_speedbackup_cgroup_freezer_wchan_confirm()) {
         return Ok(true);
     }
     let out = j.root.join("wchan");
@@ -2340,7 +2592,7 @@ fn wchan(j: &Session, pkg: &str, phase: &str, expect: &str) -> Result<bool> {
     };
     evidence(j, "wchan", phase, pkg, &raw);
     let pass = wchan_pass(&raw, expect, rc);
-    log(&format!(
+    log(crate::sblog::optional(pass), &format!(
         "CGROUP_WCHAN_CONFIRM phase={phase} pkg={pkg} expected={expect} rc={rc} ok={pass}"
     ))?;
     Ok(pass)
@@ -2367,13 +2619,13 @@ fn corrective(j: &Session, pkg: &str, phase: &str, expect: &str, max: &str) -> R
     let out = j.root.join("corrective");
     for i in 1..=max {
         let name = format!("{phase}_attempt{i}");
-        log(&format!(
+        log(log::Level::Warn, &format!(
             "CGROUP_WCHAN_CORRECTIVE_BEGIN phase={phase} pkg={pkg} expected={expect} attempt={i}"
         ))?;
         remove(&out)?;
         if freeze {
             if !env_value("CGROUP_FREEZER_APP_TOKEN").is_empty()
-                && env_value("CGROUP_FREEZER_APP_PKG") == pkg
+                && crate::session_config::options().opt_cgroup_freezer_app_pkg() == pkg
             {
                 let _ = refresh_freezer(pkg, "wchan_corrective", &name);
             } else {
@@ -2495,7 +2747,7 @@ fn shutdown(j: &Session, reason: &str, socket: &str) -> Result {
         let flag = |s| std::env::var(s).as_deref() == Ok("1");
         return if flag("_CGROUP_FREEZER_BATCH_SESSION_ACTIVE")
             || flag("SPEEDBACKUP_CGROUP_FREEZER_SWEEP_ON_NO_SOCKET")
-            || std::env::var("_CGROUP_FREEZER_BATCH_SESSION_REASON").is_ok_and(|s| !s.is_empty())
+            || crate::session_config::inputs().text_cgroup_freezer_batch_session_reason().is_ok_and(|s| !s.is_empty())
             || j.tmp.join(".cgroup_integrity_pin").is_file()
             || j.tmp.join(".cgfreezer_stop_pending").is_file()
         {
@@ -2541,7 +2793,7 @@ fn shutdown(j: &Session, reason: &str, socket: &str) -> Result {
     let live = current.is_some();
     let receipt = exit_verified(&raw);
     let confirmed = rc == 0 && gone && !live && stopped.is_some() && stopped == status && receipt;
-    let _=log(&format!("CGROUP_FREEZER_DAEMON_FINAL_STOP reason={reason} rc={rc} pid={wait} confirmed={confirmed} snapshot={used} gone={gone} live={live} receipt={receipt} stopped={stopped:?} status={status:?}"));
+    let _=log(crate::sblog::outcome(confirmed), &format!("CGROUP_FREEZER_DAEMON_FINAL_STOP reason={reason} rc={rc} pid={wait} confirmed={confirmed} snapshot={used} gone={gone} live={live} receipt={receipt} stopped={stopped:?} status={status:?}"));
     if !confirmed || setting("after-sweep")? == "1" {
         sweep_daemon(socket)?;
         if socket_identity(socket) == Some(original) {
@@ -2608,6 +2860,40 @@ fn foreground<'a>(body: &'a str, user: &str, pkg: &str) -> Option<Foreground<'a>
         alive,
         pids,
     })
+}
+fn barrier_quiet(body: &str, user: &str, pkg: &str) -> bool {
+    foreground(body, user, pkg).is_some_and(|v| !v.active && !v.top && !v.alive && v.pids.is_empty())
+}
+
+#[test]
+fn exit_recheck_requires_a_complete_quiet_foreground_snapshot() {
+    let row = "PROCESS_OBSERVER_FOREGROUND user=0 package=test.pkg active=false topTarget=false alive=false aliveCount=0 alivePids=";
+    assert!(barrier_quiet(row, "0", "test.pkg"));
+    for bad in [
+        row.replace("user=0", "user=10"),
+        row.replace("test.pkg", "test.pkg2"),
+        row.replace("active=false", "active=true"),
+        row.replace("topTarget=false", "topTarget=true"),
+        row.replace("topTarget=false", ""),
+        format!("{row}31"),
+        row.replace("alive=false aliveCount=0 alivePids=", "alive=true aliveCount=1 alivePids=31"),
+    ] {
+        assert!(!barrier_quiet(&bad, "0", "test.pkg"));
+    }
+}
+
+fn rebound_in_background(body: &str, user: &str, pkg: &str) -> bool {
+    // Dex sets active = topTarget || alive, including a background IME.
+    foreground(body, user, pkg).is_some_and(|v| v.active && v.alive && !v.top)
+}
+#[test]
+fn rebound_requires_verified_live_background() {
+    let s = "PROCESS_OBSERVER_FOREGROUND user=0 package=test.pkg active=true topTarget=false alive=true aliveCount=1 alivePids=123";
+    assert!(rebound_in_background(s, "0", "test.pkg"));
+    for bad in [s.replace("topTarget=false", "topTarget=true"), s.replace("Count=1", "Count=0"),
+        s.replace("active=true", "active=false"), s.replace("user=0", "user=10")] {
+        assert!(!rebound_in_background(&bad, "0", "test.pkg"));
+    }
 }
 #[test]
 fn observer_requires_complete_identity_and_pid_count() {
@@ -2698,8 +2984,8 @@ pub(super) fn observer_record(
 }
 pub(super) fn archive_processes(j: &Session, pkg: &str) -> Result<(String, u8)> {
     let user = root::current_user();
-    let socket = crate::native_ui::env("SB_ROOT_SOCKET");
-    if !disabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_DIRECT_STATUS")) {
+    let socket = j.config.sb_root_socket.clone();
+    if !disabled(&j.config.process_observer_direct_status) {
         if let Some(raw) = observer_record(
             &root::Client { socket: &socket },
             &user,
@@ -2739,9 +3025,9 @@ pub(super) fn archive_processes(j: &Session, pkg: &str) -> Result<(String, u8)> 
 }
 fn observe_guard(j: &Session, pkg: &str, stage: &str, top: bool) -> Result<String> {
     check(!disabled(
-        &std::env::var("SPEEDBACKUP_PROCESS_OBSERVER_DIRECT_STATUS").unwrap_or_default(),
+        &crate::session_config::current().process_observer_direct_status.clone(),
     ))?;
-    let socket = std::env::var("SB_ROOT_SOCKET").map_err(|_| invalid())?;
+    let socket = crate::session_config::inputs().text_sb_root_socket().map_err(|_| invalid())?;
     let client = root::Client { socket: &socket };
     let user = root::current_user();
     if top {
@@ -2754,9 +3040,112 @@ fn observe_guard(j: &Session, pkg: &str, stage: &str, top: bool) -> Result<Strin
         .to_owned())
 }
 
+fn stop_scanned(scan: i32, stop: impl FnOnce() -> Result) -> Result<bool> {
+    match scan {
+        0 => Ok(false),
+        124 => stop().map(|()| true),
+        _ => Err(invalid()),
+    }
+}
+#[test]
+fn payload_stop_requires_live_and_verified_receipt() {
+    for rc in [0, 1, 2, 74, 124] {
+        let mut calls = 0;
+        let outcome = stop_scanned(rc, || { calls += 1; Ok(()) });
+        assert_eq!(calls, i32::from(rc == 124));
+        assert_eq!(outcome.ok(), match rc { 0 => Some(false), 124 => Some(true), _ => None });
+    }
+    assert!(stop_scanned(124, || Err(invalid())).is_err());
+}
+
+enum StopBoundary {
+    PayloadEnd,
+    LegacyImeRetry,
+}
 enum StopReceipt {
     Gone,
     Accepted,
+}
+
+// A package can be stopped again only on the first payload, after two
+// proven live-before-mutation receipts. Never restart a write or a clear.
+fn prepare_respawn(
+    mut route: impl FnMut(&str, &str) -> Result<String>,
+    live: impl FnOnce() -> Result<bool>,
+    stop: impl FnOnce() -> Option<StopReceipt>,
+    confirm: impl FnOnce(StopReceipt) -> bool,
+    gone: impl FnOnce() -> bool,
+) -> Result {
+    let first = route("begin", "-")?;
+    let mut lines = first.lines();
+    let stamp = lines.next().and_then(|s| s.strip_prefix("V1 ")).ok_or_else(invalid)?;
+    check(!stamp.is_empty() && lines.next() == Some("SAFE"))?;
+    if live()? {
+        let receipt = stop().ok_or_else(invalid)?;
+        if matches!(receipt, StopReceipt::Accepted) {
+            check(route("accepted", stamp)? == format!("RECHECK {stamp}"))?;
+        }
+        check(confirm(receipt))?;
+    }
+    let last = route("finish", stamp)?;
+    let mut lines = last.lines();
+    check(lines.next() == first.lines().next() && lines.next() == Some("SAFE") && gone())?;
+    Ok(())
+}
+
+#[test]
+fn initial_respawn_is_not_a_write_receipt() {
+    use std::cell::RefCell;
+    let run = |case: &str| {
+        let calls = RefCell::new(Vec::new());
+        let note = |s: &str| calls.borrow_mut().push(s.to_owned());
+        let result = prepare_respawn(|stage, stamp| {
+            note(stage);
+            assert_eq!(stamp, if stage == "begin" { "-" } else { "17:10111:1:exclusive" });
+            Ok(match (stage, case) {
+                ("begin", "v2") => "SKIP",
+                ("begin", "hard") => "HARD",
+                ("begin", "noop") => "NOOP",
+                ("begin", "unsafe") => "V1 17:10111:1:exclusive\nHARD",
+                ("accepted", "lost") => "RECHECK 18:10111:1:exclusive",
+                ("accepted", _) => "RECHECK 17:10111:1:exclusive",
+                ("finish", "replaced") => "V1 18:10111:1:exclusive\nSAFE",
+                ("finish", "missing") => "V1 17:10111:1:exclusive\nNOOP",
+                _ => "V1 17:10111:1:exclusive\nSAFE\naudit",
+            }.into())
+        }, || Ok(case != "departed"), || {
+            note("stop");
+            match case {
+                "denied" => None,
+                "gone" => Some(StopReceipt::Gone),
+                _ => Some(StopReceipt::Accepted),
+            }
+        }, |_| { note("confirm"); case != "unconfirmed" },
+        || { note("gone"); case != "restarted" });
+        (result.ok(), calls.into_inner().join(" "))
+    };
+    assert_eq!(run("v2"), (None, "begin".into()));
+    for case in ["hard", "noop", "unsafe"] {
+        assert_eq!(run(case), (None, "begin".into()));
+    }
+    assert_eq!(run("departed"), (Some(()), "begin finish gone".into()));
+    assert_eq!(run("denied"), (None, "begin stop".into()));
+    assert_eq!(run("lost"), (None, "begin stop accepted".into()));
+    assert_eq!(run("unconfirmed"), (None, "begin stop accepted confirm".into()));
+    assert_eq!(run("gone"), (Some(()), "begin stop confirm finish gone".into()));
+    assert_eq!(run("accepted"), (Some(()), "begin stop accepted confirm finish gone".into()));
+    for case in ["replaced", "missing", "restarted"] {
+        assert_eq!(run(case).0, None);
+    }
+}
+
+impl StopReceipt {
+    fn confirm(self, local: impl FnOnce() -> bool, full: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Gone => local(),
+            Self::Accepted => full(),
+        }
+    }
 }
 struct Package<'a> {
     client: root::Client<'a>,
@@ -2777,7 +3166,7 @@ impl Package<'_> {
     fn live(&self) -> Option<(bool, bool)> {
         let data = self.request("processObserverForeground", &[])?;
         let status = foreground(&data, self.user, self.name)?;
-        Some((status.active, status.alive))
+        Some((status.active || status.top, status.alive))
     }
     fn barrier(&self, stage: &str, debug: &Path, deep: bool, delay: u64) -> Option<String> {
         let probe = |suffix: &str| {
@@ -2822,7 +3211,25 @@ impl Package<'_> {
                 }
             }
             if status.top {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
+                let duration = std::time::Duration::from_millis(delay);
+                let started = std::time::Instant::now();
+                // At most one early Binder recheck. An exit event cannot prove
+                // absence of a replacement PID, nor that the task left TOP.
+                if !duration.is_zero() && !status.pids.is_empty()
+                    && started.checked_add(duration).is_some_and(|deadline| {
+                        crate::procwait::wait_exit_hint(status.pids, deadline)
+                    })
+                {
+                    if let Some(row) = probe("after_wait") {
+                        if barrier_quiet(&row, self.user, self.name) {
+                            return Some(row);
+                        }
+                    }
+                }
+                let remaining = duration.saturating_sub(started.elapsed());
+                if !remaining.is_zero() {
+                    std::thread::sleep(remaining);
+                }
                 return probe("after_wait");
             }
         }
@@ -2830,7 +3237,10 @@ impl Package<'_> {
     }
     fn verified_stop(&self, data: &str) -> bool {
         matching(data, "FORCE_STOP_VERIFY", self.user, self.name).is_some_and(|s| {
-            member(s, "ok") == Some("true") && member(s, "aliveAfter") == Some("false")
+            member(s, "ok") == Some("true")
+                && member(s, "forceStopOk") == Some("true")
+                && member(s, "aliveAfter") == Some("false")
+                && member(s, "topTargetAfter") == Some("false")
         })
     }
     fn stop_receipt(&self, verify: bool) -> Option<StopReceipt> {
@@ -2849,8 +3259,81 @@ impl Package<'_> {
         .ok()?;
         (result[8] == self.user && result[9] == self.name).then_some(StopReceipt::Accepted)
     }
-    fn force_stop(&self) -> bool {
-        self.stop_receipt(true).is_some()
+    fn force_stop(&self) -> Option<StopReceipt> {
+        self.stop_receipt(true)
+    }
+    fn prepare_v1_respawn(&self, job: &Session, token: &str) -> Result {
+        let id = self.user.parse::<u32>().map_err(|_| invalid())?;
+        let scan = || crate::procwait::wait_scan_into("pkg", self.name, 0, 0, id, false, &mut io::sink());
+        let current = || check(root::current_user() == self.user && startup::user()? == self.user
+            && restore_token(&optional(&job.tmp.join(CG))?, self.name)?.as_deref() == Some(token));
+        {
+            let route = |stage: &str, stamp: &str| {
+                current()?;
+                let reply = crate::cgfreezer::coordinator::call(self.client.socket, "prepareV1Respawn",
+                    &[self.user.into(), self.name.into(), token.into(), stage.into(), stamp.into()])?;
+                let result = reply.lines().next().unwrap_or_default().split_whitespace().next().unwrap_or("-");
+                log(log::Level::Info, &format!("RESTORE_V1_PREPARE package={} stage={stage} outcome={result}", self.name))?;
+                for line in reply.lines().filter(|l| l.starts_with("PROCESS_OBSERVER_")
+                    || l.starts_with("CGROUP_FREEZE_PRIMARY_")) {
+                    log(log::Level::Info, line)?;
+                }
+                current()?;
+                Ok(reply)
+            };
+            prepare_respawn(route, || {
+                let roles = Roles::load(job, true)?;
+                check(!roles.target(self.name) && !roles.guarded(self.name)
+                    && !self_package(self.name)? && (job.config.audio_playback_file.is_empty()
+                        || !audio_playback::Playback::default().blocks(self.name)?))?;
+                current()?;
+                stop_scanned(scan(), || Ok(()))
+            }, || self.stop_receipt(false), |r| self.confirm_stop(id, r), || self.gone(id, 0, 0))?;
+        }
+        current()
+    }
+    fn local_absent(&self, user: u32) -> bool {
+        crate::procwait::wait_scan_into("pkg", self.name, 0, 0, user, true, &mut std::io::sink()) == 0
+    }
+    // No delay or Binder stop on the common empty path. Only an explicit
+    // live scan is permission to attempt the existing event-driven stop.
+    fn stop_if_live(&self, id: u32, job: &Session, token: &str, boundary: StopBoundary) -> Result<bool> {
+        let scan = crate::procwait::wait_scan_into("pkg", self.name, 0, 0, id, false, &mut io::sink());
+        stop_scanned(scan, || {
+            check(job.config.audio_playback_file.is_empty()
+                || !audio_playback::Playback::default().blocks(self.name)?)?;
+            let current = || check(root::current_user() == self.user
+                && restore_token(&optional(&job.tmp.join(CG))?, self.name)?.as_deref() == Some(token));
+            current()?;
+            let receipt = self.force_stop().ok_or_else(invalid)?;
+            let retire = matches!(boundary, StopBoundary::PayloadEnd)
+                && matches!(receipt, StopReceipt::Accepted);
+            if retire {
+                // A new opaque v1 leaf can arrive after pre-clear retirement.
+                // The Binder wait may have outlived this owner. Never adopt a
+                // replacement token, or treat a retired leaf as proof of exit.
+                current()?;
+                self.retire_opaque_stop(token)?;
+            }
+            check(self.confirm_stop(id, receipt))?;
+            if retire { current()?; }
+            Ok(())
+        })
+    }
+    fn retire_opaque_stop(&self, token: &str) -> Result {
+        let retired = crate::cgfreezer::coordinator::call(self.client.socket, "retireOpaqueStop",
+            &[self.user.to_owned(), self.name.to_owned(), token.to_owned()])?;
+        let n = retired.parse::<usize>().map_err(|_| invalid())?;
+        if n > 0 {
+            log(log::Level::Info, &format!("RESTORE_V1_FATAL_RETIRE package={} opaque=true count={n}", self.name))?;
+        }
+        Ok(())
+    }
+    fn confirm_stop(&self, user: u32, receipt: StopReceipt) -> bool {
+        receipt.confirm(|| self.local_absent(user), || self.gone(user, 50, 450))
+    }
+    fn stop_for_prepare(&self, user: u32) -> bool {
+        self.force_stop().is_some_and(|receipt| self.confirm_stop(user, receipt))
     }
     fn gone(&self, user: u32, ms: i64, slack: i64) -> bool {
         crate::procwait::wait_scan_gone("pkg", self.name, ms.saturating_add(slack), ms, user) == 0
@@ -2864,8 +3347,17 @@ impl Package<'_> {
             return 10;
         }
         for slack in [1200, 800] {
-            self.force_stop();
-            if self.gone(user, ms, slack) {
+            // A configured hard-quiesce window protects mutable data even
+            // after a verified stop. Reject immediate respawn on its first scan.
+            let quiet = self.force_stop().is_some_and(|receipt| {
+                receipt.confirm(
+                    || crate::procwait::wait_scan_gone_with_admission(
+                        "pkg", self.name, ms.saturating_add(slack), ms, user, true,
+                    ) == 0,
+                    || self.gone(user, ms, slack),
+                )
+            });
+            if quiet {
                 return 0;
             }
             if !self.live().is_some_and(|(_, alive)| alive) {
@@ -2950,19 +3442,19 @@ pub(super) fn restore_pool_allowed(j: &Session, pkg: &str) -> Result<bool> {
     if roles.target(pkg) || guard_policy::home_or_ime(pkg) {
         return Ok(false);
     }
-    let flags = guard_policy::classify(&[
-        pkg.into(),
-        "1".into(),
-        roles.home,
-        roles.ime,
-        env_value("SPEEDBACKUP_CGROUP_FAST_SETTLE_DEFAULT_HOME"),
-        env_value("SPEEDBACKUP_CGROUP_FAST_SETTLE_DEFAULT_IME"),
-        env_value("SPEEDBACKUP_CGROUP_FAST_SETTLE_PACKAGES"),
-        env_value("SPEEDBACKUP_PROCESS_OBSERVER_HIGH_RISK_PACKAGES"),
-        env_value("SPEEDBACKUP_CGROUP_FREEZER"),
-        env_value("SPEEDBACKUP_UID_NETBLOCK"),
-        env_value("SPEEDBACKUP_UID_NETBLOCK_POLICY"),
-    ])
+    let flags = guard_policy::classify_request(guard_policy::PolicyInput {
+        pkg,
+        restore: "1",
+        home: &roles.home,
+        ime: &roles.ime,
+        use_home: &j.config.cgroup_fast_settle_default_home,
+        use_ime: &j.config.cgroup_fast_settle_default_ime,
+        extra_fast: &j.config.cgroup_fast_settle_packages,
+        extra_risk: &j.config.process_observer_high_risk_packages,
+        freeze: &j.config.cgroup_freezer,
+        net: &j.config.uid_netblock,
+        net_policy: &j.config.uid_netblock_policy,
+    })
     .ok_or_else(invalid)?;
     Ok(!flags
         .split_ascii_whitespace()
@@ -3162,20 +3654,21 @@ impl<'a> RestoreGuard<'a> {
         check(restore_token(&optional(&j.tmp.join(CG))?, pkg)?.is_none())?;
         let roles = Roles::load(j, true)?;
         let flags = owner.policy(
-            &env_value("SPEEDBACKUP_CGROUP_FREEZER"),
-            &env_value("SPEEDBACKUP_UID_NETBLOCK_POLICY"),
+            &crate::session_config::current().cgroup_freezer,
+            &crate::session_config::current().uid_netblock_policy,
         )?;
         let has = |flag| flags.split_ascii_whitespace().any(|v| v == flag);
         let protected = guard_policy::frozen_writer(pkg, &roles.home, &roles.ime);
-        let post = env_value("SPEEDBACKUP_RESTORE_POST_STATE_GUARD");
+        let post = crate::session_config::options().opt_speedbackup_restore_post_state_guard().to_owned();
         let defer = !protected
             && !roles.guarded(pkg)
             && !disabled(&post)
             && post != "none"
-            && (has("risk") || has("fast"));
+            && !has("excluded") && !self_package(pkg)?
+            && (has("global") || has("scope") || has("risk") || has("fast"));
         let user = startup::user()?;
         check(user == root::current_user())?;
-        let direct = !disabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_DIRECT_STATUS"));
+        let direct = !disabled(&crate::session_config::current().process_observer_direct_status);
         // A newly registered sync provider can start after the first empty
         // process snapshot. Stop it before the destructive clear, never retry
         // a clear whose post-mutation receipt is uncertain.
@@ -3185,87 +3678,129 @@ impl<'a> RestoreGuard<'a> {
             && !guard_policy::home_or_ime(pkg)
             && !guard_policy::never(pkg)
             && !self_package(pkg)?
-            && !disabled(&env_value("SPEEDBACKUP_RESTORE_LIVE_GUARD"));
+            && !disabled(&crate::session_config::current().restore_live_guard);
         let mut profile = ProviderProfile::Ordinary;
         if probe_provider {
             startup::ensure_root(j.tmp, false)?;
-            let socket = env_value("SB_ROOT_SOCKET");
+            let socket = crate::session_config::current().sb_root_socket.clone();
             profile = owner.app(&socket, &user, "").provider_profile();
             // An older daemon cannot attest provider metadata. Require a
             // stable exit without granting new freezer or disable privileges.
             if profile == ProviderProfile::Unknown {
-                let _ = log(&format!(
+                let _ = log(log::Level::Warn, &format!(
                     "RESTORE_PROVIDER_UNKNOWN pkg={pkg} user={user} action=verify_exit"
                 ));
             }
-            owner.provider_respawn = profile == ProviderProfile::Guard
-                || profile.guarded_unknown(has("global") || has("scope"));
         }
         let provider_race = profile.needs_quiet_exit(previous);
-        let trimmed = direct
+        let scoped = profile.freeze_requested(has("global") || has("scope"), has("escalate"), previous)
+            && !protected && !has("excluded") && !self_package(pkg)?;
+        // A role is excluded from ordinary guards but cannot enter the
+        // destructive writer without its own protected restore token.
+        let writer = protected && guard_policy::restore_writer(
+            pkg, &roles.home, &roles.ime, &j.config.cgroup_freezer,
+        ) && !self_package(pkg)?;
+        let trimmed = !protected && !scoped && direct
             && !provider_race
             && !self_package(pkg)?
             && !has("protected")
             && owner.batch()?.is_some()
             && startup::ensure_root(j.tmp, false).is_ok()
-            && quiesce(&[
-                env_value("SB_ROOT_SOCKET"),
-                user.clone(),
-                pkg.into(),
-                "0".into(),
-                "trim".into(),
-                text(j.debug)?.into(),
-                env_value("SPEEDBACKUP_RESTORE_LOW_RISK_GUARD_TRIM"),
-                "restore_app_scope".into(),
-                "1".into(),
-                u8::from(previous).to_string(),
-                confirmed.into(),
-                visible.into(),
-            ]) == 0;
+            && guard_policy::can_trim(
+                crate::session_config::options().opt_speedbackup_restore_low_risk_guard_trim(),
+                previous, confirmed, visible,
+            )
+            && trim_idle(&crate::session_config::current().sb_root_socket, &user, pkg, j.debug) == Ok(true);
         if trimmed {
-            log(&format!("RESTORE_LOW_RISK_GUARD_TRIM_APPLY pkg={pkg}"))?;
+            log(log::Level::Info, &format!("RESTORE_LOW_RISK_GUARD_TRIM_APPLY pkg={pkg}"))?;
         } else {
-            let quiet_ime = protected && legacy_ime(pkg, &roles.home, &roles.ime);
-            if quiet_ime {
-                check(
-                    (has("global") || has("scope"))
-                        && !disabled(&env_value("SPEEDBACKUP_RESTORE_LIVE_GUARD"))
-                        && !disabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_GUARD")),
-                )?;
-                let socket = env_value("SB_ROOT_SOCKET");
-                let app = owner.app(&socket, &user, "1200");
-                // ENOSYS kernels may only admit an idle scope. Stop first,
-                // then arm it immediately, before waiting for stable absence.
-                check(app.force_stop())?;
-            }
-            let scoped = has("global") || has("scope");
-            if profile.guarded_unknown(scoped) {
-                // A frozen process may not consume SIGKILL until thawed on v1.
-                // Stop before arming the respawn scope, then verify absence
-                // under the acquired lease. Never grant trim or disable here.
-                let socket = env_value("SB_ROOT_SOCKET");
-                let app = owner.app(&socket, &user, "1200");
-                if app.live() != Some((false, false)) {
-                    check(app.force_stop())?;
+            if scoped || writer {
+                // A frozen process may retain its old DB handles. Require a
+                // confirmed stop before issuing any restore freezer request.
+                check(j.config.audio_playback_file.is_empty()
+                    || !audio_playback::Playback::default().blocks(pkg)?)?;
+                startup::ensure_root(j.tmp, false)?;
+                let socket = crate::session_config::current().sb_root_socket.clone();
+                let app = owner.app(&socket, &user, &j.config.force_stop_verify_timeout_ms);
+                let id = user.parse().map_err(io::Error::other)?;
+                let selected = ime_before_stop(j, pkg).and_then(|(active, id)| active.then_some(id));
+                let stopped = app.stop_for_prepare(id);
+                // The IME service can have a queued bind even after Android
+                // switches DEFAULT_INPUT_METHOD and the first receipt is clean.
+                // Re-snapshot only that service, before acquiring any lease.
+                let mut provisional = None;
+                let switched = if (stopped || selected.is_some()) && writer && pkg == roles.ime
+                    && pinned_ime(j.tmp, &user)?.as_deref() == Some(pkg)
+                {
+                    let observation = match &selected {
+                        Some(saved) => crate::android_settings::stopped_ime(&socket, &user, saved),
+                        None => crate::android_settings::default_ime(&socket, &user),
+                    };
+                    if stopped {
+                        let current = observation.map_err(|_| invalid())?;
+                        let changed = current.split_once('/').is_some_and(|v| v.0 != pkg);
+                        if selected.is_some() { record_ime_stop(j, Some(current)); }
+                        changed
+                    } else {
+                        provisional = observation.ok().filter(|v| Some(v) != selected.as_ref());
+                        false
+                    }
+                } else { false };
+                if !stopped || switched {
+                    check(writer && roles.target(pkg) && root::current_user() == user)?;
+                    let status = app.request("processObserverForeground", &[]).ok_or_else(invalid)?;
+                    let scan = crate::procwait::wait_scan_into("pkg", pkg, 0, 0, id, false, &mut io::sink());
+                    if stopped && scan == 0 && foreground(&status, &user, pkg)
+                        .is_some_and(|v| !v.active && !v.alive && !v.top)
+                    {
+                        // No rebound. Do not send another Binder stop.
+                    } else {
+                        let latest = if rebound_in_background(&status, &user, pkg) { status }
+                            else { app.request("processObserverForeground", &[]).ok_or_else(invalid)? };
+                        check(scan == 124 && rebound_in_background(&latest, &user, pkg)
+                        && (j.config.audio_playback_file.is_empty()
+                            || !audio_playback::Playback::default().blocks(pkg)?)
+                        && restore_token(&optional(&j.tmp.join(CG))?, pkg)?.is_none())?;
+                        log(log::Level::Info, &format!("RESTORE_ROLE_REBOUND pkg={pkg} action=verify_stop"))?;
+                        let rebound = ime_before_stop(j, pkg);
+                        check(app.stop_for_prepare(id))?;
+                        match (rebound, provisional) {
+                            (Some((true, _)), _) => record_ime_stop(j, None),
+                            (Some((false, before)), Some(first)) if before == first => {
+                                let after = crate::android_settings::default_ime(&socket, &user).ok();
+                                if let Some(s) = j.restore_docs.ime_selection.borrow_mut().as_mut() {
+                                    s.confirm_rebound(&first, &before, after);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-            }
-            if profile.freeze_requested(scoped, has("escalate"), previous) {
-                if let Err(e) = owner.freeze(false, has("fast")) {
-                    log(&format!(
+                if writer {
+                    let quiet_only = legacy_role(pkg, &roles.home, &roles.ime);
+                    let admission = owner.freeze_mode(!quiet_only).and_then(|_| check(owner.frozen()));
+                    if let Err(e) = admission {
+                        log(log::Level::Error, &format!(
+                            "RESTORE_WRITER_GUARD_FAILED pkg={pkg} quietOnly={quiet_only} kind={:?}", e.kind()
+                        ))?;
+                        return Err(e);
+                    }
+                } else if let Err(e) = owner.freeze() {
+                    log(log::Level::Error, &format!(
                         "RESTORE_FREEZE_UNAVAILABLE pkg={pkg} kind={:?}",
                         e.kind()
                     ))?;
                     check(restore_token(&optional(&j.tmp.join(CG))?, pkg)?.is_none())?;
-                    let _ = ui_raw("2", &format!("{pkg} · {}", tr("凍結守衛不可用，尚未確認資料靜止")));
+                    let _ = ui_raw((log::Level::Warn, "2"), &format!("{pkg} · {}", tr("凍結守衛不可用，尚未確認資料靜止")));
                 }
-                if profile == ProviderProfile::Unknown && !owner.frozen() {
-                    let _ = log(&format!("RESTORE_PROVIDER_UNSAFE pkg={pkg} reason=unknown_without_lease action=retry"));
+                if profile.guarded_unknown(scoped) && !owner.frozen() {
+                    let _ = log(log::Level::Error, &format!("RESTORE_PROVIDER_UNSAFE pkg={pkg} reason=unknown_without_lease action=retry"));
                     return Err(io::Error::other("無法確認內容提供者狀態及凍結保護，請重試還原"));
                 }
             }
             let watch = || -> Result<bool> {
                 if let Err(e) = owner.watch(has("net")) {
-                    log(&format!(
+                    log(log::Level::Error, &format!(
                         "RESTORE_OBSERVER_UNAVAILABLE pkg={pkg} kind={:?}",
                         e.kind()
                     ))?;
@@ -3273,27 +3808,18 @@ impl<'a> RestoreGuard<'a> {
                 }
                 Ok(true)
             };
-            if quiet_ime {
-                check(owner.frozen())?;
-                let socket = env_value("SB_ROOT_SOCKET");
-                let app = owner.app(&socket, &user, "1200");
-                let id = user.parse().map_err(io::Error::other)?;
-                let rebound = app.live() != Some((false, false));
-                let gone = (!rebound || app.force_stop()) && app.gone(id, 100, 1100);
-                log(&format!("RESTORE_LEGACY_IME pkg={pkg} pidfd=ENOSYS forceStop=true gone={gone} guarded=true rebound={rebound} packageDisabled=false"))?;
-                check(gone)?;
-            } else if provider_race {
+            if provider_race {
                 // A respawn guard is not a frozen-write lease. Require actual
                 // process exit and still perform the normal clear admission.
-                let socket = env_value("SB_ROOT_SOCKET");
-                let timeout = env_value("SPEEDBACKUP_FORCE_STOP_VERIFY_TIMEOUT_MS");
+                let socket = crate::session_config::current().sb_root_socket.clone();
+                let timeout = crate::session_config::current().force_stop_verify_timeout_ms.clone();
                 let app = owner.app(&socket, &user, &timeout);
                 let id = user.parse::<u32>().map_err(io::Error::other)?;
                 let watching = watch()?;
                 let eligible = watching
                     && profile == ProviderProfile::Guard
-                    && !disabled(&env_value("SPEEDBACKUP_RESTORE_GUARD_FASTPATH"))
-                    && !disabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_GUARD"));
+                    && !disabled(&crate::session_config::current().restore_guard_fastpath)
+                    && !disabled(&crate::session_config::current().process_observer_guard);
                 let token = owner.held.borrow().freezer.clone().filter(|_| eligible);
                 let fast = token
                     .as_deref()
@@ -3310,20 +3836,24 @@ impl<'a> RestoreGuard<'a> {
                         &mut io::sink(),
                     )
                 };
-                let _=log(&format!("RESTORE_PROVIDER_GUARD fast={fast} pkg={pkg} user={user} cgroupSession={} quietRc={rc} packageDisabled=false", owner.frozen()));
+                let _=log(crate::sblog::outcome(rc == 0), &format!("RESTORE_PROVIDER_GUARD fast={fast} pkg={pkg} user={user} cgroupSession={} quietRc={rc} packageDisabled=false", owner.frozen()));
                 check(rc == 0)?;
-            } else {
+            } else if !has("excluded") && !protected {
                 check(owner.stop_app()?)?;
             }
-            if !provider_race {
+            if writer {
+                check(watch()?)?;
+            } else if !provider_race && !has("excluded") && !protected {
                 watch()?;
             }
-            if !disabled(&env_value("SPEEDBACKUP_RESTORE_LIVE_GUARD"))
+            if !disabled(&crate::session_config::current().restore_live_guard)
                 && !guard_policy::critical(pkg)
             {
                 let _ = observe_guard(j, pkg, "restore_app_scope", false);
             }
         }
+        // If no lease could be acquired, keep the immediate exit probe.
+        let defer = defer && (owner.frozen() || has("risk") || has("fast"));
         Ok(Self {
             owner,
             trimmed,
@@ -3362,6 +3892,29 @@ impl<'a> RestoreGuard<'a> {
     pub(super) fn protected(&self) -> bool {
         self.protected
     }
+    // Called at the data boundary, before diagnostics, AppState enqueue,
+    // marker reaping and thaw. Do not derive authority from the package list.
+    pub(super) fn payload_stop(&self, pkg: &str) -> Result {
+        let owner = &self.owner;
+        check(owner.owns(pkg))?;
+        let Some(token) = owner.held.borrow().freezer.clone() else { return Ok(()) };
+        let user = startup::user()?;
+        check(root::current_user() == user && !self_package(pkg)? && !guard_policy::critical(pkg))?;
+        let recorded = restore_token(&optional(&owner.j.tmp.join(CG))?, pkg)?;
+        check(recorded.as_ref() == Some(&token))?;
+        let id = user.parse::<u32>().map_err(io::Error::other)?;
+        let cfg = owner.j.config;
+        let app = owner.app(&cfg.sb_root_socket, &user, &cfg.force_stop_verify_timeout_ms);
+        let started = std::time::Instant::now();
+        let selected = ime_selected(owner.j, pkg);
+        let result = app.stop_if_live(id, owner.j, &token, StopBoundary::PayloadEnd);
+        if selected && matches!(result, Ok(true)) { record_ime_stop(owner.j, None); }
+        let action = match &result { Ok(true) => "force_stop_verified", Ok(false) => "already_gone", Err(_) => "unconfirmed" };
+        let _ = log(crate::sblog::outcome(result.is_ok()), &format!(
+            "RESTORE_PAYLOAD_STOP pkg={pkg} action={action} elapsedUs={}", started.elapsed().as_micros()
+        ));
+        result.map(drop)
+    }
     pub(super) fn finalize(&self, pkg: &str, success: bool, probe: bool, wait: bool) -> Result {
         let owner = &self.owner;
         check(owner.owns(pkg))?;
@@ -3377,14 +3930,14 @@ impl<'a> RestoreGuard<'a> {
             && !self.defer
             && !self.protected
             && !self_package(pkg)?
-            && !guard_policy::critical(pkg)
-            && !disabled(&env_value("SPEEDBACKUP_RESTORE_LIVE_GUARD"))
+            && !excluded_target(owner.j, pkg)?
+            && !disabled(&crate::session_config::current().restore_live_guard)
             && !Roles::load(owner.j, true)?.guarded(pkg)
         {
-            let socket = env_value("SB_ROOT_SOCKET");
-            let timeout = env_value("SPEEDBACKUP_FORCE_STOP_VERIFY_TIMEOUT_MS");
+            let socket = crate::session_config::current().sb_root_socket.clone();
+            let timeout = crate::session_config::current().force_stop_verify_timeout_ms.clone();
             let app = owner.app(&socket, &user, &timeout);
-            let fast = !disabled(&env_value("SPEEDBACKUP_RESTORE_GUARD_FASTPATH"));
+            let fast = !disabled(&crate::session_config::current().restore_guard_fastpath);
             let args = [
                 "SPEEDBACKUP_RESTORE_GUARD_FASTPATH_RECHECK_MS",
                 "SPEEDBACKUP_RESTORE_LIVE_GUARD_RECHECK_MS",
@@ -3407,7 +3960,7 @@ impl<'a> RestoreGuard<'a> {
                 &mut io::sink(),
             );
             if rc != 0 {
-                let _ = log(&format!("RESTORE_FINAL_RECHECK pkg={pkg} rc={rc}"));
+                let _ = log(crate::sblog::outcome(rc == 0), &format!("RESTORE_FINAL_RECHECK pkg={pkg} rc={rc}"));
             }
             if wait {
                 let _ = crate::procwait::wait_scan_into(
@@ -3426,8 +3979,7 @@ impl<'a> RestoreGuard<'a> {
         if Path::new(&owner.run)
             .join(".restore_frozen_uid_dirty")
             .try_exists()?
-            && crate::speedscan::process_helpers::frozen(&[owner.run.clone(), user, pkg.into()])
-                != 0
+            && crate::speedscan::process_helpers::frozen_marker(Path::new(&owner.run), &user, pkg, None).is_err()
         {
             operation_problem("restore_old_process_exit_unconfirmed")?;
             return Err(invalid());
@@ -3440,15 +3992,25 @@ impl<'a> RestoreGuard<'a> {
             held.net = None;
         }
         drop(held);
-        owner.finish(false)
+        // A lost per-app receipt may leave the journals empty. Preserve
+        // that uncertainty on this IME through both batch retries without
+        // preventing the batch from releasing the other applications.
+        owner.finish(false).inspect_err(|_| {
+            if let Some(s) = owner.j.restore_docs.ime_selection.borrow_mut().as_mut() {
+                s.release_failed(pkg);
+            }
+        })
     }
 }
-// Only ENOSYS for our own process selects the old-kernel path. Never use a
-// numeric PID to signal a process or authorize writes to a live IME.
-fn legacy_ime(pkg: &str, home: &str, ime: &str) -> bool {
+// No v2 UID parent or no pidfd: require whole-UID absence, never
+// substitute a numeric PID for a frozen writer.
+fn legacy_role(pkg: &str, home: &str, ime: &str) -> bool {
     use std::os::fd::{FromRawFd, OwnedFd};
-    if pkg != ime || pkg == home || guard_policy::never(pkg) || pkg.is_empty() {
+    if !guard_policy::selected_role(pkg, home, ime, "auto") {
         return false;
+    }
+    if matches!(Path::new("/sys/fs/cgroup/cgroup.controllers").try_exists(), Ok(false)) {
+        return true;
     }
     match speedbackup_native_rs::pidfd_open(std::process::id() as i32) {
         Ok(fd) => {
@@ -3460,15 +4022,18 @@ fn legacy_ime(pkg: &str, home: &str, ime: &str) -> bool {
     }
 }
 pub(super) fn has_restore_token(pkg: &str) -> Result<bool> {
-    let run = PathBuf::from(env_value("SPEEDBACKUP_RUN_TMPDIR"));
+    Ok(current_restore_token(pkg)?.is_some())
+}
+pub(super) fn current_restore_token(pkg: &str) -> Result<Option<String>> {
+    let run = PathBuf::from(crate::session_config::current().run_tmpdir.clone());
     check(run.is_absolute())?;
-    Ok(restore_token(&optional(&run.join(CG))?, pkg)?.is_some())
+    restore_token(&optional(&run.join(CG))?, pkg)
 }
 pub(super) fn promote_writer(user: &str, pkg: &str, uid: &str, token: &str) -> Result<String> {
     check(user == startup::user()? && user == root::current_user() && !self_package(pkg)?
         && !guard_policy::critical(pkg) && !guard_policy::never(pkg)
         && !guard_policy::home_or_ime(pkg))?;
-    let run = PathBuf::from(env_value("SPEEDBACKUP_RUN_TMPDIR"));
+    let run = PathBuf::from(crate::session_config::current().run_tmpdir.clone());
     check(run.is_absolute() && restore_token(&optional(&run.join(CG))?, pkg)?.as_deref() == Some(token))?;
     check(uid.parse::<u32>().is_ok_and(|n| (n / 100000).to_string() == user))?;
     Ok(startup::guard_socket()?.to_owned())
@@ -3476,7 +4041,7 @@ pub(super) fn promote_writer(user: &str, pkg: &str, uid: &str, token: &str) -> R
 
 pub(super) enum WriterPolicy {
     Normal,
-    Frozen(String),
+    Frozen(String, Option<(String, String)>),
     QuietIme(String, String),
 }
 pub(super) fn writer_policy(
@@ -3484,11 +4049,12 @@ pub(super) fn writer_policy(
     debug: &Path,
     user: &str,
     pkg: &str,
-    label: &str,
+    _label: &str,
     entry: &str,
+    live_token: Option<&str>,
 ) -> Result<WriterPolicy> {
     check(user == startup::user()? && user == root::current_user() && !self_package(pkg)?)?;
-    let run = env_value("SPEEDBACKUP_RUN_TMPDIR");
+    let run = crate::session_config::current().run_tmpdir.clone();
     let tmp = if run.is_empty() { tmp } else { Path::new(&run) };
     check(tmp.is_absolute())?;
     let scratch = Scope::child(tmp, "restore-admit")?;
@@ -3501,6 +4067,8 @@ pub(super) fn writer_policy(
         dir: String::new(),
         accounting: Default::default(),
         sizes: Default::default(),
+        config: crate::session_config::current(),
+        smb_reader: Default::default(),
         roots: Default::default(),
         restore_docs: Default::default(),
         resume: Default::default(),
@@ -3508,46 +4076,60 @@ pub(super) fn writer_policy(
     };
     let roles = Roles::load(&j, true)?;
     if !guard_policy::frozen_writer(pkg, &roles.home, &roles.ime) {
+        check(live_token.is_none())?;
         // Following payloads must renew an already promoted writer. The
         // journal selects the strict path; it cannot authorize a write.
         if optional(&tmp.join(".restore_frozen_uid_dirty"))?.split_once('\t')
             .is_some_and(|(p, _)| p == pkg)
         {
             check(has_restore_token(pkg)?)?;
-            return Ok(WriterPolicy::Frozen(startup::guard_socket()?.to_owned()));
+            return Ok(WriterPolicy::Frozen(startup::guard_socket()?.to_owned(), None));
         }
         return Ok(WriterPolicy::Normal);
     }
     let socket = startup::guard_socket()?;
-    if legacy_ime(pkg, &roles.home, &roles.ime) {
-        let token = restore_token(&optional(&tmp.join(CG))?, pkg)?.ok_or_else(invalid)?;
-        return Ok(WriterPolicy::QuietIme(socket.into(), token));
+    // An idle protect-writes session has no authenticated parent. This
+    // scan only selects the protocol. QuietIme independently requires the
+    // exact exclusive respawn token and a whole-UID absence check at
+    // start, before extraction and at the end, also on pre-pidfd kernels.
+    let legacy = legacy_role(pkg, &roles.home, &roles.ime);
+    let expected = restore_token(&optional(&tmp.join(CG))?, pkg)?.ok_or_else(invalid)?;
+    if let Some(token) = live_token {
+        check(token == expected)?;
+        if legacy {
+            // Only a LIVE response to quiet-start can request this retry.
+            // Never retry after mutation or infer a writer from a leaf.
+            check(roles.target(pkg) && !guard_policy::critical(pkg))?;
+            let app = Package {
+                client: root::Client { socket: &j.config.sb_root_socket },
+                user, name: pkg, verify: &j.config.force_stop_verify_timeout_ms,
+            };
+            let stopped = app.stop_if_live(user.parse().map_err(io::Error::other)?, &j, &expected,
+                StopBoundary::LegacyImeRetry)?;
+            check(restore_token(&optional(&tmp.join(CG))?, pkg)?.as_ref() == Some(&expected))?;
+            log(log::Level::Info, &format!("RESTORE_ROLE_QUIET_RETRY pkg={pkg} stopped={stopped}"))?;
+            return Ok(WriterPolicy::QuietIme(socket.into(), expected));
+        }
+    } else if legacy || crate::procwait::wait_scan_into("pkg", pkg, 0, 0,
+            user.parse().map_err(io::Error::other)?, true, &mut io::sink()) == 0
+    {
+        return Ok(WriterPolicy::QuietIme(socket.into(), expected));
     }
-    let mut owner = BackupGuard::open(&j, pkg, label)?;
-    owner.restore = true;
-    let flags = owner.policy(&env_value("SPEEDBACKUP_CGROUP_FREEZER"), "")?;
-    let can_freeze = flags
-        .split_ascii_whitespace()
-        .any(|v| matches!(v, "global" | "scope"));
+    // Only reuse the protected lease acquired after the verified stop.
+    // Never create a general restore freezer here without first stopping it.
     for attempt in 1..=2 {
-        let held = restore_token(&optional(&tmp.join(CG))?, pkg)?.is_some();
+        let held = restore_token(&optional(&tmp.join(CG))?, pkg)?.as_ref() == Some(&expected);
         let action = if held {
             if refresh_freezer(pkg, entry, &format!("restore_frozen_pre_clear_{attempt}")).is_ok() {
                 "refresh"
             } else {
                 "refresh_failed"
             }
-        } else if can_freeze {
-            if owner.freeze(false, true).is_ok() {
-                "request"
-            } else {
-                "request_failed"
-            }
         } else {
             "policy_skip"
         };
-        let token = restore_token(&optional(&tmp.join(CG))?, pkg)?.is_some();
-        let rc = if token {
+        let token = restore_token(&optional(&tmp.join(CG))?, pkg)?.as_ref() == Some(&expected);
+        let rc = if held && token && action == "refresh" {
             Some(root::hidden(
                 "verifyUidFrozen",
                 &[user, pkg],
@@ -3556,13 +4138,20 @@ pub(super) fn writer_policy(
         } else {
             None
         };
-        let _=log(&format!("RESTORE_UID_FROZEN_CHECK pkg={pkg} user={user} payload={entry} attempt={attempt} action={action} allowed={can_freeze} token={token} verify={rc:?}"));
+        let _=log(crate::sblog::optional(rc == Some(0)), &format!("RESTORE_UID_FROZEN_CHECK pkg={pkg} user={user} payload={entry} attempt={attempt} action={action} allowed={held} token={token} verify={rc:?}"));
         if rc == Some(0) {
-            log(&format!("RESTORE_UID_FROZEN_VERIFIED pkg={pkg} user={user} payload={entry} attempt={attempt}"))?;
-            return Ok(WriterPolicy::Frozen(socket.into()));
+            log(log::Level::Info, &format!("RESTORE_UID_FROZEN_VERIFIED pkg={pkg} user={user} payload={entry} attempt={attempt}"))?;
+            // Resolve independently of the guard ledger. A reinstall or
+            // stale scope must not bind a different UID to this writer.
+            let path = j.root.join("role-uid");
+            check(root::hidden("getAppRestorePolicy", &[user, pkg], &path)? == 0)?;
+            let policy = optional(&path)?;
+            let (uid, _) = policy.trim_end_matches('\n').split_once('\t').ok_or_else(invalid)?;
+            check(uid.parse::<u32>().is_ok_and(|n| (n / 100000).to_string() == user))?;
+            return Ok(WriterPolicy::Frozen(socket.into(), Some((uid.into(), expected))));
         }
     }
-    let _ = log(&format!(
+    let _ = log(log::Level::Error, &format!(
         "RESTORE_UID_FROZEN_FAILED pkg={pkg} user={user} payload={entry} action=abort"
     ));
     Err(invalid())
@@ -3572,8 +4161,8 @@ pub(super) fn clear_policy(pkg: &str, protected: bool) -> &'static str {
         "frozen"
     } else if guard_policy::critical(pkg) {
         "critical"
-    } else if !disabled(&env_value("SPEEDBACKUP_RESTORE_GUARD_FASTPATH"))
-        && !disabled(&env_value("SPEEDBACKUP_RESTORE_LIVE_GUARD"))
+    } else if !disabled(&crate::session_config::current().restore_guard_fastpath)
+        && !disabled(&crate::session_config::current().restore_live_guard)
     {
         "probe"
     } else {
@@ -3587,9 +4176,17 @@ pub(super) fn before_clear(
     user: &str,
     action: &str,
 ) -> Result<bool> {
+    before_clear_inner(tmp, debug, pkg, user, action, None)
+}
+pub(super) fn stop_first_live(tmp: &Path, debug: &Path, pkg: &str, user: &str, token: &str) -> Result {
+    check(before_clear_inner(tmp, debug, pkg, user, "first-live", Some(token))?)
+}
+fn before_clear_inner(
+    tmp: &Path, debug: &Path, pkg: &str, user: &str, action: &str, first: Option<&str>,
+) -> Result<bool> {
     check(startup::user()? == user && root::current_user() == user && !self_package(pkg)?)?;
     let id = user.parse::<u32>().map_err(io::Error::other)?;
-    let root = PathBuf::from(env_value("SPEEDBACKUP_RUN_TMPDIR"));
+    let root = PathBuf::from(crate::session_config::current().run_tmpdir.clone());
     check(root.is_absolute() && tmp.is_absolute())?;
     let tmp = root.as_path();
     let scratch = Scope::child(tmp, "restore-guard")?;
@@ -3602,36 +4199,44 @@ pub(super) fn before_clear(
         dir: String::new(),
         accounting: Default::default(),
         sizes: Default::default(),
+        config: crate::session_config::current(),
+        smb_reader: Default::default(),
         roots: Default::default(),
         restore_docs: Default::default(),
         resume: Default::default(),
         dav_delete: Default::default(),
     };
     let roles = Roles::load(&j, true)?;
-    if guard_policy::critical(pkg)
-        || roles.guarded(pkg)
-        || disabled(&env_value("SPEEDBACKUP_RESTORE_LIVE_GUARD"))
+    if guard_policy::never(pkg)
+        || roles.target(pkg) || roles.guarded(pkg)
+        || disabled(&crate::session_config::current().restore_live_guard)
     {
         check(action != "block")?;
         return Ok(false);
     }
-    if !env_value("_AUDIO_PLAYBACK_FILE").is_empty()
+    if !crate::session_config::current().audio_playback_file.is_empty()
         && audio_playback::Playback::default().blocks(pkg)?
     {
         return Err(invalid());
     }
-    let socket = env_value("SB_ROOT_SOCKET");
-    let verify = env_value("SPEEDBACKUP_FORCE_STOP_VERIFY_TIMEOUT_MS");
+    let socket = crate::session_config::current().sb_root_socket.clone();
+    let verify = crate::session_config::current().force_stop_verify_timeout_ms.clone();
     let app = Package {
         client: root::Client { socket: &socket },
         user,
         name: pkg,
         verify: if verify.is_empty() { "700" } else { &verify },
     };
+    if let Some(token) = first {
+        check(action == "first-live" && !guard_policy::critical(pkg) && !guard_policy::home_or_ime(pkg)
+            && !guard_policy::frozen_writer(pkg, &roles.home, &roles.ime))?;
+        app.prepare_v1_respawn(&j, token)?;
+        return Ok(true);
+    }
     let scan = |ms, stable| {
         crate::procwait::wait_scan_into("pkg", pkg, ms, stable, id, false, &mut io::sink())
     };
-    let direct = !disabled(&env_value("SPEEDBACKUP_PROCESS_OBSERVER_DIRECT_STATUS"));
+    let direct = !disabled(&crate::session_config::current().process_observer_direct_status);
     let block = || -> Result<bool> {
         check(!roles.target(pkg) && !guard_policy::home_or_ime(pkg) && !guard_policy::never(pkg))?;
         // Escalation is rare. Re-read live ownership before a possible
@@ -3643,7 +4248,7 @@ pub(super) fn before_clear(
             } else {
                 "RESTORE_PROVIDER_UNSAFE"
             };
-            let _ = log(&format!(
+            let _ = log(log::Level::Error, &format!(
                 "{reason} pkg={pkg} user={user} action=abort packageDisabled=false"
             ));
             return Err(invalid());
@@ -3651,14 +4256,14 @@ pub(super) fn before_clear(
         crate::speedscan::run_scope::blocks::begin(&root, user, pkg, || {
             app.stop_receipt(direct).is_some() && scan(1500, 120) == 0
         })?;
-        let _ = log(&format!("RESTORE_BLOCK_QUIET pkg={pkg} user={user}"));
+        let _ = log(log::Level::Info, &format!("RESTORE_BLOCK_QUIET pkg={pkg} user={user}"));
         Ok(true)
     };
     if action == "block" {
         return block();
     }
     check(matches!(action, "stop" | "external"))?;
-    let fast = !disabled(&env_value("SPEEDBACKUP_RESTORE_GUARD_FASTPATH"));
+    let fast = !disabled(&crate::session_config::current().restore_guard_fastpath);
     if action == "external" || !fast {
         let args = [
             "SPEEDBACKUP_RESTORE_GUARD_FASTPATH_RECHECK_MS",
@@ -3697,38 +4302,45 @@ pub(super) fn before_clear(
             Block => return Ok((block()?, true)),
             Stop => (),
             Escalate => {
-                let flags = guard_policy::classify(&[
-                    pkg.into(),
-                    "1".into(),
-                    roles.home.clone(),
-                    roles.ime.clone(),
-                    env_value("SPEEDBACKUP_CGROUP_FAST_SETTLE_DEFAULT_HOME"),
-                    env_value("SPEEDBACKUP_CGROUP_FAST_SETTLE_DEFAULT_IME"),
-                    env_value("SPEEDBACKUP_CGROUP_FAST_SETTLE_PACKAGES"),
-                    env_value("SPEEDBACKUP_PROCESS_OBSERVER_HIGH_RISK_PACKAGES"),
-                    env_value("SPEEDBACKUP_CGROUP_FREEZER"),
-                    env_value("SPEEDBACKUP_UID_NETBLOCK"),
-                    env_value("SPEEDBACKUP_UID_NETBLOCK_POLICY"),
-                ])
+                let flags = guard_policy::classify_request(guard_policy::PolicyInput {
+                    pkg,
+                    restore: "1",
+                    home: &roles.home,
+                    ime: &roles.ime,
+                    use_home: &crate::session_config::current().cgroup_fast_settle_default_home,
+                    use_ime: &crate::session_config::current().cgroup_fast_settle_default_ime,
+                    extra_fast: &crate::session_config::current().cgroup_fast_settle_packages,
+                    extra_risk: &crate::session_config::current().process_observer_high_risk_packages,
+                    freeze: &crate::session_config::current().cgroup_freezer,
+                    net: &crate::session_config::current().uid_netblock,
+                    net_policy: &crate::session_config::current().uid_netblock_policy,
+                })
                 .ok_or_else(invalid)?;
                 let held = optional(&tmp.join(CG))?
                     .lines()
                     .any(|row| row.split('\t').nth(1) == Some(pkg));
                 if !held && flags.split_ascii_whitespace().any(|v| v == "escalate") {
+                    check(app.stop_for_prepare(id))?;
                     let pin = startup::guard_socket()?;
                     daemon(
                         &j,
                         "restore-respawn",
                         pin,
-                        &env_value("SPEEDBACKUP_CGROUP_FREEZER_CAP_RETRY_MAX"),
+                        &crate::session_config::current().cgroup_freezer_cap_retry_max,
                         true,
                     )?;
                     freeze_token(&j, pkg, pkg, "restore_app_scope", "-1", "respawn-guard")?;
                 }
             }
         }
-        let verified = matches!(app.stop_receipt(direct), Some(StopReceipt::Gone));
-        Ok((gone(scan(1000, 120))?, verified))
+        let receipt = app.stop_receipt(direct);
+        if matches!(receipt, Some(StopReceipt::Accepted)) {
+            if let Some(token) = restore_token(&optional(&tmp.join(CG))?, pkg)? {
+                app.retire_opaque_stop(&token)?;
+            }
+        }
+        // Retirement is not a verified stop, and can never authorize a write.
+        Ok((gone(scan(1000, 120))?, matches!(receipt, Some(StopReceipt::Gone))))
     })
 }
 
@@ -3773,7 +4385,9 @@ fn restore_wait_observed(
             0 => (),
             124 => {
                 if force {
-                    app.force_stop();
+                    // Both receipts require the local scan below. Preserve
+                    // the separate pre-mutation quiet window and kill fallback.
+                    let _ = app.force_stop();
                 }
                 match scan("pkg", package, 0, 0, id) {
                     0 => (),
@@ -3791,7 +4405,7 @@ fn restore_wait_observed(
             && quiet == 350
             && provider_token.is_some_and(|t| app.provider_quiet(t, id, true))
         {
-            let _ = log(&format!("RESTORE_PROVIDER_EVENT_QUIET pkg={package}"));
+            let _ = log(log::Level::Info, &format!("RESTORE_PROVIDER_EVENT_QUIET pkg={package}"));
             return 0;
         }
         match scan("pkg", package, timeout.into(), quiet.into(), id) {
@@ -3805,6 +4419,16 @@ fn restore_wait_observed(
 #[path = "../storage/post_state.rs"]
 mod post_state;
 pub(super) use post_state::after_state;
+fn trim_idle(socket: &str, user: &str, package: &str, debug: &Path) -> std::result::Result<bool, ()> {
+    if user.parse::<u32>().is_err() || package.is_empty()
+        || !package.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_')) {
+        return Err(());
+    }
+    let data = observer_record(&root::Client { socket }, user, package, debug,
+        "restore_lowrisk_guard_trim_probe").ok_or(())?;
+    let status = foreground(&data, user, package).ok_or(())?;
+    Ok(!status.active && !status.top && !status.alive && status.pids.is_empty())
+}
 pub(crate) fn quiesce(args: &[String]) -> i32 {
     if let [op, params @ ..] = args {
         if op == "audio" {
@@ -3851,29 +4475,14 @@ pub(crate) fn quiesce(args: &[String]) -> i32 {
     };
     match (kind.as_str(), rest) {
         ("trim", [debug, facts @ ..]) if guard_policy::new_install(facts) => {
-            let Some(data) = observer_record(
-                &app.client,
-                user,
-                package,
-                Path::new(debug),
-                "restore_lowrisk_guard_trim_probe",
-            ) else {
-                return 2;
-            };
-            match foreground(&data, user, package) {
-                Some(Foreground {
-                    active: false,
-                    top: false,
-                    alive: false,
-                    pids: "",
-                }) => 0,
-                Some(_) => 1,
-                None => 2,
+            match trim_idle(socket, user, package, Path::new(debug)) {
+                Ok(true) => 0, Ok(false) => 1, Err(()) => 2,
             }
         }
         ("force-stop", [direct]) if id <= i32::MAX as u32 => {
             match app.stop_receipt(direct == "1") {
-                Some(StopReceipt::Gone) => 0,
+                Some(StopReceipt::Gone) if app.local_absent(id) => 0,
+                Some(StopReceipt::Gone) => 1,
                 Some(StopReceipt::Accepted) => 10,
                 None => 1,
             }
@@ -3941,7 +4550,7 @@ pub(crate) fn quiesce(args: &[String]) -> i32 {
                 Some((true, _)) => (),
                 None => return 125,
             }
-            if app.force_stop() && app.gone(id, 50, 450) {
+            if app.stop_for_prepare(id) {
                 0
             } else {
                 11
@@ -3959,6 +4568,16 @@ fn foreground_members_match_exact_user_and_pkg() {
     assert!(matching(body, "PROCESS_OBSERVER_FOREGROUND", "0", "me").is_none());
     assert_eq!(member("alive=true alive=false", "alive"), None);
 }
+fn recover_guards(j: &Session, reason: &str) -> Result {
+    let mut complete = stop_batch(j, "", true).is_ok();
+    for kind in ["observer", "cgroup", "net"] {
+        if release_all(j, kind, reason).is_err() {
+            complete = false;
+        }
+    }
+    check(complete)
+}
+
 pub(super) fn run(j: &Session, args: &[String]) -> Result {
     let [mode, rest @ ..] = args else {
         return Err(invalid());
@@ -3975,7 +4594,7 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
             // No second freeze is allowed once release has started. Keep the
             // diagnostic result, then let the caller release the observer.
             let rc = u8::from(!matches!(wchan(j, pkg, &phase, "frozen"), Ok(true)));
-            log(&format!("CGROUP_WCHAN_PRESTOP_BEFORE_OBSERVER token={token} reason={reason} pkg={pkg} label={label:?} stage={stage:?} rc={rc}"))
+            log(crate::sblog::optional(rc == 0), &format!("CGROUP_WCHAN_PRESTOP_BEFORE_OBSERVER token={token} reason={reason} pkg={pkg} label={label:?} stage={stage:?} rc={rc}"))
         }
         ("shutdown", [reason, path]) => shutdown(j, reason, path),
 
@@ -3987,15 +4606,7 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
             entry,
             reason,
         ),
-        ("recover", [reason]) => {
-            let mut complete = stop_batch(j, "", true).is_ok();
-            for kind in ["observer", "cgroup", "net"] {
-                if release_all(j, kind, reason).is_err() {
-                    complete = false;
-                }
-            }
-            check(complete)
-        }
+        ("recover", [reason]) => recover_guards(j, reason),
         ("all", [kind, reason]) => release_all(j, kind, reason),
         ("batch", [kind]) => {
             let blacklist = if kind == "restore" {
@@ -4026,7 +4637,7 @@ mod tests {
             name: "com.app",
             verify: "700",
         };
-        let receipt = "FORCE_STOP_VERIFY ok=true user=10 package=com.app aliveAfter=false";
+        let receipt = "FORCE_STOP_VERIFY ok=true user=10 package=com.app forceStopOk=true aliveAfter=false topTargetAfter=false";
         assert!(app.verified_stop(receipt));
         for invalid in [
             "user=0 package=com.app",
@@ -4036,7 +4647,20 @@ mod tests {
         ] {
             assert!(!app.verified_stop(&receipt.replace("user=10 package=com.app", invalid)));
         }
-        assert!(!app.verified_stop(&receipt.replace("false", "true")));
+        for field in ["ok=true", "forceStopOk=true", "aliveAfter=false", "topTargetAfter=false"] {
+            assert!(!app.verified_stop(&receipt.replace(field, "")));
+            assert!(!app.verified_stop(&format!("{receipt} {field}")));
+            let (name, val) = field.split_once('=').unwrap();
+            assert!(!app.verified_stop(&receipt.replace(field, &format!("{name}={}", val != "true"))));
+        }
+    }
+
+    #[test]
+    fn receipt_requires_local_absence_or_full_confirmation() {
+        for absent in [true, false] {
+            assert_eq!(StopReceipt::Gone.confirm(|| absent, || panic!("duplicate Binder")), absent);
+            assert_eq!(StopReceipt::Accepted.confirm(|| panic!("unverified shortcut"), || absent), absent);
+        }
     }
 
     use super::*;

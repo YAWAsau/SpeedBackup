@@ -366,43 +366,31 @@ impl State<'_> {
         facts::atomic_write(&cache, &data).map_err(|_| 1)?;
         self.report("package_facts_map.tsv", &data, false);
         shell_helpers::restore_facts_build_maps(
-            &cache,
+            &data,
             &path(".installed_pkgs"),
             &path(".pkg_uid"),
             &path(".pkg_ver"),
         )
         .map_err(|_| 1)?;
         if let Ok(details) = summary {
-            let report = path(".restore_package_compare_summary.txt");
-            let remote = path(".restore_package_compare_remote.tsv");
-            let optional = |p: PathBuf| if p.is_file() { p } else { PathBuf::from("-") };
-            let paths = [
-                cache,
-                details,
-                optional(path(".remote_files")),
-                if self.debug.is_absolute() {
-                    optional(self.debug.join("remote_webdav_propfind_raw.log"))
-                } else {
-                    PathBuf::from("-")
-                },
-                plan.clone(),
-                report.clone(),
-                remote.clone(),
-            ];
-            if facts::cmd_package_compare(&paths.map(|p| p.display().to_string())) == 0 {
-                for (file, name) in [
-                    (&plan, "restore_package_compare_map.tsv"),
-                    (&report, "restore_package_compare_summary.txt"),
-                    (&remote, "restore_package_compare_remote_map.tsv"),
-                ] {
-                    if let Ok(text) = fs::read_to_string(file) {
-                        self.report(name, &text, false);
-                    }
-                }
+            let files = path(".remote_files");
+            let raw = self.debug.join("remote_webdav_propfind_raw.log");
+            let comparison = facts::compare_packages(facts::CompareRequest {
+                facts_raw: &data,
+                summary_path: &details,
+                remote_files_path: files.is_file().then_some(files.as_path()),
+                propfind_path: (self.debug.is_absolute() && raw.is_file()).then_some(raw.as_path()),
+            }).and_then(|result| {
+                facts::atomic_write(&plan, &result.plan)?;
+                Ok(result)
+            });
+            if let Ok(result) = comparison {
+                self.report("restore_package_compare_map.tsv", &result.plan, false);
+                self.report("restore_package_compare_summary.txt", &result.summary, false);
+                self.report("restore_package_compare_remote_map.tsv", &result.remote, false);
             } else {
                 let _ = fs::remove_file(&plan);
             }
-            let _ = fs::remove_file(remote);
         }
         Ok(())
     }
@@ -628,11 +616,10 @@ pub(crate) fn package(
     }
     state_request(root, |s| {
         if after {
-            let env = crate::native_ui::env;
             s.after(
                 pkg,
-                &env("SPEEDBACKUP_RESTORE_PACKAGE_VISIBLE_TRIES"),
-                &env("SPEEDBACKUP_RESTORE_PACKAGE_VISIBLE_SLEEP"),
+                crate::session_config::options().opt_speedbackup_restore_package_visible_tries(),
+                crate::session_config::options().opt_speedbackup_restore_package_visible_sleep(),
             )
         } else {
             s.before(pkg)
@@ -640,13 +627,12 @@ pub(crate) fn package(
     })
 }
 fn state_request<T>(root: &Path, read: impl FnOnce(&State<'_>) -> Result<T>) -> Result<T> {
-    use crate::native_ui::env;
-    let socket = env("SB_ROOT_SOCKET");
-    let user = env("SB_ROOT_USER")
+    let socket = crate::session_config::current().sb_root_socket.clone();
+    let user = crate::session_config::current().sb_root_user.clone()
         .parse::<u32>()
         .map_err(|_| 2)?
         .to_string();
-    let debug = env("SPEED_DEBUG_RUN_DIR");
+    let debug = crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default();
     let state = State {
         user: &user,
         root,
@@ -684,11 +670,10 @@ fn owned_root(root: &Path, owner: &str, configured: &str) -> bool {
         && root.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 fn owned(root: &Path) -> bool {
-    let env = crate::native_ui::env;
     owned_root(
         root,
-        &env("SPEEDBACKUP_RUN_TMPDIR_OWN"),
-        &env("SPEEDBACKUP_RUN_TMPDIR"),
+        crate::session_config::options().opt_speedbackup_run_tmpdir_own(),
+        &crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default(),
     )
 }
 

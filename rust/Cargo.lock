@@ -10,10 +10,6 @@ source = "git+https://github.com/smol-rs/fastrand?rev=3ec0158cfee9bba43dccd3132f
 [[package]]
 name = "flume"
 version = "0.12.0"
-source = "git+https://github.com/zesterer/flume?rev=aa0e9dc3ee0134799fb2ad4b5ca60a34d2660359#aa0e9dc3ee0134799fb2ad4b5ca60a34d2660359"
-dependencies = [
- "spin",
-]
 
 [[package]]
 name = "if-addrs"
@@ -45,15 +41,6 @@ version = "0.2.192"
 source = "git+https://github.com/rust-lang/libc?rev=898887761a5cc756e40aedf055397feb7a77adce#898887761a5cc756e40aedf055397feb7a77adce"
 
 [[package]]
-name = "lock_api"
-version = "0.4.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
-dependencies = [
- "scopeguard",
-]
-
-[[package]]
 name = "log"
 version = "0.4.35"
 source = "git+https://github.com/rust-lang/log?rev=38d4dd42bac93ebca745e1d5e935205275ae8861#38d4dd42bac93ebca745e1d5e935205275ae8861"
@@ -61,7 +48,7 @@ source = "git+https://github.com/rust-lang/log?rev=38d4dd42bac93ebca745e1d5e9352
 [[package]]
 name = "mdns-sd"
 version = "0.23.1"
-source = "git+https://github.com/keepsimple1/mdns-sd?rev=bf4b7b584df06098d8dcffabbe666ed1745b1357#bf4b7b584df06098d8dcffabbe666ed1745b1357"
+source = "git+https://github.com/keepsimple1/mdns-sd?rev=3edd1348bdb5a55338294affefe9f2cca25c7b77#3edd1348bdb5a55338294affefe9f2cca25c7b77"
 dependencies = [
  "fastrand",
  "flume",
@@ -102,11 +89,6 @@ source = "git+https://github.com/dtolnay/quote?rev=ce5be8628e876aae92a8fd6dcaa30
 dependencies = [
  "proc-macro2",
 ]
-
-[[package]]
-name = "scopeguard"
-version = "1.2.0"
-source = "git+https://github.com/bluss/scopeguard?rev=bb988222848d39b0b9037b29da3a3a1eb05ebf4b#bb988222848d39b0b9037b29da3a3a1eb05ebf4b"
 
 [[package]]
 name = "serde"
@@ -167,22 +149,15 @@ dependencies = [
 
 [[package]]
 name = "speedbackup-native-rs"
-version = "1683.0.0"
+version = "1760.0.0"
 dependencies = [
  "if-addrs 0.16.0",
  "libc",
+ "log",
  "mdns-sd",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "spin"
-version = "0.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
-dependencies = [
- "lock_api",
+ "socket2",
 ]
 
 [[package]]

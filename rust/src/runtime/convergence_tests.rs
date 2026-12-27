@@ -62,7 +62,7 @@ fn conservative_read_plan_preserves_unknown_sizes_and_order() {
             true,
             |_, e| matches!(e, "data" | "user" | "user_de")
         ),
-        0
+        Ok(())
     );
     assert_eq!(fs::read_to_string(&output).unwrap(),"App\tpkg\tdata\tlocal_entry_possible\t0\nApp\tpkg\tuser\tlocal_size_uncertain\tunknown\nApp\tpkg\tuser_de\tlocal_size_missing\t\n");
     fs::remove_dir_all(root).unwrap();

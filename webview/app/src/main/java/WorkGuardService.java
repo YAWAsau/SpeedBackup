@@ -98,7 +98,8 @@ public final class WorkGuardService extends Service {
                 if(result==null){if(++failures>=3){end();return;}}
                 else{failures=0;if(!result.optBoolean("active",false)){end();return;}
                     String language=result.optString("uiLanguage",NativeLanguage.get());
-                    boolean languageChanged=("zh-Hans".equals(language)||"zh-Hant".equals(language)||"en".equals(language))&&!language.equals(NativeLanguage.get());
+                    language="auto".equals(language)?NativeLanguage.systemDefault():NativeLanguage.preference(language);
+                    boolean languageChanged=!"auto".equals(language)&&!language.equals(NativeLanguage.get());
                     if(languageChanged){NativeLanguage.set(language);updateChannel();}
                     boolean next=!result.optBoolean("attached",false);if(next!=detached||languageChanged){detached=next;getSystemService(NotificationManager.class).notify(ID,notification());}}
                 boolean events=result!=null&&result.optBoolean("eventDriven",false);

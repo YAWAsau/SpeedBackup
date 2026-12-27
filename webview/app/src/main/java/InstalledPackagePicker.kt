@@ -3,6 +3,7 @@ package io.github.yawasau.speedbackup.webview
 import org.json.JSONArray
 import org.json.JSONObject
 
+private val packageName = Regex("[A-Za-z0-9_.-]{1,512}")
 private val entryToken = Regex("\\S+")
 private fun activeTokens(line: String) = entryToken.findAll(line).takeWhile { it.value.first() !in "#＃!！" }
 
@@ -16,7 +17,24 @@ internal class InstalledPackagePicker(
     private var query = ""
     private var page = 0
     var entries: List<Pair<String,String>>? = null
+        set(value) {
+            field=value
+            if(value!=null)selected.retainAll(originalPackages + value.map{it.first})
+        }
     var failed = false
+
+    fun viewport()=obj("user" to user,"query" to query.take(2048),"page" to page,"selected" to arr(selected))
+    fun restoreViewport(saved:JSONObject){
+        if(saved.optInt("user",-1)!=user)return
+        query=saved.optString("query").take(2048)
+        page=saved.optInt("page").coerceIn(0,10000)
+        saved.optJSONArray("selected")?.takeIf{it.length()<=10000}?.let{values->
+            val items=values.strings()
+            if(items.all{it in originalPackages || it.matches(packageName)}){
+                selected.clear();selected.addAll(items)
+            }
+        }
+    }
 
     fun load(api: NativeApi): List<Pair<String,String>> {
         val rows = JSONArray(api.post("installed-packages", "$user\tpicker"))

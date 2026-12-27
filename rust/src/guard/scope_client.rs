@@ -35,6 +35,37 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
         .ok_or_else(|| ErrorKind::TimedOut.into())
 }
 
+// Older standalone DEX runs used a PID and full UUID. Only shorten the
+// kernel address, keeping the original path for all ownership and lease checks.
+pub(crate) fn legacy_address(path: &str) -> io::Result<(std::fs::File, String)> {
+    let parent = Path::new(path).parent().ok_or(ErrorKind::InvalidInput)?;
+    let name = parent.file_name().and_then(|n| n.to_str()).ok_or(ErrorKind::InvalidInput)?;
+    if !name.starts_with(".run_dex_")
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || parent.parent() != Some(Path::new(speedbackup_native_rs::host_path!("/.r/t")))
+        || path != format!("{}/cg.sock", parent.display())
+        || !speedbackup_native_rs::host_identity(parent)?
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(parent)?;
+    let m = dir.metadata()?;
+    if m.uid() != 0 || m.mode() & 0o077 != 0 {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let address = format!("/proc/self/fd/{}/cg.sock", dir.as_raw_fd());
+    Ok((dir, address))
+}
+
+#[test]
+fn legacy_address_rejects_unrelated_long_paths() {
+    for leaf in ["cg.sock", "other"] {
+        assert!(legacy_address(&format!("/data/local/tmp/.run_dex_{}/{leaf}", "a".repeat(120))).is_err());
+    }
+}
+
 fn identity(path: &str) -> io::Result<Option<(u64, u64)>> {
     if !Path::new(path).is_absolute() || path.as_bytes().contains(&0) || path.len() >= 108 {
         return Err(ErrorKind::InvalidInput.into());
@@ -87,9 +118,13 @@ fn request(
         && (frame != QUERY || crate::cgfreezer::local_core::live()) {
         return crate::cgfreezer::local_core::call(path,frame,deadline)
     }
-    let before = identity(path)?;
+    let legacy = if path.len() >= 108 && frame == QUERY {
+        Some(legacy_address(path)?)
+    } else { None };
+    let address = legacy.as_ref().map_or(path, |(_, s)| s.as_str());
+    let before = identity(address)?;
     let timeout = remaining(deadline)?.min(Duration::from_secs(2));
-    let stream = match crate::unixsock::connect_unix_socket_timeout(path, Some(timeout)) {
+    let stream = match crate::unixsock::connect_unix_socket_timeout(address, Some(timeout)) {
         Ok(s) => s,
         Err(e)
             if frame == QUERY
@@ -97,7 +132,7 @@ fn request(
         {
             // A stale socket or absent daemon is recoverable only for this
             // fixed, read-only operation. No byte has been sent.
-            if identity(path)? != before {
+            if identity(address)? != before {
                 return Err(ErrorKind::PermissionDenied.into());
             }
             return Ok(crate::cgfreezer::standalone_leases(path).into_bytes());
@@ -108,7 +143,7 @@ fn request(
     let pid =
         crate::cgfreezer::root_peer_pid(stream.as_raw_fd()).ok_or(ErrorKind::PermissionDenied)?;
     let connected = (dev, ino, pid);
-    if peer.is_some_and(|p| p != connected) || identity(path)? != before {
+    if peer.is_some_and(|p| p != connected) || identity(address)? != before {
         return Err(ErrorKind::PermissionDenied.into());
     }
     *peer = Some(connected);
@@ -156,9 +191,9 @@ pub(crate) fn begin(
     target(user, pkg, token)?;
     let parent = matches!(
         policy,
-        "exclusive" | "exclusive-backup" | "exclusive-respawn"
+        "exclusive" | "exclusive-backup" | "exclusive-respawn" | "exclusive-role" | "exclusive-role-live"
     );
-    if (!parent && !matches!(policy, "opaque" | "leaf"))
+    if (!parent && !matches!(policy, "opaque" | "opaque-stop" | "leaf"))
         || (uid != -1 && (uid < 0 || uid / 100000 != user))
         || (parent && !(10000..=19999).contains(&(uid % 100000)))
     {

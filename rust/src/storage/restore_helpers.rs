@@ -581,64 +581,64 @@ fn cmd_restore_manifest_has_row(args: &[String]) -> i32 {
 
 /// Replaces 4 WebDAV classified snapshot awk calls (`sizes`, `rels`, `count`).
 /// Args: mode in_file [out_file]
+#[derive(Clone, Copy)]
+pub(super) enum DavColumns { Rels, Sizes }
+
+fn write_classified(lines: &[String], mode: DavColumns, mut out: impl Write) -> io::Result<()> {
+    for line in lines {
+        let mut cols = line.split('\t');
+        let kind = cols.next().unwrap_or("");
+        let rel = cols.next().unwrap_or("");
+        let size = cols.next().unwrap_or("");
+        if kind == "DIR" || rel.is_empty() { continue; }
+        match mode {
+            DavColumns::Rels => writeln!(out, "{rel}")?,
+            DavColumns::Sizes if !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit()) =>
+                writeln!(out, "{rel}\t{size}")?,
+            DavColumns::Sizes => {}
+        }
+    }
+    out.flush()
+}
+
+pub(super) fn classified_filter(input: &Path, mode: DavColumns, output: Option<&Path>) -> io::Result<()> {
+    let lines = read_lines_lossy(input)?;
+    if let Some(path) = output {
+        write_classified(&lines, mode, BufWriter::new(File::create(path)?))
+    } else {
+        write_classified(&lines, mode, BufWriter::new(io::stdout()))
+    }
+}
+
+#[test]
+fn classified_columns_preserve_wire_format() -> io::Result<()> {
+    let rows = ["DIR\tname", "FILE\tx\t29", "FILE\ty\t-1", "FILE\t\t9"].map(String::from);
+    let mut out = Vec::new();
+    write_classified(&rows, DavColumns::Rels, &mut out)?;
+    assert_eq!(out,b"x\ny\n");
+    out.clear();
+    write_classified(&rows, DavColumns::Sizes, &mut out)?;
+    assert_eq!(out,b"x\t29\n");
+    Ok(())
+}
 pub(super) fn cmd_webdav_classified_filter(args: &[String]) -> i32 {
-    if args.len() < 2 {
-        return 2;
-    }
-    let mode = args[0].as_str();
-    let in_path = Path::new(&args[1]);
-    let lines = match read_lines_lossy(in_path) {
-        Ok(v) => v,
-        Err(_) => return 1,
-    };
-    match mode {
+    let [mode, input, rest @ ..] = args else { return 2 };
+    let path = Path::new(input);
+    let columns = match mode.as_str() {
         "count" => {
-            let mut n = 0u64;
-            for line in &lines {
+            let Ok(lines) = read_lines_lossy(path) else { return 1 };
+            let count = lines.iter().filter(|line| {
                 let mut cols = line.split('\t');
-                let c0 = cols.next().unwrap_or("");
-                let c1 = cols.next().unwrap_or("");
-                if c0 != "DIR" && !c1.is_empty() {
-                    n += 1;
-                }
-            }
-            println!("{n}");
-            0
+                cols.next() != Some("DIR") && cols.next().is_some_and(|v| !v.is_empty())
+            }).count();
+            println!("{count}");
+            return 0;
         }
-        "rels" | "sizes" => {
-            let mut out: Box<dyn Write> = if let Some(p) = args.get(2) {
-                match File::create(p) {
-                    Ok(f) => Box::new(BufWriter::new(f)),
-                    Err(_) => return 1,
-                }
-            } else {
-                Box::new(BufWriter::new(io::stdout()))
-            };
-            for line in &lines {
-                let mut cols = line.split('\t');
-                let c0 = cols.next().unwrap_or("");
-                let c1 = cols.next().unwrap_or("");
-                let c2 = cols.next().unwrap_or("");
-                if c0 == "DIR" || c1.is_empty() {
-                    continue;
-                }
-                if mode == "rels" {
-                    if writeln!(out, "{c1}").is_err() {
-                        return 1;
-                    }
-                } else if !c2.is_empty() && c2.bytes().all(|b| b.is_ascii_digit()) {
-                    if writeln!(out, "{c1}\t{c2}").is_err() {
-                        return 1;
-                    }
-                }
-            }
-            if out.flush().is_err() {
-                return 1;
-            }
-            0
-        }
-        _ => 2,
-    }
+        "rels" => DavColumns::Rels,
+        "sizes" => DavColumns::Sizes,
+        _ => return if read_lines_lossy(path).is_ok() { 2 } else { 1 },
+    };
+    i32::from(classified_filter(path, columns, rest.first().map(Path::new)).is_err())
 }
 
 /// Replaces `Background_application_list` dumpsys/am stack awk parsers.

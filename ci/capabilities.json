@@ -2026,7 +2026,7 @@
       "id": "hiddenapi.lsposed_hiddenapibypass.v1",
       "enabled": true,
       "required": true,
-      "detail": "AndroidHiddenApiBypass 6.1 is kept as an optional one-shot helper; failure is reported but does not fail app_process functional gates"
+      "detail": "AndroidHiddenApiBypass 6.2 (bb0757cb) is an optional one-shot helper. Failures are reported separately from app_process functional checks."
     },
     {
       "id": "hiddenapi.daemon.af_unix.v1",

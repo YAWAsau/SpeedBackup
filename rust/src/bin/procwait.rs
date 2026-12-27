@@ -4,7 +4,7 @@ use crate::speedscan::terminal_text;
 // "pidfd only, never fall back to polling for the `pid` subcommand" design
 // are reproduced exactly against c/procwait.c.
 
-use speedbackup_native_rs::{c_strerror, poll, syscall, PollFd, POLLIN, SYS_PIDFD_OPEN};
+use speedbackup_native_rs::{c_strerror, poll, syscall, PollFd, POLLHUP, POLLIN, SYS_PIDFD_OPEN};
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int};
 use std::time::Instant;
@@ -375,7 +375,31 @@ impl Drop for ScanWaitStats {
         }
     }
 }
-fn scan_wait_until(pids: &str, deadline: Instant, stats: &mut ScanWaitStats) {
+fn exit_signal(revents: i16) -> bool {
+    // A perf hangup only hints that the thread-group leader left. Invalid
+    // or errored descriptors must not bypass the normal scan pacing.
+    revents != 0 && revents & !(POLLIN | POLLHUP) == 0
+}
+
+// One immediate recheck per burst, then only while the live set shrinks.
+// Repeated hangups, PID reuse and unrelated wakeups cannot cause a busy loop.
+fn expedite_exit(hint: bool, count: usize, previous: &mut Option<usize>) -> bool {
+    if !hint {
+        *previous = None;
+        return false;
+    }
+    if previous.is_some_and(|n| count >= n) {
+        return false;
+    }
+    *previous = Some(count);
+    true
+}
+
+pub(crate) fn wait_exit_hint(pids: &str, deadline: Instant) -> bool {
+    scan_wait_until(pids, deadline, &mut ScanWaitStats::default())
+}
+
+fn scan_wait_until(pids: &str, deadline: Instant, stats: &mut ScanWaitStats) -> bool {
     let mut owned = Vec::new();
     for pid in pids
         .split(',')
@@ -388,7 +412,7 @@ fn scan_wait_until(pids: &str, deadline: Instant, stats: &mut ScanWaitStats) {
             }
             owned.push(fd);
         } else if errno_now() == ESRCH {
-            return;
+            return true;
         } // Re-scan now, never infer empty.
     }
     let mut fds: Vec<PollFd> = owned
@@ -405,25 +429,46 @@ fn scan_wait_until(pids: &str, deadline: Instant, stats: &mut ScanWaitStats) {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return;
+            return false;
         }
-        let ms = ((remaining.as_micros() + 999) / 1000).min(i32::MAX as u128) as i32;
+        let ms = remaining.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
         let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as _, ms) };
         if rc > 0 {
             stats.wakes += 1;
-            return;
+            return fds.iter().any(|fd| exit_signal(fd.revents));
         } // Exit/error/hangup all require re-scan.
         if rc == 0 {
-            return;
+            return false;
         }
         if errno_now() != EINTR {
             // Kernel restrictions must never turn an observer failure into GONE.
             // Bounded timer fallback retains the same mandatory /proc re-scan.
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             stats.fallback += 1;
-            return;
+            return false;
         }
     }
+}
+
+#[test]
+fn only_exit_signals_allow_an_immediate_rescan() {
+    for flags in [POLLIN, POLLHUP, POLLIN | POLLHUP] {
+        assert!(exit_signal(flags));
+    }
+    for flags in [0, speedbackup_native_rs::POLLERR, 0x20, POLLIN | 0x20] {
+        assert!(!exit_signal(flags));
+    }
+}
+
+#[test]
+fn repeated_exit_hints_yield_until_progress_or_timer() {
+    let mut previous = None;
+    assert!(expedite_exit(true, 3, &mut previous));
+    assert!(!expedite_exit(true, 3, &mut previous));
+    assert!(!expedite_exit(true, 4, &mut previous));
+    assert!(expedite_exit(true, 2, &mut previous));
+    assert!(!expedite_exit(false, 2, &mut previous));
+    assert!(expedite_exit(true, 2, &mut previous));
 }
 
 pub(crate) const LIVE_BEFORE_MUTATION: i32 = 75;
@@ -795,8 +840,9 @@ pub(crate) fn wait_scan_into(
         0
     };
     let mut first_empty: Option<Instant> = None;
+    let mut previous_exit_count = None;
     let mut stats = ScanWaitStats {
-        enabled: stable_ms > 0 && std::env::var("SPEEDBACKUP_PROCWAIT_STATS").as_deref() == Ok("1"),
+        enabled: stable_ms > 0 && crate::session_config::inputs().text_speedbackup_procwait_stats().as_deref() == Ok("1"),
         ..Default::default()
     };
     loop {
@@ -863,26 +909,28 @@ pub(crate) fn wait_scan_into(
             );
             return 124;
         }
-        let mut deadline = (scan_start + std::time::Duration::from_millis(20))
-            .min(start + std::time::Duration::from_millis(timeout_ms as u64));
+        let mut limit = start + std::time::Duration::from_millis(timeout_ms as u64);
         if let Some(fe) = first_empty {
-            deadline = deadline.min(fe + std::time::Duration::from_millis(stable_ms as u64));
+            limit = limit.min(fe + std::time::Duration::from_millis(stable_ms as u64));
         }
         let waiting = Instant::now();
-        // Even exit/error events or scans slower than 20ms must yield. Never
-        // extend this floor beyond the operation timeout. Slow scans regain the
-        // old 20ms rest instead of consuming almost the entire CPU slice. This changes only
-        // re-scan scheduling, never the empty-process or stable-window test.
-        let backoff_ms = if scan_start.elapsed() >= std::time::Duration::from_millis(20) {
-            20
+        // Timer-only waits and repeated hints still yield after a slow scan.
+        // Never add a sleep to a fresh exit event or past the final quiet scan.
+        let cadence = std::time::Duration::from_millis(20);
+        let backoff = if waiting.duration_since(scan_start) >= cadence {
+            cadence
         } else {
-            2
+            std::time::Duration::from_millis(2)
         };
-        let floor = (waiting + std::time::Duration::from_millis(backoff_ms))
-            .min(start + std::time::Duration::from_millis(timeout_ms as u64));
-        deadline = deadline.max(floor);
-        scan_wait_until(&pids, deadline, &mut stats);
-        std::thread::sleep(floor.saturating_duration_since(Instant::now()));
+        let floor = (waiting + backoff).min(limit);
+        let deadline = (scan_start + cadence).max(floor).min(limit);
+        let hint = scan_wait_until(&pids, deadline, &mut stats);
+        if !expedite_exit(hint, count, &mut previous_exit_count) {
+            let rest = floor.saturating_duration_since(Instant::now());
+            if !rest.is_zero() {
+                std::thread::sleep(rest);
+            }
+        }
         stats.wait_us += waiting.elapsed().as_micros();
     }
 }

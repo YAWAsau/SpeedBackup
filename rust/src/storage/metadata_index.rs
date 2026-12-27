@@ -1,8 +1,8 @@
 //! Metadata index lifecycle. Absence is different from failed reads.
 //! Use the same seed, coverage and manifest engines as the standalone CLI.
 use super::super::super::{
-    appdetails_bundle_audit_report, appdetails_bundle_manifest_report,
-    appdetails_seed_index_report, archive_pipeline, upload_ledger,
+    write_bundle_audit, BundleAudit, write_bundle_manifest, BundleManifest,
+    write_seed_index, SeedIndex, archive_pipeline, upload_ledger,
 };
 use super::*;
 use std::collections::BTreeSet;
@@ -102,15 +102,20 @@ pub(super) fn merge(stage: &Path, dest: &Path, mode: &str, items: &str) -> Resul
         independent &= seen.insert((m.dev(), m.ino()));
     }
     if independent {
+        let seed = crate::cpu_affinity::inherit();
         for result in speedbackup_native_rs::ordered_io_limit(
             &files,
             speedbackup_native_rs::metadata_workers(),
-            |(src, dst)| publish_file::publish_index(src, dst),
+            |(src, dst)| {
+                seed.event();
+                publish_file::publish_index(src, dst)
+            },
         )? {
             result?;
         }
     } else {
         for (src, dst) in &files {
+            crate::cpu_affinity::work_event();
             copy(src, dst)?;
         }
     }
@@ -283,7 +288,7 @@ impl Index<'_> {
         let fresh = j.root.join("inventory");
         let (listing, confirmed) = if cache.is_file()
             && j.tmp.join(".remote_filelist_ok").is_file()
-            && j.inventory_context("context", base).is_ok()
+            && j.inventory_matches(base).is_ok()
         {
             (cache, true)
         } else {
@@ -330,6 +335,9 @@ impl Index<'_> {
         Ok(None)
     }
     fn seed(&self, base: &str, stage: &Path, known: &str, snapshot: &str) -> Result {
+        self.seed_index(base, stage, known, snapshot, false)
+    }
+    fn seed_index(&self, base: &str, stage: &Path, known: &str, snapshot: &str, allow_missing: bool) -> Result {
         let j = self.j;
         reset(j)?;
         state(j, "unknown", "0")?;
@@ -358,20 +366,23 @@ impl Index<'_> {
                 write(&j.work.join(MISS), b"")?;
                 state(j, "missing", "0")?;
                 if outcome.is_none() {
-                    return fail("遠端缺少應用備份索引，將視為無遠端 JSON 紀錄");
+                    // Only initial backup preparation accepts confirmed absence.
+                    // A failed listing or download above is never a missing index.
+                    let message = "遠端缺少應用備份索引，將視為無遠端 JSON 紀錄";
+                    return if allow_missing { ui((log::Level::Info, "0"), message) } else { fail(message) };
                 }
             }
             Some(false) => {
                 let prefix = j.root.join("seed");
-                let args = vec![
-                    String::new(),
-                    "appdetails-seed-index".into(),
-                    text(stage)?.into(),
-                    text(&j.work.join(SEED))?.into(),
-                    text(&prefix)?.into(),
-                ];
                 let mut report = Vec::new();
-                let rc = appdetails_seed_index_report(&args, &mut report);
+                let rc = write_seed_index(
+                    SeedIndex {
+                        root: stage,
+                        seed_out: &j.work.join(SEED),
+                        out_prefix: text(&prefix)?,
+                    },
+                    &mut report,
+                );
                 j.diagnostic(&j.root.join("seed.stats"), "appdetails_seed_index.stats");
                 j.diagnostic(&j.root.join("seed.diag"), "appdetails_seed_index_bad.tsv");
                 let count = read(&j.work.join(SEED))?.lines().count();
@@ -407,8 +418,8 @@ fn cache_dir(key: &str) -> Option<PathBuf> {
 }
 fn icon_request(list: &Path, cache: &Path, mode: &str) -> Result {
     use crate::unixsock::root_daemon_client as root;
-    let socket = std::env::var("SB_ROOT_SOCKET").map_err(io::Error::other)?;
-    let origin = std::env::var("SPEEDBACKUP_WEB_ORIGIN_SOCKET")
+    let socket = crate::session_config::inputs().text_sb_root_socket().map_err(io::Error::other)?;
+    let origin = crate::session_config::inputs().text_speedbackup_web_origin_socket()
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unavailable".into());
@@ -515,19 +526,21 @@ pub(super) fn batch_icons(
     }
     Ok(())
 }
-pub(super) fn stats_bundle(j: &Session, dest: &Path) -> Result {
-    let bin = crate::native_ui::env("filepath");
+pub(super) fn stats_bundle(j: &Session, dest: &Path, listed: &str) -> Result {
+    let bin = crate::session_config::options().opt_filepath().to_owned();
     let index = Index {
         j,
         bin: Path::new(&bin),
     };
     index
-        .fetch(&j.dir, dest, "", "resolve")?
+        // Use the exact root bundle from this request's live inventory.
+        // No second recursive listing or fallback to an unlisted archive.
+        .fetch(&j.dir, dest, listed, "listed")?
         .ok_or_else(invalid)
         .map(drop)
 }
 pub(super) fn manage_seed(j: &Session, stage: &Path, name: &str, selected: bool) -> Result {
-    let bin = crate::native_ui::env("filepath");
+    let bin = crate::session_config::options().opt_filepath().to_owned();
     let index = Index {
         j,
         bin: Path::new(&bin),
@@ -545,16 +558,15 @@ pub(super) fn manage_seed(j: &Session, stage: &Path, name: &str, selected: bool)
     )
 }
 pub(super) fn publish_pruned(j: &Session, count: u64, selected: bool) -> Result {
-    use crate::native_ui::env;
     mark_dirty(j.work, "remote-orphan-prune", "bundle", count)?;
     upload(
         j,
         Policy {
             base: &j.dir,
-            expected: &env("_expected_appdetails"),
+            expected: crate::session_config::options().opt_expected_appdetails(),
             allow_empty: selected,
             shrink: true,
-            new_root: env("REMOTE_BACKUP_ROOT_MISSING") == "1",
+            new_root: crate::session_config::options().opt_remote_backup_root_missing() == "1",
         },
     )
 }
@@ -578,6 +590,7 @@ pub(super) fn merge_changes(path: &Path, updates: Vec<String>) -> Result {
     let mut known: BTreeSet<_> = old.lines().collect();
     let mut pending = String::new();
     for name in &updates {
+        crate::cpu_affinity::work_event();
         if known.insert(name.as_str()) {
             if pending.is_empty() && !old.is_empty() && !old.ends_with('\n') {
                 pending.push('\n')
@@ -625,7 +638,7 @@ fn replace_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
 }
 fn audit(j: &Session, stage: &Path, base: &str, shrink: bool) -> Result {
     let remote = if j.tmp.join(".remote_filelist_ok").is_file()
-        && j.inventory_context("context", base).is_ok()
+        && j.inventory_matches(base).is_ok()
     {
         let file = j.tmp.join(".remote_files");
         if !file.symlink_metadata()?.is_file() {
@@ -638,21 +651,22 @@ fn audit(j: &Session, stage: &Path, base: &str, shrink: bool) -> Result {
     let seed = read(&j.work.join(STATE)).unwrap_or_else(|_| "unknown".into());
     let count = read(&j.work.join(COUNT)).unwrap_or_else(|_| "0".into());
     let prefix = j.root.join("audit");
-    let args = vec![
-        String::new(),
-        "appdetails-bundle-audit".into(),
-        text(stage)?.into(),
-        text(&remote)?.into(),
-        text(&j.work.join(SEED))?.into(),
-        seed.trim().into(),
-        count.trim().into(),
-        text(&prefix)?.into(),
-        u8::from(shrink).to_string(),
-        text(&j.work.join(BASE))?.into(),
-    ];
     let mut receipt = None;
     let mut report = Vec::new();
-    let code = appdetails_bundle_audit_report(&args, &mut report, Some(&mut receipt));
+    let code = write_bundle_audit(
+        BundleAudit {
+            root: text(stage)?,
+            remote_files: text(&remote)?,
+            seed_list_path: text(&j.work.join(SEED))?,
+            seed_state_s: seed.trim(),
+            seed_count_s: count.trim(),
+            out_prefix: text(&prefix)?,
+            allow_shrink: shrink,
+            baseline_path: Some(text(&j.work.join(BASE))?),
+        },
+        &mut report,
+        Some(&mut receipt),
+    );
     for (src, dest) in [
         ("remote_payload_apps.lst", "remote_payload_apps.lst"),
         (
@@ -672,7 +686,7 @@ fn audit(j: &Session, stage: &Path, base: &str, shrink: bool) -> Result {
     let a = receipt.ok_or_else(|| error("index audit incomplete"))?;
     if let Ok(lines) = std::str::from_utf8(&report) {
         for line in lines.lines().filter(|s| clean(s)) {
-            log(line)?;
+            log(log::Level::Info, line)?;
         }
     }
     if code != 0 || !a.accepted {
@@ -744,7 +758,7 @@ pub(super) fn checkpoint(j: &Session, missing: bool) -> Result {
             base: &base,
             expected: text(&expected)?,
             allow_empty: false,
-            shrink: crate::native_ui::env("REMOTE_APPDETAILS_BUNDLE_ALLOW_SHRINK") == "1",
+            shrink: crate::session_config::options().opt_remote_appdetails_bundle_allow_shrink() == "1",
             new_root: missing,
         },
     )
@@ -767,21 +781,17 @@ fn upload(j: &Session, p: Policy) -> Result {
     ui("3", "正在檢查應用備份索引")?;
     let prefix = j.root.join("manifest");
     let permit = p.allow_empty && p.shrink;
-    let args = vec![
-        String::new(),
-        "appdetails-bundle-manifest".into(),
-        text(&root)?.into(),
-        text(&prefix)?.into(),
-        text(&j.work.join(BASE))?.into(),
-        if permit {
-            "allow-empty-manual-delete".into()
-        } else {
-            "deny-empty".into()
-        },
-        p.expected.into(),
-    ];
     let mut lines = Vec::new();
-    let code = appdetails_bundle_manifest_report(&args, &mut lines);
+    let code = write_bundle_manifest(
+        BundleManifest {
+            root: &root,
+            out_prefix: text(&prefix)?,
+            baseline_path: Some(text(&j.work.join(BASE))?),
+            allow_empty: permit,
+            expected: Some(p.expected),
+        },
+        &mut lines,
+    );
     j.diagnostic(
         &j.root.join("manifest.stats"),
         "appdetails_bundle_manifest_rust.stats",
@@ -816,7 +826,7 @@ fn upload(j: &Session, p: Policy) -> Result {
     )?;
     if !p.new_root {
         if let Err(e) = audit(j, &root, p.base, p.shrink) {
-            log(&format!("APPDETAILS_BUNDLE_AUDIT_GUARD_BLOCK reason={e}"))?;
+            log(log::Level::Error, &format!("APPDETAILS_BUNDLE_AUDIT_GUARD_BLOCK reason={e}"))?;
             return fatal(
                 j,
                 "appdetails_bundle_audit_blocked",
@@ -968,7 +978,7 @@ fn publication_requires_current_protocol_and_real_tool_directory() -> Result {
     Ok(())
 }
 pub(super) fn publish_nonstream(j: &Session, base: &str, backup: &Path, keep: bool) -> Result {
-    let path = crate::native_ui::env("filepath");
+    let path = crate::session_config::options().opt_filepath().to_owned();
     let link = Endpoint::current()?;
     let bin = publication_bin(&j.protocol, &link.protocol, Path::new(&path))?;
     let backup = text(backup)?;
@@ -999,7 +1009,7 @@ fn nonstream(index: &Index, base: &str, backup: &str, keep: &str) -> Result {
     }
     remove(&j.tmp.join(".remote_filelist_ok"))?;
     copy(&files, &j.tmp.join(".remote_files"))?;
-    j.inventory_context("bind", base)?;
+    j.bind_inventory(base)?;
     write(&j.tmp.join(".remote_filelist_ok"), b"")?;
     let name = upload_ledger::resolve_bundle(&files, true)?;
     let stage = j.work.join(STAGE);
@@ -1019,6 +1029,7 @@ fn nonstream(index: &Index, base: &str, backup: &str, keep: &str) -> Result {
     let expected = j.tmp.join(".nonstream_appdetails_expected");
     let rows = read(&selected)?;
     for (i, row) in rows.lines().enumerate() {
+        crate::cpu_affinity::work_event();
         let (saved, rel) = row.split_once('\t').ok_or_else(invalid)?;
         let label = rel
             .strip_suffix("/app_details.json")
@@ -1058,18 +1069,17 @@ fn nonstream(index: &Index, base: &str, backup: &str, keep: &str) -> Result {
     if keep != "1" && !keep.eq_ignore_ascii_case("true") {
         cleanup(j.tmp, Path::new(backup))?
     }
-    let env = crate::native_ui::env;
     if system_session::retention(
         j,
         true,
         "",
-        &env("_SELECTION_CONFIRMED_KIND"),
-        &env("backup_messages"),
-        &env("backup_calllogs"),
+        &crate::session_config::current().selection_confirmed_kind.clone(),
+        &crate::session_config::current().backup_messages.clone(),
+        &crate::session_config::current().backup_calllogs.clone(),
     )
     .is_err()
     {
-        ui("2", "舊通訊世代清理未完成，下次重試")?;
+        ui((log::Level::Warn, "2"), "舊通訊世代清理未完成，下次重試")?;
     }
     ui("1", "非串流備份 備份索引 已就緒")
 }
@@ -1097,19 +1107,29 @@ fn prepare(index: &Index<'_>, base: &str, selected: bool, missing: bool) -> Resu
     }
     let message = "預掃遠端 app_details bundle...";
     ui("3", message)?;
-    log(&format!(
+    log(log::Level::Info, &format!(
         "BUSY_STEP tag=prepare_remote_bundle_map msg={}",
         tr(message)
     ))?;
     crate::native_ui::session_notify("indeterminate", "0", "0", &tr(message));
-    if let Err(e) = index.seed(base, &stage, "", "") {
-        if read(&j.work.join(STATE))?.trim() != "missing" {
-            ui("0", "遠端 metadata 讀取失敗，禁止覆蓋既有索引")?;
-            return Err(e);
-        }
+    if let Err(e) = index.seed_index(base, &stage, "", "", true) {
+        ui("0", "遠端 metadata 讀取失敗，禁止覆蓋既有索引")?;
+        return Err(e);
     }
     let n = read(&j.work.join(COUNT))?;
     ui("2", &format!("遠端索引中有 {} 個應用的備份紀錄", n.trim()))
+}
+
+pub(super) fn fetch_known(j: &Session, base: &str, stage: &Path) -> Result {
+    let options = crate::session_config::options();
+    let index = Index {
+        j,
+        bin: Path::new(options.opt_filepath()),
+    };
+    index
+        .fetch(base, stage, "", "known")?
+        .ok_or_else(|| error("missing index"))?;
+    Ok(())
 }
 
 pub(super) fn run(j: &Session, args: &[String]) -> Result {
@@ -1391,7 +1411,7 @@ impl Health {
         }
         if hints > 0 {
             ui(
-                "2",
+                (log::Level::Warn, "2"),
                 &format!("{hints} 個app為舊版或精簡格式，或缺少次要欄位（非阻斷）"),
             )?;
             for hint in self.hints.iter().take(20) {
@@ -1404,7 +1424,7 @@ impl Health {
         if let Some((checked, total, drops)) = remote {
             if drops > 0 {
                 ui(
-                    "2",
+                    (log::Level::Warn, "2"),
                     &format!("遠端app_details無效或下載不完整 {drops} 個，已略過，不納入損壞回報"),
                 )?;
                 for dropped in &self.drops {
@@ -1444,7 +1464,7 @@ fn check(root: &Path) -> Result {
         match status {
             "OK" => (),
             "SCHEMA_WARN" => ui_raw(
-                "2",
+                (log::Level::Warn, "2"),
                 &format!(
                     "{text0}{label}{text1}",
                     text0 = tr("JSON schema 提示: "),
@@ -1573,7 +1593,7 @@ fn refresh(ix: &Index, root: &Path, base: &str, icons: bool) -> Result {
                 Ok(false) => {
                     skipped += 1;
                     ui_raw(
-                        "3",
+                        (log::Level::Warn, "3"),
                         &format!(
                             "{text0}{label}{text1}",
                             text0 = tr("跳過: "),
@@ -1587,7 +1607,7 @@ fn refresh(ix: &Index, root: &Path, base: &str, icons: bool) -> Result {
                         "0",
                         &format!("{text0}{label}", text0 = tr("重新生成失敗: ")),
                     )?;
-                    log(&format!("JSON_REFRESH_FAIL label={label} reason={e}"))?
+                    log(log::Level::Error, &format!("JSON_REFRESH_FAIL label={label} reason={e}"))?
                 }
             }
         }
@@ -1611,24 +1631,23 @@ fn refresh(ix: &Index, root: &Path, base: &str, icons: bool) -> Result {
                 .map(|n| module.join(n))
                 .find(|p| p.is_file())
             {
-                let _ = super::super::super::applist_web::build_icon_map(&[
-                    "--icon-map".into(),
-                    text(&list)?.into(),
-                    text(root)?.into(),
-                ]);
+                let _ = super::super::super::applist_web::write_icon_map(Path::new(text(&list)?), Path::new(text(root)?), false);
             }
         }
     }
     let what = if icons {
-        "遠端 icon 更新"
+        "遠端 icon 更新完成: 成功={0} 跳過={1} 失敗={2}"
     } else if remote {
-        "遠端JSON重生"
+        "遠端JSON重生完成: 成功={0} 跳過={1} 失敗={2}"
     } else {
-        "本地JSON重生"
+        "本地JSON重生完成: 成功={0} 跳過={1} 失敗={2}"
     };
-    ui(
+    ui_raw(
         if failed == 0 { "1" } else { "0" },
-        &format!("{what}完成: 成功={done} 跳過={skipped} 失敗={failed}"),
+        &tr(what)
+            .replace("{0}", &done.to_string())
+            .replace("{1}", &skipped.to_string())
+            .replace("{2}", &failed.to_string()),
     )?;
     if failed == 0 {
         Ok(())

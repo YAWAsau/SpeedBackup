@@ -159,12 +159,18 @@ pub(in super::super) struct Playback {
     previous: String,
     warned: bool,
 }
+fn skip_playing() -> bool {
+    crate::session_config::inputs().text_skip_playing_audio().as_deref() != Ok("0")
+}
 impl Playback {
     pub(in super::super) fn blocks(&mut self, pkg: &str) -> super::Result<bool> {
-        let socket = std::env::var("SB_ROOT_SOCKET").unwrap_or_default();
+        if !skip_playing() {
+            return Ok(false);
+        }
+        let socket = crate::session_config::current().sb_root_socket.clone();
         let user = root::current_user();
-        let file = std::env::var("_AUDIO_PLAYBACK_FILE").unwrap_or_default();
-        let pid_file = std::env::var("_ROOT_DAEMON_PID_FILE").unwrap_or_default();
+        let file = crate::session_config::current().audio_playback_file.clone();
+        let pid_file = crate::session_config::current().root_daemon_pid_file.clone();
         let state = if file.ends_with(&format!("/.audio_playback_{user}")) && !pid_file.is_empty() {
             Watch {
                 socket: &socket,
@@ -177,11 +183,18 @@ impl Playback {
             State::Unknown
         };
         if matches!(state, State::Unknown | State::Stale(_)) && !self.warned {
-            super::ui("0", "音訊狀態無法確認，本輪不做播放保護")?;
+            super::ui((log::Level::Warn, "0"), "音訊狀態無法確認，本輪不做播放保護")?;
             self.warned = true;
         }
         Ok(state == State::Playing)
     }
+}
+pub(in crate::speedscan) fn start_watch(socket: &str, user: &str, file: &str, pid_file: &str) -> std::io::Result<bool> {
+    if !user.parse::<u32>().is_ok_and(|n| n <= i32::MAX as u32)
+        || !file.ends_with(&format!("/.audio_playback_{user}")) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(Watch { socket, user, file, pid_file }.start())
 }
 pub(super) fn run(args: &[String]) -> i32 {
     let [socket, user, file, pid_file, pkg, previous] = args else {
@@ -200,6 +213,9 @@ pub(super) fn run(args: &[String]) -> i32 {
     };
     if pkg.is_empty() {
         return i32::from(!watch.start());
+    }
+    if !skip_playing() {
+        return 1;
     }
     let mut last = previous.clone();
     match watch.check(pkg, &mut last) {

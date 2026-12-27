@@ -70,7 +70,19 @@ impl Discovery {
                         .all(|key| proof[*key] == request[*key])
             })
     }
+    // Only a successful explicit login may enroll a MAC. Do not accept a
+    // caller-provided suffix as evidence of the peer that actually logged in.
+    pub(super) fn bind_login(&self, request: &Value) -> Option<String> {
+        if request["protocol"] != "smb" || request["reuseSaved"] == true || !self.verified(request) { return None; }
+        let id = request["identity"].as_str()?;
+        let pin = self.confirmed_peer(request);
+        bound_identity(id, pin.as_deref())
+    }
+
     pub(super) fn remember_login(&self, request: &Value) {
+        let _ = self.record_verified_peer(request);
+    }
+    fn confirmed_peer(&self, request: &Value) -> Option<String> {
         let pin = self
             .verified
             .lock()
@@ -84,14 +96,17 @@ impl Discovery {
                 .then(|| proof["_confirmedPeer"].as_str().map(str::to_owned))
                 .flatten()
             });
-        let Some(pin) = pin else {
-            return;
-        };
+        let pin = pin?;
         if Some(&pin) != peer_for(request).as_ref() {
-            return;
+            return None;
         }
+        Some(pin)
+    }
+    fn record_verified_peer(&self, request: &Value) -> Option<String> {
+        let pin = self.confirmed_peer(request)?;
         record(trust_file(request, &pin));
         record(lan_file(request));
+        Some(pin)
     }
     #[cfg(test)]
     pub fn target(&self, stream: UiStream, body: String) -> io::Result<()> {
@@ -469,7 +484,7 @@ fn run_scan(
         .and_then(|_| {
             let mut state = snapshot(&results, false);
             if !webdav_discovery::tls_available() {
-                eprintln!("DISCOVERY_TLS_UNAVAILABLE reason=platform_library");
+                log::warn!("DISCOVERY_TLS_UNAVAILABLE reason=platform_library");
                 state["warning"] = json!("無法載入系統 TLS 函式庫，HTTPS 服務需手動輸入。");
             }
             emit(state)
@@ -541,7 +556,7 @@ fn discover(
     }
     let tls_unavailable = smb && mdns && !webdav_discovery::tls_available();
     if tls_unavailable {
-        eprintln!("DISCOVERY_TLS_UNAVAILABLE reason=platform_library");
+        log::warn!("DISCOVERY_TLS_UNAVAILABLE reason=platform_library");
     }
     if smb && mdns {
         start_webdav_probe(run);
@@ -554,7 +569,7 @@ fn discover(
     };
     let lease_failed = lease.as_ref().is_some_and(|r| r.is_err());
     if lease_failed {
-        eprintln!("Android multicast lease unavailable; discovery may be incomplete");
+        log::warn!("Android multicast lease unavailable; discovery may be incomplete");
     }
     let interfaces = lan_interfaces()?;
     let daemon = if mdns {
@@ -704,12 +719,12 @@ fn start_webdav_probe(run: &Arc<Run>) {
                 .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "搜尋已結束"))
         }) {
             if !run.cancel.load(Ordering::Acquire) {
-                eprintln!("WebDAV discovery: {error}");
+                log::warn!("WebDAV discovery: {error}");
                 let _ = run.events.send(Event::Partial);
             }
         }
     }) {
-        eprintln!("LAN_WORKER_START_FAILED error={error}");
+        log::warn!("LAN_WORKER_START_FAILED error={error}");
     }
 }
 fn webdav_probe(
@@ -823,7 +838,7 @@ fn start_smb_probe(run: &Arc<Run>, enumerate: bool) {
                     }
                 }
             }
-        }) { eprintln!("LAN_WORKER_START_FAILED error={error}"); }
+        }) { log::warn!("LAN_WORKER_START_FAILED error={error}"); }
     }
     let hosts = hosts.into_iter().collect::<Vec<_>>();
     let run = run.clone();
@@ -841,7 +856,7 @@ fn start_smb_probe(run: &Arc<Run>, enumerate: bool) {
             },
         )
     }) {
-        eprintln!("LAN_WORKER_START_FAILED error={error}");
+        log::warn!("LAN_WORKER_START_FAILED error={error}");
     }
 }
 
@@ -1127,10 +1142,8 @@ fn move_identity(protocol: &str, identity: &str, original: &str, next: &str) -> 
         return false;
     }
     if protocol == "smb" {
-        return identity.strip_prefix("smb:").is_some_and(|v| {
-            v.len() == 32
-                && v.bytes().all(|c| c.is_ascii_hexdigit())
-                && !v.bytes().all(|b| b == v.as_bytes()[0])
+        return smb_identity(identity).is_some_and(|v| {
+            !v.guid.bytes().all(|b| b == v.guid.as_bytes()[0])
         });
     }
     protocol == "webdav"
@@ -1186,6 +1199,8 @@ fn trust_key(req: &Value, peer: &str) -> Option<String> {
     if identity.is_empty() || !super::super::remote_link::mac(peer) {
         return None;
     }
+    // The v1 grant already includes the observed MAC as a separate field.
+    let identity = if protocol == "smb" { identity.split('@').next()? } else { identity };
     let scope = json!([
         "v1",
         protocol,
@@ -1199,7 +1214,7 @@ fn trust_key(req: &Value, peer: &str) -> Option<String> {
     super::super::sha256_reader_hex(scope.to_string().as_bytes()).ok()
 }
 fn trust_file(req: &Value, peer: &str) -> Option<std::path::PathBuf> {
-    let root = std::path::PathBuf::from(std::env::var_os("SPEEDBACKUP_FILES")?);
+    let root = std::path::PathBuf::from(crate::session_config::inputs().os_speedbackup_files()?);
     if !root.is_absolute() {
         return None;
     }
@@ -1228,17 +1243,26 @@ fn record(path: Option<std::path::PathBuf>) {
             Ok(())
         })();
         if result.is_err() {
-            eprintln!("REMOTE_TRUST_RECORD_FAILED");
+            log::warn!("REMOTE_TRUST_RECORD_FAILED");
         }
     }
 }
-fn recorded(path: &std::path::Path) -> bool {
+// Grants and transition proofs are empty markers. Validate one lstat snapshot.
+fn valid_marker(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
+    meta.is_file() && marker_fields(meta.len(), meta.uid(), meta.mode())
+}
+
+fn marker_fields(len: u64, uid: u32, mode: u32) -> bool {
+    len == 0 && uid == 0 && mode & 0o077 == 0
+}
+
+fn recorded(path: &std::path::Path) -> bool {
     path.parent()
         .is_some_and(|dir| super::super::remote_health::private(dir).is_ok())
         && path
             .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o077 == 0)
+            .is_ok_and(|m| valid_marker(&m))
 }
 
 // Namespace gateway grants separately from v1 NIC records even if MACs coincide.
@@ -1270,6 +1294,14 @@ pub(crate) struct PeerCheck {
     direct: bool,
 }
 impl PeerCheck {
+    pub(crate) fn rotation_bound(&self) -> bool {
+        self.direct && self.request["identity"].as_str().and_then(smb_identity)
+            .and_then(|s| s.mac).as_ref() == Some(&self.peer) && self.still_bound()
+    }
+    pub(crate) fn still_bound(&self) -> bool {
+        observe_peer(&self.request, false).as_ref() == Some(&self.peer)
+    }
+
     fn cache(&self) -> Option<std::path::PathBuf> {
         let lan = self.lan.as_ref()?;
         let hash = super::super::sha256_reader_hex(
@@ -1284,7 +1316,7 @@ impl PeerCheck {
     // enroll another network or mint an unrestricted v1 peer record.
     pub(crate) fn finish(&self) -> bool {
         // The successful protocol connection already refreshed neighbour state.
-        if observe_peer(&self.request, false).as_ref() != Some(&self.peer) {
+        if !self.still_bound() {
             return false;
         }
         if self.direct {
@@ -1328,8 +1360,24 @@ pub(crate) fn inspect_peer(
 ) -> Result<PeerCheck, PeerFailure> {
     let request = json!({"protocol":protocol,"identity":id,"url":url,"user":user});
     let peer = peer_for(&request).ok_or(PeerFailure::Unavailable)?;
-    let direct = recorded(&trust_file(&request, &peer).ok_or(PeerFailure::Unavailable)?);
     let lan = lan_file(&request);
+    authorize_peer(request, peer, lan, resolved, |req, nic| {
+        Ok(recorded(&trust_file(req, nic).ok_or(PeerFailure::Unavailable)?))
+    }, recorded)
+}
+
+fn authorize_peer(
+    request: Value, peer: String, lan: Option<std::path::PathBuf>, resolved: bool,
+    direct_grant: impl FnOnce(&Value, &str) -> Result<bool, PeerFailure>,
+    granted: impl Fn(&std::path::Path) -> bool,
+) -> Result<PeerCheck, PeerFailure> {
+    let protocol = request["protocol"].as_str().ok_or(PeerFailure::MissingGrant)?;
+    let id = request["identity"].as_str().ok_or(PeerFailure::MissingGrant)?;
+    // A changed NIC can use a GUID-matched LAN grant, never a direct grant
+    // for another NIC. Rotation additionally requires the original direct binding.
+    let same_nic = protocol != "smb" || smb_identity(id).ok_or(PeerFailure::MissingGrant)?
+        .mac.is_none_or(|mac| mac == peer);
+    let direct = same_nic && direct_grant(&request, &peer)?;
     let check = PeerCheck {
         request,
         peer,
@@ -1337,8 +1385,8 @@ pub(crate) fn inspect_peer(
         direct,
     };
     (direct
-        || (check.lan.as_deref().is_some_and(recorded)
-            && (resolved || check.cache().as_deref().is_some_and(recorded))))
+        || (check.lan.as_deref().is_some_and(&granted)
+            && (resolved || check.cache().as_deref().is_some_and(granted))))
     .then_some(check)
     .ok_or(PeerFailure::MissingGrant)
 }
@@ -1350,41 +1398,59 @@ pub(crate) fn resolve_saved(args: &[String]) -> io::Result<String> {
     if !matches!(args.len(), 2 | 4 | 5) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let state = if args.len() >= 4 {
-        Some(super::Session::new(std::path::Path::new(&args[2]), false)?)
+    resolve_endpoint(&args[0], &args[1], args.get(2).zip(args.get(3)).map(|(c,p)| (c.as_str(),p.as_str())), args.len() == 5)
+}
+pub(crate) fn resolve_endpoint(identity: &str, original: &str, config: Option<(&str, &str)>, search: bool) -> io::Result<String> {
+    let configured = config.is_some();
+    let (conf, protocol) = config.unwrap_or_default();
+    let state = if configured {
+        Some(super::Session::new(std::path::Path::new(conf), false)?)
     } else {
         None
     };
-    let saved_ok = args.len() == 4
-        && args[3] == "webdav"
-        && valid_webdav_identity(&args[0], &args[1])
-        && super::super::remote_probe::probe_saved(std::path::Path::new(&args[2]), None).is_ok();
+    let saved_ok = configured && !search
+        && protocol == "webdav"
+        && valid_webdav_identity(identity, original)
+        && super::super::remote_probe::probe_saved(std::path::Path::new(conf), None).is_ok();
     let url = if saved_ok {
-        args[1].clone()
+        original.to_owned()
     } else {
-        resolve(&args[0], &args[1])?
+        match resolve(identity, original)? {
+            Target::Matched(url) => url,
+            Target::Rotate if !configured && crate::session_config::inputs().os_speedbackup_resolve_conf().is_some() => {
+                return Ok(ROTATE_SMB.into());
+            }
+            Target::Rotate if configured && protocol == "smb" => {
+                rotate_smb(std::path::Path::new(conf), identity, original, None)
+                    .map_err(|e| if rotation_reason(&e.to_string()) == "smb_identity_changed" {
+                        io::Error::new(io::ErrorKind::AddrNotAvailable, GUID_MISMATCH)
+                    } else { e })?;
+                return Ok(original.to_owned());
+            }
+            Target::Rotate => return Err(io::Error::other(GUID_MISMATCH)),
+        }
     };
     if let Some(state) = state {
-        let user = super::super::remote_control::settings(std::path::Path::new(&args[2]))?;
+        let user = super::super::remote_control::settings(std::path::Path::new(conf))?;
         let user = user
-            .get(&format!("{}_remote_user", args[3]))
+            .get(&format!("{}_remote_user", protocol))
             .map(String::as_str)
             .unwrap_or("");
         // Reuse an unchanged trusted endpoint. A new NIC at the same IP
         // still needs a live identity match and a successful protocol probe.
-        let unchanged = url == args[1];
-        if !unchanged || !trusted_peer(&args[3], &args[0], &url, user) {
+        let unchanged = url == original;
+        if !unchanged || !trusted_peer(protocol, identity, &url, user) {
             if saved_ok
-                || !allowed_move(&args[3], &args[0], &args[1], &url)
+                || !allowed_move(protocol, identity, original, &url)
                 || !super::super::remote_probe::confirm_move(
-                    std::path::Path::new(&args[2]),
-                    &args[3],
-                    &args[0],
-                    &args[1],
+                    std::path::Path::new(conf),
+                    protocol,
+                    identity,
+                    original,
                     &url,
                     None,
                 )
-                || !trusted_peer(&args[3], &args[0], &url, user)
+                || !trusted_peer(protocol, identity, &url, user)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
@@ -1394,9 +1460,9 @@ pub(crate) fn resolve_saved(args: &[String]) -> io::Result<String> {
         }
         let output = super::super::web_settings::tracked_address(
             &state.original,
-            &args[3],
-            &args[0],
-            &args[1],
+            protocol,
+            identity,
+            original,
             &url,
         )?;
         state.save_text(&output)?;
@@ -1428,7 +1494,7 @@ pub fn resolve_command(args: &[String]) -> i32 {
 // password into the UI. Resolve a fresh announcement and verify the original
 // account, port and share against an existing local grant before reuse.
 pub(crate) fn no_grant_store() -> bool {
-    std::env::var_os("SPEEDBACKUP_FILES").is_some_and(|root| {
+    crate::session_config::inputs().os_speedbackup_files().is_some_and(|root| {
         std::path::Path::new(&root)
             .join(".speedbackup/trusted-peers-v1")
             .try_exists()
@@ -1506,6 +1572,9 @@ fn enroll_selected(
         return Ok(Err("retry"));
     }
     if super::Session::new(path, false)?.original != state.original {
+        return Ok(Err("retry"));
+    }
+    if proto == "smb" && !smb_identity(id).is_some_and(|i| i.mac.is_none_or(|mac| mac == peer)) {
         return Ok(Err("retry"));
     }
     proof["user"] = json!(user);
@@ -1642,7 +1711,7 @@ fn reconnect(
     if cancel.load(Ordering::Acquire) { return Ok(Err("retry")); }
     if prompt_login { return Ok(Err("account_unverified")); }
     let Some(id) = matched else {
-        let grants = std::env::var_os("SPEEDBACKUP_FILES").is_some_and(|root| {
+        let grants = crate::session_config::inputs().os_speedbackup_files().is_some_and(|root| {
             std::path::Path::new(&root)
                 .join(".speedbackup/trusted-peers-v1")
                 .is_dir()
@@ -1679,7 +1748,7 @@ pub(crate) fn repair_tracking(
     path: &std::path::Path,
     cancel: Option<&CancelEvent>,
 ) -> io::Result<bool> {
-    let Some(root) = std::env::var_os("SPEEDBACKUP_FILES") else {
+    let Some(root) = crate::session_config::inputs().os_speedbackup_files() else {
         return Ok(false);
     };
     if !std::path::Path::new(&root)
@@ -1701,6 +1770,9 @@ pub(crate) fn repair_tracking(
 }
 
 fn identity_matches(candidate: &str, original: &str, parsed: Option<&Value>) -> bool {
+    if let (Some(a), Some(b)) = (smb_identity(candidate), smb_identity(original)) {
+        return a.guid.eq_ignore_ascii_case(b.guid);
+    }
     candidate == original
         || parsed.is_some_and(|expected| {
             serde_json::from_str::<Value>(candidate).is_ok_and(|actual| &actual == expected)
@@ -1726,13 +1798,215 @@ pub(crate) fn valid_webdav_identity(identity: &str, url: &str) -> bool {
     }) && id["hostname"].as_str().is_some_and(|s| !s.is_empty());
     id["scheme"] == scheme && (stable || named)
 }
-fn resolve(identity: &str, original: &str) -> io::Result<String> {
+// Only the health helper consumes this fixed diagnostic. Never log either GUID.
+pub(crate) const GUID_MISMATCH: &str = "SB_SMB_GUID_MISMATCH";
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SmbIdentity<'a> {
+    guid: &'a str,
+    mac: Option<String>,
+}
+
+fn unicast_mac(raw: &str) -> Option<String> {
+    let mac = raw.to_ascii_lowercase();
+    (super::super::remote_link::mac(&mac)
+        && u8::from_str_radix(&mac[..2], 16).ok()? & 1 == 0).then_some(mac)
+}
+
+pub(super) fn smb_identity(raw: &str) -> Option<SmbIdentity<'_>> {
+    let raw = raw.strip_prefix("smb:")?;
+    let (guid, mac) = match raw.split_once('@') {
+        Some((guid, mac)) => (guid, Some(unicast_mac(mac)?)),
+        None => (raw, None),
+    };
+    (guid.len() == 32 && guid.bytes().all(|b| b.is_ascii_hexdigit())
+        && !guid.bytes().all(|b| b == b'0')).then_some(SmbIdentity { guid, mac })
+}
+
+fn bound_identity(id: &str, peer: Option<&str>) -> Option<String> {
+    let parsed = smb_identity(id)?;
+    let mut value = format!("smb:{}", parsed.guid);
+    if let Some(mac) = peer.and_then(unicast_mac) {
+        value.push('@');
+        value.push_str(&mac);
+    }
+    Some(value)
+}
+
+fn rotation_id(old: &str, live: &str, peer: Option<&str>) -> Option<String> {
+    let old = smb_identity(old)?;
+    let mac = old.mac?;
+    if peer.and_then(unicast_mac)? != mac || old.guid.eq_ignore_ascii_case(live)
+        || live.len() != 32 || !live.bytes().all(|v| v.is_ascii_hexdigit())
+        || live.bytes().all(|v| v == b'0')
+    {
+        return None;
+    }
+    Some(format!("smb:{}@{mac}", live.to_ascii_lowercase()))
+}
+
+pub(crate) const ROTATE_SMB: &str = "SB_SMB_RECHECK_SAVED_PEER";
+
+// A wire hint is never a successful resolution. Re-negotiate locally, bind the
+// credentialed check to one configuration snapshot and verify the peer again.
+pub(crate) fn rotation_reason(reason: &str) -> &'static str {
+    match reason {
+        "timeout" => "timeout",
+        "connection_failed" => "connection_failed",
+        "auth_failed" => "auth_failed",
+        "password_missing" => "password_missing",
+        "share_missing" => "share_missing",
+        "share_required" => "share_required",
+        "path_missing" => "path_missing",
+        "account_unavailable" => "account_unavailable",
+        "access_denied" => "access_denied",
+        "protocol_error" => "protocol_error",
+        "server_error" => "server_error",
+        "storage_full" => "storage_full",
+        "cancelled" => "cancelled",
+        "local_error" => "local_error",
+        "invalid_address" => "invalid_address",
+        _ => "smb_identity_changed",
+    }
+}
+
+pub(crate) fn rotate_smb(
+    conf: &std::path::Path, id: &str, url: &str, cancel: Option<&CancelEvent>,
+) -> io::Result<String> {
+    rotate_with(conf, id, url, cancel, |map| {
+        super::super::remote_probe::probe_rotation(conf, cancel, map)
+    })
+}
+
+fn rotate_with(
+    conf: &std::path::Path, id: &str, url: &str, cancel: Option<&CancelEvent>,
+    probe: impl FnOnce(BTreeMap<String, String>) -> Result<String, String>,
+) -> io::Result<String> {
+    let state = super::Session::new(conf, false)?;
+    let mut fields = super::super::web_settings::parse(&state.original)?;
+    let map = fields.iter().map(|f| (f.key.clone(), f.value.clone())).collect::<BTreeMap<_,_>>();
+    let get = |k: &str| map.get(k).map(String::as_str).unwrap_or("");
+    let reject = || io::Error::other(GUID_MISMATCH);
+    if get("remote_type") != "smb" || get("remote_address_mode") != "auto"
+        || get("remote_smb_identity") != id || get("smb_url") != url
+        || get("smb_remote_user").trim().is_empty() || smb_identity(id).and_then(|i| i.mac).is_none()
+    {
+        return Err(reject());
+    }
+    let user = get("smb_remote_user");
+    let mut req = json!({"protocol":"smb","identity":id,"url":url,"user":user});
+    let (host, port) = super::super::remote_control::endpoint("smb", url)?;
+    let addr = std::net::SocketAddr::new(host.parse().map_err(|_| reject())?, port);
+    let stopped = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    let check_cancel = || if stopped() { Err(io::Error::other("cancelled")) } else { Ok(()) };
+    let observe = || -> io::Result<String> {
+        check_cancel()?;
+        let live = TcpStream::connect_timeout(&addr, Duration::from_millis(550))
+            .and_then(smb_guid).map_err(|e| io::Error::other(match e.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "timeout",
+                io::ErrorKind::InvalidData => GUID_MISMATCH,
+                _ => "connection_failed",
+            }))?;
+        check_cancel()?;
+        rotation_id(id, &live, observe_peer(&req, false).as_deref()).ok_or_else(reject)
+    };
+    let next = observe()?;
+    state.unchanged()?;
+    if !check_peer("smb", id, url, user, false).is_some_and(|c| c.rotation_bound()) {
+        return Err(reject());
+    }
+    check_cancel()?;
+    let dialect = probe(map).map_err(|reason| io::Error::other(rotation_reason(&reason)))?;
+    if observe()? != next { return Err(reject()); }
+    check_cancel()?;
+    let mac = smb_identity(&next).and_then(|i| i.mac).ok_or_else(reject)?;
+    req["identity"] = json!(next);
+    fields.iter_mut().find(|f| f.key == "remote_smb_identity").ok_or_else(reject)?.value = next;
+    let output = super::super::web_settings::serialize_fields(&fields)?;
+    state.unchanged()?;
+    let grant = trust_file(&req, &mac).ok_or_else(reject)?;
+    let transition = transfer_transition(&state.original, &output);
+    commit_rotation(&grant, transition, || {
+        check_cancel()?;
+        state.save_text(&output)
+    })?;
+    Ok(dialect)
+}
+
+// The old direct grant guarantees the private directory exists. Never publish
+// a new grant for a cancelled or rejected write, or unlink a pre-existing one.
+fn commit_rotation(
+    grant: &std::path::Path, transition: Option<std::path::PathBuf>,
+    save: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let _lock = transition_lock(grant)?;
+    let existing = recorded(grant);
+    if !existing && grant.try_exists()? {
+        return Err(io::Error::other("local_error"));
+    }
+    save()?;
+    if !existing {
+        record(Some(grant.to_owned()));
+        if !recorded(grant) { return Err(io::Error::other("local_error")); }
+    }
+    if let Some(path) = transition { record(Some(path)); }
+    Ok(())
+}
+
+// Bind a single verified rotation to both full transfer fingerprints and the
+// exact endpoint. Never use a bare MAC as a transfer identity.
+fn transition_lock(path: &std::path::Path) -> io::Result<std::fs::File> {
+    let dir = path.parent().ok_or_else(|| io::Error::other("local_error"))?;
+    super::super::remote_health::private(dir)?;
+    let file = std::fs::File::open(dir)?;
+    file.lock()?;
+    Ok(file)
+}
+fn transition_path(old: &str, new: &str, url: &str) -> Option<std::path::PathBuf> {
+    let root = std::path::PathBuf::from(crate::session_config::inputs().os_speedbackup_files()?);
+    if !root.is_absolute() || old.len()!=64 || new.len()!=64 || !url.starts_with("smb://") {
+        return None;
+    }
+    let hash = super::super::sha256_reader_hex(json!([old,new,url]).to_string().as_bytes()).ok()?;
+    Some(root.join(".speedbackup/trusted-peers-v1").join(format!("rotation-{hash}")))
+}
+fn transfer_transition(before: &str, after: &str) -> Option<std::path::PathBuf> {
+    use super::super::remote_health::transfer_from_text;
+    let (old, url) = transfer_from_text(before).ok()?;
+    let (new, endpoint) = transfer_from_text(after).ok()?;
+    if old == new || endpoint != url { return None; }
+    transition_path(&old, &new, &url)
+}
+pub(crate) fn matches_transfer(old: &str, new: &str, url: &str) -> bool {
+    if old == new { return true; }
+    let Some(path) = transition_path(old,new,url) else { return false; };
+    let Some(dir) = path.parent() else { return false; };
+    if super::super::remote_health::private(dir).is_err() { return false; }
+    let Ok(file) = std::fs::File::open(dir) else { return false; };
+    if file.lock_shared().is_err() { return false; }
+    let Ok(meta) = path.symlink_metadata() else { return false; };
+    // One metadata snapshot under the shared lock. Expiry is exclusive.
+    valid_marker(&meta)
+        && meta.modified().is_ok_and(|start| valid_transition_time(start, std::time::SystemTime::now()))
+}
+
+fn valid_transition_time(start: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(start).is_ok_and(|age| age < Duration::from_secs(86400))
+}
+
+enum Target {
+    Matched(String),
+    Rotate,
+}
+
+fn resolve(identity: &str, original: &str) -> io::Result<Target> {
     let (scheme, at, _) = authority(original)?;
+    let mut mismatch = false;
     if identity.len() > 1024 {
         return Err(io::Error::other("設備識別無效"));
     }
-    if let Some(guid) = identity.strip_prefix("smb:") {
-        if scheme != "smb" || guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if scheme == "smb" || identity.starts_with("smb:") {
+        let parsed = smb_identity(identity).ok_or_else(|| io::Error::other("SMB 設備識別無效"))?;
+        if scheme != "smb" {
             return Err(io::Error::other("SMB 設備識別無效"));
         }
         // Fast path only accepts a matching GUID; a recycled IP is not trusted.
@@ -1741,8 +2015,17 @@ fn resolve(identity: &str, original: &str) -> io::Result<String> {
             .or_else(|_| format!("{at}:445").parse());
         if let Ok(addr) = addr {
             if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(180)) {
-                if smb_guid(stream).is_ok_and(|v| v == guid) {
-                    return Ok(original.into());
+                if let Ok(live) = smb_guid(stream) {
+                    if live.eq_ignore_ascii_case(parsed.guid) {
+                        return Ok(Target::Matched(original.into()));
+                    }
+                    if parsed.mac.is_some() {
+                        let req = json!({"protocol":"smb","url":original});
+                        if rotation_id(identity, &live, observe_peer(&req, false).as_deref()).is_some() {
+                            return Ok(Target::Rotate);
+                        }
+                    }
+                    mismatch = true;
                 }
             }
         }
@@ -1805,8 +2088,8 @@ fn resolve(identity: &str, original: &str) -> io::Result<String> {
                         if let Ok(stream) =
                             TcpStream::connect_timeout(&addr, Duration::from_millis(180))
                         {
-                            if let Some(guid) = identity.strip_prefix("smb:") {
-                                if !smb_guid(stream).is_ok_and(|v| v == guid) {
+                            if let Some(SmbIdentity { guid, .. }) = smb_identity(identity) {
+                                if !smb_guid(stream).is_ok_and(|v| v.eq_ignore_ascii_case(guid)) {
                                     continue;
                                 }
                             }
@@ -1820,8 +2103,11 @@ fn resolve(identity: &str, original: &str) -> io::Result<String> {
             Ok(())
         });
     cancel.store(true, Ordering::Release);
+    if mismatch && found.is_none() && crate::session_config::inputs().os_speedbackup_resolve_conf().is_some() {
+        eprintln!("{GUID_MISMATCH}");
+    }
     result?;
-    found.ok_or_else(|| io::Error::other("未找到原先選定的設備"))
+    found.map(Target::Matched).ok_or_else(|| io::Error::other("未找到原先選定的設備"))
 }
 
 #[cfg(test)]
@@ -1986,6 +2272,41 @@ mod tests {
         assert!(discovery.current.lock().unwrap().is_none());
     }
     #[test]
+    fn guid_rotation_requires_a_saved_matching_unicast_mac() {
+        let old = "smb:0123456789abcdef0123456789abcdef";
+        let new = "abcdef0123456789abcdef0123456789";
+        let mac = "02:ab:cd:ef:01:02";
+        let bound = bound_identity(old, Some(mac)).unwrap();
+        assert_eq!(bound_identity(old, None).as_deref(), Some(old));
+        assert_eq!(rotation_id(&bound, new, Some("02:AB:CD:EF:01:02")), Some(format!("smb:{new}@{mac}")));
+        assert!(rotation_id(old, new, Some(mac)).is_none());
+        assert!(rotation_id(&bound, new, None).is_none());
+        assert!(rotation_id(&bound, new, Some("02:ab:cd:ef:01:03")).is_none());
+        assert!(rotation_id(&bound, &old[4..], Some(mac)).is_none());
+        assert!(identity_matches(old, &bound, None));
+        assert!(!identity_matches(&format!("smb:{new}"), &bound, None));
+        for bad in ["", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "01:ab:cd:ef:01:02",
+                    "02:ab:cd:ef:01:xx", "02:ab:cd:ef:01", "02:ab:cd:ef:01:02@x"] {
+            assert!(smb_identity(&format!("{old}@{bad}")).is_none());
+            assert!(rotation_id(&bound, new, Some(bad)).is_none());
+        }
+    }
+    #[test]
+    #[ignore = "requires a real SMB endpoint, negotiate only"]
+    fn reconnect_after_transport_close() {
+        let addr: std::net::SocketAddr = std::env::var("SB_TEST_SMB").unwrap().parse().unwrap();
+        let url = format!("smb://{addr}/");
+        let guid = smb_guid(TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap()).unwrap();
+        for value in [guid.clone(),guid.to_uppercase()] {
+            assert!(matches!(resolve(&format!("smb:{value}"), &url).unwrap(), Target::Matched(v) if v == url));
+        }
+        let changed = format!("{}{}", if guid.starts_with('0') {"1"} else {"0"}, &guid[1..]);
+        let peer = peer_for(&json!({"protocol":"smb","url":url})).expect("direct peer");
+        let bound = format!("smb:{changed}@{peer}");
+        assert!(matches!(resolve(&bound, &url).unwrap(), Target::Rotate));
+        assert!(!smb_guid(TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap()).unwrap().eq_ignore_ascii_case(&changed));
+    }
+    #[test]
     fn smb_identity_rejects_truncated_error_and_non_smb() {
         let mut b = vec![0; 128];
         b[..4].copy_from_slice(b"\xfeSMB");
@@ -2096,7 +2417,7 @@ mod tests {
     fn live_account_grants_are_separate() {
         let addr: std::net::SocketAddrV4 = std::env::var("SPEEDBACKUP_TEST_PEER")
             .unwrap().parse().unwrap();
-        let root = std::path::PathBuf::from(std::env::var_os("SPEEDBACKUP_FILES").unwrap());
+        let root = std::path::PathBuf::from(crate::session_config::inputs().os_speedbackup_files().unwrap());
         assert!(root.is_absolute() && root.starts_with("/data/local/tmp"));
         std::fs::create_dir(&root).unwrap();
         let guid = "0123456789abcdef0123456789abcdef";
@@ -2108,13 +2429,121 @@ mod tests {
             let req = json!({"protocol":proto,"identity":id,"url":url,"user":"first"});
             let peer = peer_for(&req).expect("direct peer");
             record(trust_file(&req, &peer));
+            if proto == "smb" && std::env::var_os("SB_TEST_SMB").is_some() {
+                let conf = root.join("reboot.conf");
+                let bound = bound_identity(&id, Some(&peer)).unwrap();
+                let config = format!("backup_location=remote\nremote_type=smb\nremote_address_mode=auto\nremote_smb_identity={bound}\nsmb_url={url}\nsmb_remote_user=first\n");
+                std::fs::write(&conf, &config).unwrap();
+                for (test_id, test_url) in [(&id, &url), (&bound, &format!("{url}2"))] {
+                    assert!(rotate_with(&conf, test_id, test_url, None, |_| panic!("unexpected login")).is_err());
+                }
+                for reason in ["timeout", "connection_failed", "auth_failed", "path_missing", "cancelled"] {
+                    let err = rotate_with(&conf, &bound, &url, None, |_| Err(reason.into())).unwrap_err();
+                    assert_eq!(err.to_string(), reason);
+                }
+                let old = super::super::super::remote_health::transfer_target(&conf).unwrap().0;
+                assert_eq!(std::fs::read_to_string(&conf).unwrap(), config);
+                let result = rotate_with(&conf, &bound, &url, None, |_| Ok("3.1.1".into())).unwrap();
+                assert_eq!(result, "3.1.1");
+                let settings = super::super::super::remote_control::settings(&conf).unwrap();
+                let next = &settings["remote_smb_identity"];
+                assert_ne!(next, &bound);
+                let new = super::super::super::remote_health::transfer_target(&conf).unwrap().0;
+                assert_ne!(old, new);
+                assert!(matches_transfer(&old, &new, &url));
+                assert!(!matches_transfer(&new, &old, &url));
+                assert!(!matches_transfer(&old, &new, &format!("{url}2")));
+                assert!(next.ends_with(&format!("@{peer}")));
+                assert!(trusted_peer("smb", next, &url, "first"));
+                assert!(!trusted_peer("smb", next, &url, "second"));
+                assert!(matches!(resolve(next, &url).unwrap(), Target::Matched(v) if v == url));
+            }
             let check = inspect_peer(proto, &id, &url, "first", false).ok().unwrap();
             assert!(check.direct && check.finish());
+            if proto == "smb" && check.lan.is_some() {
+                let migrated = format!("{id}@02:10:20:30:40:50");
+                let scoped = check_peer(proto, &migrated, &url, "first", true).unwrap();
+                assert!(!scoped.direct && !scoped.rotation_bound());
+                assert!(check_peer(proto, &migrated, &url, "second", true).is_none());
+                assert!(scoped.finish());
+                assert!(check_peer(proto, &migrated, &url, "first", false).is_some());
+            }
             for resolved in [false, true] {
                 assert!(matches!(inspect_peer(proto, &id, &url, "second", resolved),
                     Err(PeerFailure::MissingGrant)));
             }
             assert!(check_peer(proto, &id, &url, "first", false).is_some());
+        }
+    }
+
+    #[test]
+    fn smb_rotation_ttl_boundary() {
+        let day = Duration::from_secs(86400);
+        let start = std::time::UNIX_EPOCH + day;
+        assert!(valid_transition_time(start, start));
+        assert!(valid_transition_time(start, start + day - Duration::from_nanos(1)));
+        assert!(!valid_transition_time(start, start + day));
+        assert!(!valid_transition_time(start, start + day + Duration::from_secs(1)));
+        assert!(!valid_transition_time(start, start - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn smb_cross_nic_without_network() {
+        let req = json!({"protocol":"smb","identity":"smb:0123456789abcdef0123456789abcdef@02:10:20:30:40:50",
+            "user":"test","url":"smb://192.168.1.1/share"});
+        let gateway = std::path::PathBuf::from("/test/lan-scope");
+        for lan in [true,false] {
+            for cached in [true,false] {
+                for resolved in [true,false] {
+                    let result = authorize_peer(req.clone(), "02:10:20:30:40:51".into(), Some(gateway.clone()),
+                        resolved, |_,_| panic!("must not reuse a direct grant across NICs"),
+                        |path| if path == gateway { lan } else { cached });
+                    assert_eq!(result.is_ok(), lan && (resolved || cached));
+                    if let Ok(check) = result { assert!(!check.direct && !check.rotation_bound()); }
+                }
+            }
+        }
+        assert!(authorize_peer(req, "02:10:20:30:40:51".into(), None, true, |_,_| Ok(true), |_|true).is_err());
+    }
+
+    #[test]
+    fn grant_marker_requires_empty_private_root_file() {
+        assert!(marker_fields(0, 0, 0o600));
+        assert!(!marker_fields(1, 0, 0o600));
+        assert!(!marker_fields(u64::MAX, 0, 0o600));
+        assert!(!marker_fields(0, 2000, 0o600));
+        assert!(!marker_fields(0, 0, 0o640));
+        assert!(!marker_fields(0, 0, 0o601));
+    }
+
+    #[test]
+    fn smb_rotation_rejected_commit_keeps_prior_grants() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("sb-grant-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let grant = dir.join("grant");
+        let proof = dir.join("proof");
+        for existing in [false,true] {
+            if existing { record(Some(grant.clone())); }
+            for cause in ["cancelled","write failed"] {
+                let err = commit_rotation(&grant,Some(proof.clone()),||Err(io::Error::other(cause))).unwrap_err();
+                assert_eq!(err.to_string(),cause);
+                assert_eq!(grant.exists(),existing);
+                assert!(!proof.exists());
+            }
+        }
+        std::fs::remove_file(grant).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn rotation_error_allowlist_never_forwards_details() {
+        for reason in ["timeout","connection_failed","auth_failed","path_missing","cancelled"] {
+            assert_eq!(rotation_reason(reason),reason);
+        }
+        for reason in [GUID_MISMATCH,"address_changed","account_unverified","unexpected details"] {
+            assert_eq!(rotation_reason(reason),"smb_identity_changed");
         }
     }
 

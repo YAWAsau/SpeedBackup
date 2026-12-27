@@ -92,24 +92,24 @@ pub(super) fn apply(
     {
         return Err(invalid());
     }
-    let worker = env("LOCAL_POOL_JOB_DIR");
+    let worker = crate::session_config::current().local_pool_job_dir.clone();
     let index = Path::new(&worker)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    if env("SPEEDBACKUP_RUN_TMPDIR_OWN") != "1"
+    if crate::session_config::options().opt_speedbackup_run_tmpdir_own() != "1"
         || !owns(
-            Path::new(&env("SPEEDBACKUP_RUN_TMPDIR")),
+            Path::new(&crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default()),
             j.tmp,
-            &env("LOCAL_POOL_JOB_DIR"),
+            &crate::session_config::current().local_pool_job_dir.clone(),
             &index,
         )
     {
         return Err(invalid());
     }
     let start = Instant::now();
-    let socket = env("SB_ROOT_SOCKET");
-    let result = repair([user, pkg, &owner, dest, &env("sdk")], prefix, |args| {
+    let socket = crate::session_config::current().sb_root_socket.clone();
+    let result = repair([user, pkg, &owner, dest, crate::session_config::options().opt_sdk()], prefix, |args| {
         let client = crate::unixsock::root_daemon_client::Client { socket: &socket };
         let reply = client
             .args("hiddenapi", "restoreInternalPermissions", args)
@@ -128,7 +128,7 @@ pub(super) fn apply(
         let group = format!("{}{owner}", tr("設置用戶組"));
         let context = tr("selinux上下文設置");
         let ok = tr("成功");
-        let pair = env("SPEEDBACKUP_RESTORE_PERMISSION_STATUS_PAIR") != "0";
+        let pair = crate::session_config::options().opt_speedbackup_restore_permission_status_pair() != "0";
         let paired = pair
             && crate::native_ui::paired_status(
                 [&format!("{group}{ok}"), &format!("{context}{ok}")],
@@ -138,7 +138,7 @@ pub(super) fn apply(
             if !paired {
                 ui_raw("1", &format!("{msg}{}", tr("成功")))?;
             }
-            log(&format!("OK: {msg}"))?;
+            log(log::Level::Info, &format!("OK: {msg}"))?;
         }
         if paired {
             "paired"
@@ -146,7 +146,7 @@ pub(super) fn apply(
             "separate"
         }
     };
-    log(&format!("RESTORE_PERMISSIONS_WRAPPER_TIMING package={pkg} payload={entry} uidLookupMs={lookup} nativeCallMs={native} statusMs={} mode={mode} rc={} timingRelation=within-ownership_selinux_and_status",started.elapsed().as_millis(),u8::from(result.is_err())))?;
+    log(crate::sblog::outcome(result.is_ok()), &format!("RESTORE_PERMISSIONS_WRAPPER_TIMING package={pkg} payload={entry} uidLookupMs={lookup} nativeCallMs={native} statusMs={} mode={mode} rc={} timingRelation=within-ownership_selinux_and_status",started.elapsed().as_millis(),u8::from(result.is_err())))?;
     result
 }
 #[test]
@@ -227,7 +227,7 @@ pub(super) fn media_root(path: &Path, user: &str) -> Result {
         if !same && (created.uid(), created.gid()) != (0, 0) {
             return Err(invalid());
         }
-        eprintln!(
+        log::warn!(
             "MEDIA_ROOT_REPAIR path={} owner={}:{} mode=0700",
             path.display(),
             created.uid(),

@@ -27,8 +27,8 @@
   },
   "Miuix": {
     "repository": "https://github.com/compose-miuix-ui/miuix",
-    "commit": "797f6c2eda876f8985b26fd76e98ccec3adb2e1b",
-    "version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+    "commit": "cef338e9f1f8f069f821711ecef6964a41279bc2",
+    "version": "0.9.5-cef338e-sb6-SNAPSHOT",
     "patch": "patches/miuix-deferred-predictive-back.patch",
     "tests": "Android compilation",
     "adaptations": [
@@ -38,7 +38,7 @@
       "Search patch retained for reference only. The app uses inline search."
     ],
     "gesture_patch": "patches/miuix-pager-release-delta.patch",
-    "ui_version": "0.9.5-797f6c2-sb5-SNAPSHOT",
+    "ui_version": "0.9.5-cef338e-sb6-SNAPSHOT",
     "legacy_icons_version": "0.9.5-b00169b-sb1-SNAPSHOT",
     "legacy_icon_patch": "patches/miuix-legacy-icon-abi.patch",
     "legacy_basic_icons": {

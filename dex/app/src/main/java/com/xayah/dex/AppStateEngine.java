@@ -68,6 +68,14 @@ import dev.rikka.tools.refine.Refine;
  * HiddenApiUtil token-section AppState protocol has been removed.
  */
 public final class AppStateEngine {
+    private static final class Syntax {
+        static final java.util.regex.Pattern IDENTIFIER = java.util.regex.Pattern.compile("[A-Za-z0-9_.:-]+");
+        static final java.util.regex.Pattern PACKAGE_TOKEN = java.util.regex.Pattern.compile("[A-Za-z0-9_.-]+");
+        static final java.util.regex.Pattern QUALIFIED_PACKAGE = java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+");
+        static final java.util.regex.Pattern APP_OP = java.util.regex.Pattern.compile("android:[a-z][a-z0-9_]*");
+        static final java.util.regex.Pattern HEX64 = java.util.regex.Pattern.compile("[0-9a-f]{64}");
+    }
+
     public static final int SCHEMA_VERSION = 2;
     public static final int DAEMON_PROTOCOL_VERSION = 1;
     public static final String ENGINE_VERSION = DexBuildInfo.VERSION;
@@ -149,14 +157,44 @@ public final class AppStateEngine {
         final PackageManager packageManager;
         final PackageManagerHidden packageManagerHidden;
         final AppOpsManagerHidden appOpsManager;
+        private final android.os.IBinder packages;
+        private final android.os.IBinder operations;
+
+        // Prefer the proxy actually held by the manager. OEM implementations
+        // can hide the field, in which case watch the system service itself.
+        private static android.os.IBinder endpoint(Object manager, String field, String name) throws Exception {
+            for (Class<?> c = manager.getClass(); c != null; c = c.getSuperclass()) {
+                try {
+                    java.lang.reflect.Field f = c.getDeclaredField(field);
+                    f.setAccessible(true);
+                    Object service = f.get(manager);
+                    if (service instanceof android.os.IInterface) {
+                        return ((android.os.IInterface) service).asBinder();
+                    }
+                    break;
+                } catch (NoSuchFieldException inherited) {
+                    // The implementation may be a vendor subclass.
+                } catch (IllegalAccessException | SecurityException unavailable) {
+                    break;
+                }
+            }
+            return (android.os.IBinder) HiddenApiServices.binder(name);
+        }
+
+        boolean alive() {
+            return packages != null && operations != null
+                    && packages.isBinderAlive() && operations.isBinderAlive();
+        }
 
         RuntimeServices(Context context, PackageManager packageManager,
                         PackageManagerHidden packageManagerHidden,
-                        AppOpsManagerHidden appOpsManager) {
+                        AppOpsManagerHidden appOpsManager) throws Exception {
             this.context = context;
             this.packageManager = packageManager;
             this.packageManagerHidden = packageManagerHidden;
             this.appOpsManager = appOpsManager;
+            packages = endpoint(packageManager, "mPM", HiddenApiServices.SERVICE_PACKAGE);
+            operations = endpoint(appOpsManager, "mService", HiddenApiServices.SERVICE_APP_OPS);
         }
     }
 
@@ -218,7 +256,7 @@ public final class AppStateEngine {
     private AppStateEngine() {
     }
 
-    /** Initializes Context and Binder-backed services once before daemon READY. */
+    /** Resolve services only on demand, after the daemon has published READY. */
     @SuppressLint("ServiceCast")
     public static void initializeRuntime() throws Exception {
         runtimeServices();
@@ -227,10 +265,12 @@ public final class AppStateEngine {
     @SuppressLint("ServiceCast")
     private static RuntimeServices runtimeServices() throws Exception {
         RuntimeServices cached = RUNTIME_SERVICES;
-        if (cached != null) return cached;
+        if (cached != null && cached.alive()) return cached;
         synchronized (RUNTIME_LOCK) {
             cached = RUNTIME_SERVICES;
-            if (cached != null) return cached;
+            if (cached != null && cached.alive()) return cached;
+            // This is a lookup, never a retry of a failed package mutation.
+            RUNTIME_SERVICES = null;
             Context context = HiddenApiHelper.initializeContext();
             PackageManager packageManager = PackageManagerUtil.getPackageManager(context).packageManager();
             PackageManagerHidden packageManagerHidden = Refine.unsafeCast(packageManager);
@@ -240,6 +280,7 @@ public final class AppStateEngine {
                 throw new IllegalStateException("APP_OPS_SERVICE unavailable");
             }
             cached = new RuntimeServices(context, packageManager, packageManagerHidden, appOpsManager);
+            if (!cached.alive()) throw new android.os.DeadObjectException();
             RUNTIME_SERVICES = cached;
             return cached;
         }
@@ -659,7 +700,7 @@ public final class AppStateEngine {
         addCapability(capabilities, "notification.speedbackup_status", true, false, "notifyBatch");
         addCapability(capabilities, "notification.inline_small_icon.v1", true, true, "notifyBatch uses inline SpeedBackup archive-check small icon for pure classes.dex runtime");
         addCapability(capabilities, "notification.brand_color.v1", true, true, "notifyBatch sets SpeedBackup accent color #2F6FED on Notification.Builder");
-        addCapability(capabilities, "hiddenapi.lsposed_hiddenapibypass.v1", true, true, "AndroidHiddenApiBypass 6.1 is kept as an optional one-shot helper; failure is reported but does not fail app_process functional gates");
+        addCapability(capabilities, "hiddenapi.lsposed_hiddenapibypass.v1", true, true, "AndroidHiddenApiBypass 6.2 (bb0757cb) is an optional one-shot helper. Failures are reported separately from app_process functional checks.");
         addCapability(capabilities, "hiddenapi.daemon.af_unix.v1", true, true, "getPackageUid+getInstallSourceInfo+forceStopPackageBatch");
         addCapability(capabilities, "hiddenapi.force_stop_package_batch.daemon.v1", true, true, "single-package-or-batch-force-stop-via-hiddenapi-daemon");
         addCapability(capabilities, "hiddenapi.daemon.response_body.capture.fix.v1", true, true, "ping+forceStopPackageBatch-body-returned-on-socket");
@@ -1072,6 +1113,12 @@ public final class AppStateEngine {
     }
 
     @SuppressLint("ServiceCast")
+    static Set<String> pickerActivePackages(int userId) throws Exception {
+        RunningProcessSnapshot snapshot = getForegroundProcessSnapshot(runtimeServices().context,
+                userId, Collections.<String>emptySet(), true);
+        return indexForegroundProcesses(snapshot.processes, userId).keySet();
+    }
+
     static EngineResponse foregroundState(int userId, List<String> packageNames) {
         List<String> packages = dedupePackages(packageNames);
         if (packages.isEmpty()) {
@@ -1602,7 +1649,7 @@ public final class AppStateEngine {
 
     private static String safeSettingsKey(String raw) {
         String v = safe(raw).trim();
-        if (v.matches("[A-Za-z0-9_.:-]+") && !v.startsWith(".") && !v.contains("..")) return v;
+        if (Syntax.IDENTIFIER.matcher(v).matches() && !v.startsWith(".") && !v.contains("..")) return v;
         throw new IllegalArgumentException("unsafe settings key: " + safe(v));
     }
 
@@ -1651,7 +1698,7 @@ public final class AppStateEngine {
     }
 
     private static boolean isValidPackageName(String pkg) {
-        return pkg != null && pkg.matches("[A-Za-z0-9_.-]+") && !pkg.startsWith(".") && !pkg.contains("..") && pkg.contains(".");
+        return pkg != null && Syntax.PACKAGE_TOKEN.matcher(pkg).matches() && !pkg.startsWith(".") && !pkg.contains("..") && pkg.contains(".");
     }
 
     private static final class HomePick {
@@ -1790,7 +1837,7 @@ public final class AppStateEngine {
         if (pkg.isEmpty() || resolver) return false;
         if ("android".equals(pkg)) return false;
         if (pkg.indexOf('/') >= 0) return false;
-        return pkg.matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+");
+        return Syntax.QUALIFIED_PACKAGE.matcher(pkg).matches();
     }
 
     private static boolean isResolverActivity(String packageName, String activityName) {
@@ -2247,7 +2294,7 @@ public final class AppStateEngine {
         String value = processName.trim();
         int colon = value.indexOf(':');
         if (colon > 0) value = value.substring(0, colon);
-        return value.matches("[A-Za-z0-9_.-]+") ? value : "";
+        return Syntax.PACKAGE_TOKEN.matcher(value).matches() ? value : "";
     }
 
     private static final Pattern IMPORTANCE_WORD = Pattern.compile(
@@ -2414,6 +2461,7 @@ public final class AppStateEngine {
                 String packageName = stringMember(desired, "packageName");
                 JsonObject result;
                 try {
+                    if (!runtime.alive()) throw new android.os.DeadObjectException();
                     result = verifyOnly
                             ? verifyPackageState(realPm, pmHidden, appOps, user, userId, packageName,
                             desired, playStore, playServices, idleWhitelist)
@@ -2688,6 +2736,7 @@ public final class AppStateEngine {
             // PACKAGE_USAGE_STATS, DUMP, etc.) as runtime=true. Android correctly rejects
             // grant/revoke for those with "not a changeable permission type". The AppOp and
             // flags remain restorable; the permission grant itself is not a failure.
+            int matchedGrantFlags = -1;
             if ((runtime || development) && changeableGrant && !specialAccessOp) {
                 try {
                     if (!recordedBoolean(permission.get("granted"))) {
@@ -2706,6 +2755,7 @@ public final class AppStateEngine {
                                 "platform-fixed grant retained; expected=" + granted + " actual=" + liveGranted + " liveFlags=" + liveFlags);
                         continue;
                     } else if (liveGranted == granted) {
+                        matchedGrantFlags = liveFlags;
                         report.success("permissionGrant", name, "grant already matched");
                     } else {
                         if (granted) pmHidden.grantRuntimePermission(packageName, name, user);
@@ -2735,8 +2785,8 @@ public final class AppStateEngine {
                                 "skipped non-restorable custom permission flags=" + flags
                                         + " mask=" + permissionMask);
                     } else {
-                        PermissionCompat.updatePermissionFlags(pmHidden, packageName, name,
-                                permissionMask, flags & permissionMask, userId, user);
+                        updatePermissionFlagsIfNeeded(pmHidden, packageName, name, permissionMask,
+                                flags, userId, user, matchedGrantFlags);
                         report.success("permissionFlags", name, "flags=" + flags + " mask=" + permissionMask);
                     }
                 } catch (Throwable e) {
@@ -2752,6 +2802,13 @@ public final class AppStateEngine {
                 }
             }
             if (op != AppOpsManagerHidden.OP_NONE) {
+                // Private op 164 must never be written. Only a fully recorded,
+                // independently verified no-op can avoid a partial result.
+                if (isNonRestorablePermissionAppOp(name, op)
+                        && privateOverlayMatches(appOps, uid, packageName, name, op, permission)) {
+                    report.success("permissionAppOp", name, "private AppOp unchanged, verified read-only");
+                    continue;
+                }
                 if (!recordedModes(permission, "appOpMode") || isNonRestorableOtherAppOp(op, publicOpName(op))
                         || isNonRestorablePermissionAppOp(name, op)
                         || AppOpsManagerHidden.permissionToOpCode(name) != op) {
@@ -2778,7 +2835,8 @@ public final class AppStateEngine {
             }
         }
 
-        if (deferredLocationAppOps != null) {
+        if (deferredLocationAppOps != null && !restoreSharedLocation(
+                deferredLocationAppOps, pmHidden, appOps, userId, uid, packageName, report)) {
             for (JsonElement element : deferredLocationAppOps) {
                 JsonObject permission = element.getAsJsonObject();
                 restoreRuntimePermissionAppOp(appOps, uid, packageName, permission,
@@ -2827,7 +2885,7 @@ public final class AppStateEngine {
                     report.skippedUnsupported("otherAppOp", name);
                     continue;
                 }
-                if (name.matches("android:[a-z][a-z0-9_]*")) {
+                if (Syntax.APP_OP.matcher(name).matches()) {
                     // Distinguish a platform-rejected name from a resolver/transport failure.
                     try {
                         AppOpsManagerHidden.strOpToOp(name);
@@ -2992,6 +3050,79 @@ public final class AppStateEngine {
     private static boolean isLocationPermission(String name, int op) {
         return (op == 1 && "android.permission.ACCESS_FINE_LOCATION".equals(name))
                 || (op == 0 && "android.permission.ACCESS_COARSE_LOCATION".equals(name));
+    }
+
+    // Legacy Android shares the coarse switch with fine. Clearing each
+    // package op separately clears the same switch twice. Match the full
+    // recorded pair before handling it as a single operation.
+    private static boolean restoreSharedLocation(JsonArray rows, PackageManagerHidden pm,
+            AppOpsManagerHidden ops, int userId, int uid, String pkg, OperationReport report) {
+        if (rows.size() != 2 || !AppOpsCompat.sharesLocationSwitch()) return false;
+        String[] names = new String[2];
+        for (JsonElement entry : rows) {
+            JsonObject row = entry.getAsJsonObject();
+            int op = savedOp(row, "appOp");
+            String name = stringMember(row, "name");
+            if (!isLocationPermission(name, op) || names[op] != null || row.has("appOpRestoreMode")
+                    || !AppOpModePolicy.sharedLocationRow(op, jsonBooleanIs(row.get("granted"), false),
+                            nullableIntMember(row, "appOpMode"), nullableIntMember(row, "packageMode"),
+                            nullableIntMember(row, "uidMode"), nullableIntMember(row, "appOpStoredMode"))) {
+                return false;
+            }
+            names[op] = name;
+        }
+        String checking = "shared_location";
+        try {
+            if (!exclusiveAppUid(uid, pkg)) throw new SecurityException("unverified UID");
+            for (int op = 0; op < 2; ++op) {
+                checking = names[op];
+                if (permissionGrantedNow(pm, pkg, names[op], userId)
+                        || AppOpsManagerHidden.permissionToOpCode(names[op]) != op
+                        || !Integer.valueOf(0).equals(AppOpsCompat.tryGetDefaultMode(op))) {
+                    throw new SecurityException("unverified location policy");
+                }
+            }
+            checking = names[0];
+            Integer liveUid = AppOpsCompat.tryGetUidModeRaw(ops, 0, uid, AppStateEngine::publicOpName);
+            Integer coarse = AppOpsCompat.tryGetPackageModeRaw(ops, 0, uid, pkg);
+            // Refuse unknown or more restrictive modes. Never write UID ALLOW.
+            if (liveUid == null || (liveUid != 4 && liveUid != 0)
+                    || coarse == null || (coarse != 0 && coarse != 3)) {
+                throw new SecurityException("unexpected shared switch state");
+            }
+            checking = names[1];
+            if (!Integer.valueOf(3).equals(AppOpsCompat.tryGetPackageModeRaw(ops, 1, uid, pkg))) {
+                throw new SecurityException("unexpected shared switch state");
+            }
+            checking = names[0];
+            if (liveUid != 4) AppOpsCompat.setUidMode(ops, 0, uid, 4, AppStateEngine::publicOpName);
+            if (!Integer.valueOf(4).equals(AppOpsCompat.tryGetUidModeRaw(ops, 0, uid, AppStateEngine::publicOpName))) {
+                throw new SecurityException("UID location mode not confirmed");
+            }
+            if (coarse != 0 && !Integer.valueOf(0).equals(
+                    AppOpsCompat.tryGetPackageModeOrFrameworkDefault(ops, 0, uid, pkg))) {
+                ops.setMode(0, uid, pkg, 0);
+            }
+            for (int op = 0; op < 2; ++op) {
+                checking = names[op];
+                Integer mode = tryGetOpMode(ops, op, uid, pkg);
+                // Omitted coarse rows must resolve to the recorded framework
+                // default. An explicit DEFAULT entry is a different value.
+                Integer raw = op == 0 ? AppOpsCompat.tryGetPackageModeOrFrameworkDefault(ops, op, uid, pkg)
+                        : AppOpsCompat.tryGetPackageModeRaw(ops, op, uid, pkg);
+                Integer atUid = AppOpsCompat.tryGetUidModeRaw(ops, op, uid, AppStateEngine::publicOpName);
+                if (permissionGrantedNow(pm, pkg, names[op], userId) || !Integer.valueOf(0).equals(mode)
+                        || !Integer.valueOf(4).equals(atUid) || !Integer.valueOf(op == 0 ? 0 : 3).equals(raw)) {
+                    report.note("permissionAppOp", names[op], ResultCode.VERIFY_MISMATCH,
+                            "shared location readback uid=" + atUid + " package=" + raw + " effective=" + mode);
+                } else {
+                    report.success("permissionAppOp", names[op], "shared location denied uid=4 package=" + raw + " effective=0");
+                }
+            }
+        } catch (Throwable failure) {
+            report.failure("permissionAppOp", checking, failure);
+        }
+        return true;
     }
 
     private static int runtimePermissionExpectedMode(JsonObject state, int op) {
@@ -3225,12 +3356,78 @@ public final class AppStateEngine {
                 && Integer.valueOf(AppOpsManagerHidden.MODE_ALLOWED).equals(AppOpsCompat.tryGetDefaultMode(op));
     }
 
+    // A vendor extension is not part of the portable 0..4 mode domain.
+    // Probe once per process, only on a non-standard row. Never infer semantics
+    // from the handset, an operation number or a translated backup label.
+    private static final class AskSupport {
+        static final boolean AVAILABLE = detect();
+        private static boolean detect() {
+            try {
+                Class<?> api = android.app.AppOpsManager.class;
+                java.lang.reflect.Field ask = api.getDeclaredField("MODE_ASK");
+                ask.setAccessible(true);
+                java.lang.reflect.Method name = api.getDeclaredMethod("modeToName", int.class);
+                name.setAccessible(true);
+                return ask.getInt(null) == 5 && "ask".equals(name.invoke(null, 5));
+            } catch (Exception | LinkageError unavailable) {
+                return false;
+            }
+        }
+    }
+
+    private static boolean askValue(JsonElement e) {
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isNumber()
+                && "5".equals(e.getAsString());
+    }
+
+    private static boolean packageAsk(JsonObject row) {
+        return "package".equals(stringMember(row, "scope"))
+                && askValue(row.get("mode")) && askValue(row.get("packageMode"))
+                && optionalMode(row.get("uidMode")) && optionalMode(row.get("appOpRestoreMode"))
+                && optionalMode(row.get("appOpStoredMode"));
+    }
+
+    // Called only after savedOtherOp validated the vendor name on the target.
+    // Never mirror an extension to the UID or accept effective-only drift.
+    private static void restorePackageAsk(AppOpsManagerHidden ops, int uid, String pkg,
+                                          JsonObject row, int op, String key, OperationReport report) {
+        Integer wantedUid = nullableIntMember(row, "uidMode");
+        if (wantedUid != null && !wantedUid.equals(AppOpsCompat.tryGetUidModeRaw(
+                ops, op, uid, AppStateEngine::publicOpName))) {
+            report.mismatch("otherAppOp", key, "vendor UID scope differs or unavailable");
+            return;
+        }
+        Integer old = AppOpsCompat.tryGetPackageModeRaw(ops, op, uid, pkg);
+        if (old == null || old < 0 || old > 5) {
+            report.note("otherAppOp", key, ResultCode.PARTIAL, "unknown target package mode");
+            return;
+        }
+        if (old != 5) ops.setMode(op, uid, pkg, 5);
+        if (Integer.valueOf(5).equals(AppOpsCompat.tryGetPackageModeRaw(ops, op, uid, pkg))
+                && ops.unsafeCheckOpRawNoThrow(op, uid, pkg) == 5
+                && (wantedUid == null || wantedUid.equals(AppOpsCompat.tryGetUidModeRaw(
+                        ops, op, uid, AppStateEngine::publicOpName)))) {
+            report.success("otherAppOp", key, old == 5 ? "ask unchanged" : "ask restored");
+        } else {
+            report.mismatch("otherAppOp", key, "vendor ask readback mismatch");
+        }
+    }
+
     private static void restoreScopedAppOp(AppOpsManagerHidden appOps, int uid, String packageName,
                                            JsonObject state, int op, String effectiveField,
                                            String category, String key, boolean mirrorUidWhenUnknown,
                                            OperationReport report) {
         try {
             if (!recordedModes(state, effectiveField)) {
+                if ("otherAppOp".equals(category) && key.startsWith("MIUI:")
+                        && isCanonicalMiuiOp(state, key) && packageAsk(state)
+                        && (key.equals(stringMember(state, "publicName"))
+                            || (stringMember(state, "publicName").isEmpty()
+                                && key.equals(stringMember(state, "appOpPublicName"))))
+                        && AskSupport.AVAILABLE) {
+                    restorePackageAsk(appOps, uid, packageName, state, op, key, report);
+                    return;
+                }
                 report.note(category, key, ResultCode.PARTIAL, "unavailable AppOp mode");
                 return;
             }
@@ -3839,8 +4036,14 @@ public final class AppStateEngine {
                     continue;
                 }
             }
+            // Never verify an unresolved OEM name against an unrelated operation
+            // that happens to use the same number on this ROM.
+            if (foreignOpName(savedName)) {
+                addMismatch(mismatches, "otherAppOps." + entry.getKey(), e, null, "unresolved vendor AppOp identity");
+                continue;
+            }
             int targetOp = entry.getKey();
-            if (savedName.matches("android:[a-z][a-z0-9_]*")) {
+            if (Syntax.APP_OP.matcher(savedName).matches()) {
                 targetOp = savedOtherOp(e);
                 if (targetOp == AppOpsManagerHidden.OP_NONE) {
                     try {
@@ -3856,8 +4059,16 @@ public final class AppStateEngine {
             }
             if (isNonRestorableOtherAppOp(targetOp, publicOpName(targetOp))) continue;
             JsonObject a = actual.get(targetOp);
+            if (!savedName.startsWith("MIUI:") && !recordedModes(e, "mode")) {
+                addMismatch(mismatches, "otherAppOps." + targetOp, e, null, "unsupported AppOp mode");
+                continue;
+            }
             if (savedName.startsWith("MIUI:")) {
                 int op = entry.getKey();
+                if (!recordedModes(e, "mode") && !(packageAsk(e) && AskSupport.AVAILABLE)) {
+                    addMismatch(mismatches, "otherAppOps." + op, e, null, "unsupported vendor mode");
+                    continue;
+                }
                 Integer pkgMode = AppOpsCompat.tryGetPackageModeRaw(appOps, op, uid, packageName);
                 Integer uidMode = AppOpsCompat.tryGetUidModeRaw(appOps, op, uid, AppStateEngine::publicOpName);
                 String path = "otherAppOps." + op;
@@ -3869,7 +4080,11 @@ public final class AppStateEngine {
                 try {
                     effective = appOps.unsafeCheckOpRawNoThrow(op, uid, packageName);
                 } catch (NoSuchMethodError unavailable) {
-                    notes.add("MIUI raw AppOp verification unavailable: " + op);
+                    if (packageAsk(e)) {
+                        addMismatch(mismatches, path + ".mode", e.get("mode"), null, "raw verification unavailable");
+                    } else {
+                        notes.add("MIUI raw AppOp verification unavailable: " + op);
+                    }
                     continue;
                 }
                 if (effective != intMember(e, "mode", AppOpsManagerHidden.MODE_DEFAULT))
@@ -4176,6 +4391,16 @@ public final class AppStateEngine {
         }
     }
 
+    private static void updatePermissionFlagsIfNeeded(PackageManagerHidden pmHidden, String packageName,
+                                                       String name, int permissionMask, int flags, int userId,
+                                                       UserHandle user, int matchedGrantFlags) throws Exception {
+        int desired = flags & permissionMask;
+        // Only a successful read for this unchanged grant is usable. A grant or
+        // revoke can change flags itself, so it always takes the write path.
+        if (matchedGrantFlags >= 0 && (matchedGrantFlags & permissionMask) == desired) return;
+        PermissionCompat.updatePermissionFlags(pmHidden, packageName, name, permissionMask, desired, userId, user);
+    }
+
     private static boolean permissionGrantedNow(PackageManagerHidden pm, String pkg, String permission, int userId) {
         PackageInfo fresh = pm.getPackageInfoAsUser(pkg, PackageManager.GET_PERMISSIONS, userId);
         if (fresh != null && fresh.requestedPermissions != null && fresh.requestedPermissionsFlags != null) {
@@ -4359,7 +4584,7 @@ public final class AppStateEngine {
 
         JsonObject specialAccess;
         try {
-            specialAccess = collectSpecialAccess(appOps, packageInfo);
+            specialAccess = collectSpecialAccess(appOps, packageInfo, objectMember(verifyExpected, "specialAccess"));
             root.add("specialAccess", specialAccess);
             for (Map.Entry<String, JsonElement> entry : specialAccess.entrySet()) {
                 JsonObject row = entry.getValue().getAsJsonObject();
@@ -4446,6 +4671,27 @@ public final class AppStateEngine {
         if (requested == null) return out;
         for (int i = 0; i < requested.length; i++) {
             String permissionName = requested[i];
+            int protection = -1;
+            int protectionFlags = 0;
+            try {
+                int[] info = permissionProtection(realPm, permissionName);
+                protection = info[0];
+                protectionFlags = info[1];
+            } catch (Throwable ignored) {
+            }
+            int op = AppOpsManagerHidden.OP_NONE;
+            try {
+                op = AppOpsManagerHidden.permissionToOpCode(permissionName);
+            } catch (Throwable ignored) {
+            }
+            boolean managedBySpecialAccess = op != AppOpsManagerHidden.OP_NONE
+                    && specialManagedOps.contains(op);
+            // Ordinary install-time permissions without a recorded AppOp never
+            // reach the snapshot. Avoid fetching flags that would be discarded.
+            boolean record = protection == PermissionInfo.PROTECTION_DANGEROUS
+                    || (!managedBySpecialAccess && (op != AppOpsManagerHidden.OP_NONE
+                    || (protectionFlags & PermissionInfo.PROTECTION_FLAG_DEVELOPMENT) != 0));
+            if (!record) continue;
             JsonObject item = new JsonObject();
             item.addProperty("name", permissionName);
             item.addProperty("nameCn", java.util.Objects.toString(permissionName, ""));
@@ -4458,25 +4704,10 @@ public final class AppStateEngine {
             } catch (Throwable e) {
                 item.addProperty("flagsError", failureMessage(e));
             }
-            int protection = -1;
-            int protectionFlags = 0;
-            try {
-                int[] info = permissionProtection(realPm, permissionName);
-                protection = info[0];
-                protectionFlags = info[1];
-            } catch (Throwable ignored) {
-            }
             item.addProperty("protection", protection);
             item.addProperty("protectionFlags", protectionFlags);
             item.addProperty("runtime", protection == PermissionInfo.PROTECTION_DANGEROUS);
             item.addProperty("development", (protectionFlags & PermissionInfo.PROTECTION_FLAG_DEVELOPMENT) != 0);
-            int op = AppOpsManagerHidden.OP_NONE;
-            try {
-                op = AppOpsManagerHidden.permissionToOpCode(permissionName);
-            } catch (Throwable ignored) {
-            }
-            boolean managedBySpecialAccess = op != AppOpsManagerHidden.OP_NONE
-                    && specialManagedOps.contains(op);
             item.addProperty("appOp", managedBySpecialAccess ? AppOpsManagerHidden.OP_NONE : op);
             if (!managedBySpecialAccess && op != AppOpsManagerHidden.OP_NONE) {
                 String appOpPublicName = publicOpName(op);
@@ -4491,12 +4722,7 @@ public final class AppStateEngine {
                 handledOps.add(op);
                 rawOps.remove(op);
             }
-            if ((!managedBySpecialAccess && op != AppOpsManagerHidden.OP_NONE)
-                    || protection == PermissionInfo.PROTECTION_DANGEROUS
-                    || (!managedBySpecialAccess
-                    && (protectionFlags & PermissionInfo.PROTECTION_FLAG_DEVELOPMENT) != 0)) {
-                out.add(item);
-            }
+            out.add(item);
         }
         return out;
     }
@@ -4526,6 +4752,26 @@ public final class AppStateEngine {
         // android:unknown(154/155)), so they are not safe user-facing state to restore.
         if (op == 154 || op == 155) return true;
         return publicName != null && publicName.startsWith("android:unknown(");
+    }
+
+    private static boolean privateOverlayMatches(AppOpsManagerHidden ops, int uid, String pkg,
+                                                 String name, int op, JsonObject row) {
+        try {
+            if (!recordedModes(row, "appOpMode") || !validMode(row.get("packageMode"))
+                    || !validMode(row.get("uidMode")) || row.has("appOpRestoreMode")
+                    || !"android:system_application_overlay".equals(stringMember(row, "appOpName"))
+                    || !stringMember(row, "appOpName").equals(publicOpName(op))
+                    || AppOpsManagerHidden.permissionToOpCode(name) != op) return false;
+            Integer effective = tryGetOpMode(ops, op, uid, pkg);
+            Integer storedPackage = AppOpsCompat.tryGetPackageModeRaw(ops, op, uid, pkg);
+            Integer storedUid = AppOpsCompat.tryGetUidModeRaw(ops, op, uid, AppStateEngine::publicOpName);
+            return effective != null && storedPackage != null && storedUid != null
+                    && effective == intMember(row, "appOpMode", -1)
+                    && storedPackage == intMember(row, "packageMode", -1)
+                    && storedUid == intMember(row, "uidMode", -1);
+        } catch (Throwable unavailable) {
+            return false;
+        }
     }
 
     private static boolean isNonRestorablePermissionAppOp(String permissionName, int op) {
@@ -4559,13 +4805,18 @@ public final class AppStateEngine {
         }
     }
 
-    private static JsonObject collectSpecialAccess(AppOpsManagerHidden appOps, PackageInfo packageInfo) {
+    private static JsonObject collectSpecialAccess(AppOpsManagerHidden appOps, PackageInfo packageInfo,
+                                                   JsonObject verifySpecial) {
         JsonObject out = new JsonObject();
         for (SpecialAccessDescriptor descriptor : SPECIAL_ACCESS) {
+            boolean requested = isSpecialAccessRequested(descriptor, packageInfo);
+            // A backup records every descriptor. Verification needs both sides
+            // of manifest drift, including a grant no longer requested here.
+            if (verifySpecial != null && !requested
+                    && !booleanMember(objectMember(verifySpecial, descriptor.key), "requested", false)) continue;
             JsonObject item = new JsonObject();
             int op = resolveOp(descriptor.publicName);
             boolean supported = op != AppOpsManagerHidden.OP_NONE;
-            boolean requested = isSpecialAccessRequested(descriptor, packageInfo);
             item.addProperty("keyCn", java.util.Objects.toString(descriptor.key, ""));
             item.addProperty("publicName", descriptor.publicName);
             item.addProperty("publicNameCn", java.util.Objects.toString(descriptor.publicName, ""));
@@ -4874,12 +5125,14 @@ public final class AppStateEngine {
         if (AppOpsCompat.hasUnsafeRawCheck()) {
             try {
                 return appOps.unsafeCheckOpRawNoThrow(op, uid, packageName);
-            } catch (Throwable ignored) {
+            } catch (Throwable failure) {
+                AppOpsCompat.throwIfRemoteFailure(failure);
             }
         }
         try {
             return appOps.checkOpNoThrow(op, uid, packageName);
-        } catch (Throwable ignored) {
+        } catch (Throwable failure) {
+            AppOpsCompat.throwIfRemoteFailure(failure);
         }
         return null;
     }
@@ -4892,9 +5145,16 @@ public final class AppStateEngine {
         return mode;
     }
 
+    private static boolean foreignOpName(String name) {
+        return !name.isEmpty() && !name.startsWith("android:") && !name.startsWith("MIUI:");
+    }
+
     private static boolean isCanonicalMiuiOp(JsonObject state, String name) {
+        JsonElement raw = state.get("op");
+        if (raw == null || !raw.isJsonPrimitive() || !raw.getAsJsonPrimitive().isNumber()) return false;
         Integer op = nullableIntMember(state, "op");
-        return op != null && op >= 0 && ("MIUI:" + op).equals(name);
+        return op != null && op >= 0 && Integer.toString(op).equals(raw.getAsString())
+                && ("MIUI:" + op).equals(name);
     }
 
     private static int savedOtherOp(JsonObject state) {
@@ -5266,8 +5526,8 @@ public final class AppStateEngine {
     private static boolean verifiedRotation(JsonObject diagnostics, String saved, String current, PackageInfo info) {
         if (Build.VERSION.SDK_INT < 28 || Build.VERSION.SDK_INT >= 33 || info == null
                 || info.signingInfo == null || info.signingInfo.hasMultipleSigners()
-                || current == null || !current.matches("[0-9a-f]{64}") || saved == null
-                || !(saved.startsWith(current + ",") || saved.matches("[0-9a-f]{64}")) || saved.length() > 1039
+                || current == null || !Syntax.HEX64.matcher(current).matches() || saved == null
+                || !(saved.startsWith(current + ",") || Syntax.HEX64.matcher(saved).matches()) || saved.length() > 1039
                 || diagnostics == null || (diagnostics.has("multipleSigners")
                 && !new com.google.gson.JsonPrimitive(false).equals(diagnostics.get("multipleSigners")))) return false;
         try {
@@ -5336,8 +5596,8 @@ public final class AppStateEngine {
         if (saved == null || saved.isEmpty() || saved.length() > current.length()) return false;
         String[] source = saved.split(",", -1);
         String[] target = current.split(",", -1);
-        for (String hash : source) if (!hash.matches("[0-9a-f]{64}")) return false;
-        for (String hash : target) if (!hash.matches("[0-9a-f]{64}")) return false;
+        for (String hash : source) if (!Syntax.HEX64.matcher(hash).matches()) return false;
+        for (String hash : target) if (!Syntax.HEX64.matcher(hash).matches()) return false;
         if (multiple) {
             Set<String> signers = new HashSet<>(Arrays.asList(source));
             return signers.size() == source.length && source.length == target.length

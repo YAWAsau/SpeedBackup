@@ -1,9 +1,21 @@
-"""Detect native terminal messages that bypass the product OpenCC renderer."""
+"""Check terminal rendering and Android language selection without an emulator."""
+import base64
+import json
 import re
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
+if __package__:
+    from .kotlin_fixture import run_kotlin_fixture
+else:
+    from kotlin_fixture import run_kotlin_fixture
+
 ROOT = Path(__file__).resolve().parents[1] / "rust/src"
+WEB = ROOT.parents[1] / "webview/app/src/main/java"
+LANGUAGES = ROOT.parents[1] / "i18n"
+ASSETS = WEB.parent / "assets/i18n"
 # Two pre-existing notices are frozen with the install-verification module.
 LEGACY = {
     'eprintln!("舊版工作仍在執行，請先結束後重試")',
@@ -110,6 +122,215 @@ class NativeLanguage(unittest.TestCase):
         for code in ('ui("1", "完成")', 'writeln!(writer, "測試")',
                      'ui_raw("0", &format!("{}{path}", tr("失敗")))'):
             self.assertFalse(list(violations(code, 'new.rs')), code)
+
+
+class WebViewLanguage(unittest.TestCase):
+    def test_system_preference_and_first_frame(self):
+        # Compile the actual Java class. A catalog call before the first frame
+        # must fail this fixture, even on a locale with a valid dictionary.
+        probe = r"""
+package io.github.yawasau.speedbackup.webview;
+import android.content.Context;
+import java.util.*;
+class NativeAppearance {
+    static String saved;
+    NativeAppearance(Context c) {}
+    void loadLocal() {}
+    Map<String,String> getValues() { return Collections.singletonMap("language", saved); }
+}
+class NativeCatalog {
+    static NativeCatalog Companion;
+    NativeCatalog get(Context c) { throw new AssertionError(); }
+    String text(String value, String locale) { throw new AssertionError(); }
+}
+class Probe {
+    static void expect(String want, String got) {
+        if (!want.equals(got)) throw new AssertionError(want+" != "+got);
+    }
+    static void system(String tag, String expected) {
+        Locale.setDefault(Locale.forLanguageTag(tag));
+        expect(expected, NativeLanguage.systemDefault());
+        expect(expected, NativeLanguage.normalize("auto"));
+        expect(expected, NativeLanguage.normalize(null));
+        expect(expected, NativeLanguage.normalize("unknown"));
+    }
+    static void manual(String code, String... inputs) {
+        for (String input : inputs) {
+            expect(code, NativeLanguage.preference(input));
+            expect(code, NativeLanguage.normalize(input));
+            NativeAppearance.saved = input;
+            expect(code, NativeLanguage.saved(new Context()));
+        }
+    }
+    static void opening(String locale, String display) {
+        NativeLanguage.set(locale);
+        expect(locale, NativeLanguage.get());
+        expect(display, NativeLanguage.openingText());
+        boolean wide = Set.of("zh-Hant","zh-Hans","ja").contains(locale);
+        if (wide != NativeLanguage.fullWidth(locale)) throw new AssertionError(locale);
+    }
+    public static void main(String[] args) {
+        for (String tag : List.of("zh-TW","zh-HK","zh-MO","zh-Hant-SG")) system(tag,"zh-Hant");
+        for (String tag : List.of("zh-CN","zh-Hans","zh-SG")) system(tag,"zh-Hans");
+        system("ru-RU","ru"); system("fr-FR","en"); system("en-US","en");
+        system("id-ID","id"); system("in-ID","id");
+        system("pt-BR","pt-BR"); system("pt-PT","pt-BR");
+        system("es-ES","es"); system("es-419","es"); system("ja-JP","ja");
+        manual("zh-Hant","0","zh-Hant","zh_TW","zh-TW"); manual("zh-Hans","1","zh-Hans","zh-CN","zh_CN");
+        manual("en","2","en"); manual("ru","3","ru");
+        manual("id","in","id","id_ID","in-ID","ID-id"); manual("pt-BR","pt","pt_BR","PT-pt");
+        manual("es","es","ES_mx","es-419"); manual("ja","ja","JA_jp","ja-JP");
+        for (String bad : List.of("auto","","4","7","ind","ptx","java","español","../ru"))
+            expect("auto",NativeLanguage.preference(bad));
+        NativeAppearance.saved="auto";
+        expect("ja",NativeLanguage.saved(new Context()));
+        system("pt-PT","pt-BR");
+        expect("pt-BR",NativeLanguage.saved(new Context()));
+"""
+        for code in ("zh-Hant", "zh-Hans", "en", "ru", "id", "pt-BR", "es", "ja"):
+            file = {"zh-Hant": "zh-TW", "zh-Hans": "zh-CN"}.get(code, code)
+            labels = json.loads((LANGUAGES / f"{file}.json").read_bytes())
+            label = json.dumps(labels["正在開啟…"], ensure_ascii=False)
+            probe += f'        opening("{code}", {label});\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Path(tmp) / "Context.java"
+            ctx.write_text("package android.content; public class Context {}", encoding="utf8")
+            src = Path(tmp) / "Probe.java"
+            src.write_text(probe + "    }\n}\n", encoding="utf8")
+            subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp, str(ctx), str(src),
+                            str(WEB / "NativeLanguage.java")], check=True)
+            subprocess.run(["java", "-cp", tmp, "io.github.yawasau.speedbackup.webview.Probe"], check=True)
+
+    def test_simplified_asset_covers_java_opencc_differences(self):
+        # Java and the backend use different phrase rules. In particular,
+        # the Java fallback can turn 排程備份 into 调度备份 rather than 定时备份.
+        # Include multiline keys without interpreting their control characters.
+        helper = WEB / "com/xayah/dex"
+        expected = json.loads((LANGUAGES / "zh-CN.json").read_bytes())
+        asset = json.loads((ASSETS / "zh-CN.json").read_bytes())
+        probe = """
+import com.xayah.dex.CCHelper;
+import java.io.*;
+import java.util.Base64;
+import static java.nio.charset.StandardCharsets.UTF_8;
+class Convert {
+    public static void main(String[] args) throws IOException {
+        CCHelper cc = new CCHelper();
+        BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, UTF_8));
+        for (String line; (line = reader.readLine()) != null;) {
+            String key = new String(Base64.getDecoder().decode(line), UTF_8);
+            System.out.println(Base64.getEncoder().encodeToString(cc.t2s(key).getBytes(UTF_8)));
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Convert.java"
+            src.write_text(probe, encoding="utf8")
+            dependencies = ["CCHelper.java", "OpenCcPhrases.java", "OpenCcPhraseData.java"]
+            subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp, str(src),
+                            *(str(helper / name) for name in dependencies)], check=True)
+            data = b"\n".join(base64.b64encode(key.encode()) for key in expected)
+            output = subprocess.check_output(["java", "-cp", tmp, "Convert"], input=data)
+        actual = output.splitlines()
+        self.assertEqual(len(expected), len(actual))
+        for key, encoded in zip(expected, actual):
+            fallback = base64.b64decode(encoded).decode()
+            if fallback != expected[key]:
+                with self.subTest(key=key):
+                    self.assertEqual(asset.get(key), expected[key])
+
+    def test_language_menu_and_catalog_switches(self):
+        # Exercise the production catalog, replacing only platform services
+        # and asset I/O. Deferring asset reads matters for cold UI startup.
+        src = (WEB / "NativeCatalog.kt").read_text(encoding="utf8")
+        options = src[src.index("internal val nativeLanguageOptions"):src.index("/** Static data")]
+        catalog = src[src.index("    private inner class LocaleTable"):src.index("    fun localize(")]
+        auth = (WEB / "AppRootAuthorization.kt").read_text(encoding="utf8")
+        value = auth[auth.index("    fun value()"):auth.index("    @JvmStatic fun resume")]
+        keys = ("語言", "記憶體", "備份", "未知", "跟隨系統", "系統可用實體容量 {0} GiB",
+                "找不到符合「{0}」的設定項目。", "沒有符合「{0}」的項目",
+                "此設定不包含 {0} 地址欄位，請返回手動設定。", "清單過長，另有 {0} 筆未顯示",
+                "排程備份", "任務即時進度 (Live Updates)", "App Root 授權", "已授權",
+                "未授權（點按重試）", "無法確認（點按重試）", "檢查中…")
+
+        def literal(value):
+            return json.dumps(value, ensure_ascii=False).replace("$", r"\$")
+
+        assets = []
+        for locale in ("zh-CN", "en", "ru", "id", "pt-BR", "es", "ja"):
+            table = json.loads((ASSETS / f"{locale}.json").read_bytes())
+            expected = json.loads((LANGUAGES / f"{locale}.json").read_bytes())
+            for key in keys:
+                self.assertEqual(table[key], expected[key], (locale, key))
+            rows = ", ".join(literal(k) + " to " + literal(table[k]) for k in keys)
+            assets.append(f'"i18n/{locale}.json" to mapOf({rows})')
+        root_status = 'object RootStatus { var state="checking"\n' + value + '}\n'
+        fixture = options + root_status + "val assets=mapOf(" + ",\n".join(assets) + ")\n" + r"""
+object NativeLanguage {
+    var current="en"
+    fun get()=current
+    fun normalize(s:String)=s
+    fun isChinese(s:String)=s=="zh-Hans" || s=="zh-Hant"
+}
+class Catalog {
+    val opened=mutableListOf<String>()
+    private val language=object {
+        fun t2s(s:String)="S:$s"
+        fun s2t(s:String)="T:$s"
+    }
+    private val nativeSettingIconLabels=mapOf("語言" to "language")
+    private val nativeHomeIconLabels=mapOf("記憶體" to "memory")
+    private fun loadI18nMap(path:String):Map<String,String> {
+        opened.add(path)
+        return assets.getValue(path)
+    }
+""" + catalog + r"""
+}
+fun main() {
+    check(nativeLanguageOptions.map { it.first } ==
+        listOf("auto","zh-Hant","zh-Hans","en","ru","id","pt-BR","es","ja"))
+    val names=listOf("繁體中文","简体中文","English","Русский","Bahasa Indonesia","Português (Brasil)","Español","日本語")
+    check(nativeLanguageOptions.drop(1).map { it.second } == names)
+    val c=Catalog()
+    for ((locale,_) in nativeLanguageOptions) {
+        for (name in names) check(c.text(name,locale)==name)
+    }
+    val fields=listOf("找不到符合「{0}」的設定項目。","沒有符合「{0}」的項目",
+                      "此設定不包含 {0} 地址欄位，請返回手動設定。","清單過長，另有 {0} 筆未顯示")
+    val raw="使用者 · {0} / 備份:  name"
+    for (key in fields) {
+        val query=key.replace("{0}",raw)
+        check(c.text(query,"zh-Hant")==query)
+    }
+    check(c.opened.isEmpty())
+    val loaded=linkedSetOf<String>()
+    for (id in listOf("id","ja","en","es","pt-BR","ru","zh-Hans","ja","id")) {
+        NativeLanguage.current=id
+        val asset=if(id=="zh-Hans") "i18n/zh-CN.json" else "i18n/$id.json"
+        val table=assets.getValue(asset)
+        fun label(s:String)=table.getValue(s)
+        for ((key,value) in table) check(c.text(key,id)==value)
+        check(c.text(nativeLanguageOptions.first().second,id)==label("跟隨系統"))
+        for ((state,key) in listOf("granted" to "已授權", "denied" to "未授權（點按重試）",
+                                   "unavailable" to "無法確認（點按重試）", "checking" to "檢查中…")) {
+            RootStatus.state=state
+            check(c.text(RootStatus.value(),id)==label(key))
+        }
+        for (key in fields) check(c.text(key.replace("{0}",raw),id)==label(key).replace("{0}",raw))
+        loaded.add(asset)
+        check(c.opened==loaded.toList())
+        if(id=="zh-Hans") continue
+        check(c.settingIconKey(label("語言"))=="language")
+        check(c.homeIconKey(label("記憶體"))=="memory")
+        check(c.groupOrder(label("備份"))==0)
+        val memory=label("系統可用實體容量 {0} GiB").replace("{0}","7.59")
+        check(c.text("未知 · 系統可用實體容量 7.59 GiB\n語言",id)==label("未知")+" · "+memory+"\n"+label("語言"))
+        check(c.text("語言：data:  name",id)==label("語言")+(if(id=="ja") "：" else ": ")+"data:  name")
+    }
+}
+"""
+        run_kotlin_fixture(fixture)
 
 
 if __name__ == '__main__':

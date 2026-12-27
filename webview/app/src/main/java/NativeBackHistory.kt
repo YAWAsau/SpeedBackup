@@ -45,19 +45,31 @@ internal class NativeBackHistory(context:Context) {
         val route=nativeDocumentRoute(data)
         val explicit=data.optString("backRoute")
         val managed=data.optBoolean("returnToMenu")
+        fun allowed(parent:JSONObject,parentRoute:String=nativeDocumentRoute(parent)):Boolean {
+            val screen=parent.optJSONObject("screen")
+            if(parent.optBoolean("prompt") || parent.optBoolean("menuHandoff") || parent.optBoolean("finished") ||
+                parent.has("overlay") || parent.has("picker") || screen?.has("dialog")==true)return false
+            return nativePreviewParentAllowed(route,parentRoute,explicit,managed,
+                parent.has("menu"),parent.has("schedule"),screen?.optString("key").orEmpty(),
+                data.has("speedtest"),data.optBoolean("remoteManagementPicker"))
+        }
         // Only live, controller-declared submenus are valid parents across
         // document addresses. Never treat a progress console as a destination.
         if(data.has("menu"))branch=null
-        if(managed&&explicit.isEmpty()){
+        // Cache a nested branch just once per child, independently of the
+        // last ordinary menu. Repeated frames never rewrite a live snapshot.
+        val branchParent=if(managed&&explicit.isEmpty()){
             val nested=branch
             if(nested!=null&&when(nativeDocumentRoute(nested.data)){
                 "branch:diagnostics"->data.has("speedtest")
                 "branch:manage"->data.optBoolean("remoteManagementPicker")
                 else->false
-            })return nested
-        }
+            })nested else null
+        }else null
         val key=address+"\n"+stable(route,data.optString("epoch"))+"\n"+stable(explicit,data.optString("epoch"))+"\n"+managed
-        val live=if(explicit.isNotEmpty())visited[address+"\n"+explicit] ?: (if(route.startsWith("local-restore:") && explicit in setOf("menu::","local-restore:sets")) visited.values.lastOrNull{nativeDocumentRoute(it.data)==explicit} else null) else if(managed)menu else null
+        if(branchParent!=null && lastKey==key && lastParent===branchParent && allowed(branchParent.data))return branchParent
+        val candidate=if(explicit.isNotEmpty())visited[address+"\n"+explicit] ?: (if(route.startsWith("local-restore:") && explicit in setOf("menu::","local-restore:sets")) visited.values.lastOrNull{nativeDocumentRoute(it.data)==explicit} else null) else if(managed)branchParent ?: menu else null
+        val live=candidate?.takeIf{allowed(it.data)}
         // Revisiting the same child can have a different live parent after
         // a tab change. Prefer that exact snapshot over disk.
         if(key!=lastKey || (live!=null && live!==lastParent)){
@@ -72,10 +84,10 @@ internal class NativeBackHistory(context:Context) {
                     }else{
                         val saved=JSONObject(NativeStateCipher.open(synchronized(diskLock){file.readFully()}.decodeToString()))
                         val previous=nativeDocumentRoute(saved)
-                        if(explicit.isNotEmpty()){
-                            require(stable(previous,saved.getString("epoch"))==stable(explicit,data.getString("epoch")))
-                            saved.put("sectionRoute",explicit)
-                        }else require(saved.has("menu"))
+                        val restored=if(explicit.isEmpty())previous else requireNotNull(
+                            nativeSavedParentRoute(previous,saved.getString("epoch"),data.getString("epoch")))
+                        require(allowed(saved,restored))
+                        if(restored!=previous)saved.put("sectionRoute",restored)
                         NativeChrome.Prepared(saved,saved.toString(),emptyList(),0)
                     }
                 }.getOrElse{live}
@@ -93,6 +105,7 @@ internal class NativeBackHistory(context:Context) {
         }
         if(lastParent==null && explicit=="menu::" && !data.optBoolean("prompt") && !data.has("overlay")){
             val projection=data.optJSONObject("functionsPreview") ?: return null
+            if(!data.has("menu"))return null
             val parent=JSONObject(current.signature)
             parent.remove("functionsPreview")
             parent.put("sectionRoute",explicit).put("backRoute","").put("selected",1)
@@ -102,8 +115,9 @@ internal class NativeBackHistory(context:Context) {
                 put("choices",projection.getJSONArray("choices"))
                 put("backupStats",projection.getJSONObject("backupStats"))
             }
+            if(!allowed(parent))return null
             return NativeChrome.Prepared(parent,parent.toString(),emptyList(),0)
         }
-        return lastParent
+        return lastParent?.takeIf{allowed(it.data)}
     }
 }

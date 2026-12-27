@@ -41,8 +41,12 @@ fun main(){
     p.start()
     check(!p.showing)
     for(s in listOf("ready","checking","local")){
-        val q=Prompt();q.status=s;q.start();check(!q.showing)
+        val changed=Prompt();changed.reason="smb_identity_changed";changed.start()
+    check(changed.showing && changed.scan?.freshScan==true)
+    val q=Prompt();q.status=s;q.start();check(!q.showing)
     }
+    val changed=Prompt();changed.reason="smb_identity_changed";changed.start()
+    check(changed.showing && changed.scan?.freshScan==true)
     val q=Prompt();q.tracking=false;q.start();check(!q.showing)
     val r=Prompt();r.reason="address_changed";r.start();check(!r.showing)
     val old=checkNotNull(r.scan)

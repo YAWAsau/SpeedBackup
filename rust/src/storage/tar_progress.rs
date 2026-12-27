@@ -205,7 +205,7 @@ fn hint(mode: Mode, command: Option<&std::process::Command>) -> Option<u64> {
     }
     // Reuse existing prescan metadata; never traverse or read source file data.
     let planned = (|| {
-        let path = std::env::var_os("SPEEDBACKUP_TAR_PROGRESS_PLAN")?;
+        let path = crate::session_config::inputs().os_speedbackup_tar_progress_plan()?;
         let f = OpenOptions::new()
             .read(true)
             .custom_flags(O_NONBLOCK | O_CLOEXEC)
@@ -310,7 +310,7 @@ fn draw(tty: &mut File, bytes: &[u8]) -> bool {
 // Parallel samples use the existing nonblocking progress FIFO. Keep the entire
 // record well below PIPE_BUF so different tar processes cannot splice frames.
 fn worker_key(command: Option<&std::process::Command>) -> Option<String> {
-    std::env::var_os("SPEEDBACKUP_WEB_PROGRESS_FIFO")?;
+    crate::session_config::inputs().os_speedbackup_web_progress_fifo()?;
     let key = setting(command, "SPEEDBACKUP_TAR_WORKER")?;
     let safe = key.len() <= 384
         && key.split('/').count() == 4
@@ -397,7 +397,7 @@ impl Monitor {
             .write(true)
             .custom_flags(O_NONBLOCK | O_CLOEXEC | O_NOCTTY)
             .open(
-                std::env::var("SPEEDBACKUP_WEB_PROGRESS_FIFO")
+                crate::session_config::inputs().text_speedbackup_web_progress_fifo()
                     .unwrap_or_else(|_| "/dev/tty".into()),
             )
             .ok()?;
@@ -416,7 +416,7 @@ impl Monitor {
             speed,
             total: hint(mode, command),
             color: progress_color(
-                &std::env::var("SPEEDBACKUP_TAR_PROGRESS_COLOR").unwrap_or_default(),
+                &crate::session_config::inputs().text_speedbackup_tar_progress_color().unwrap_or_default(),
             ),
             counters: None,
             start: Instant::now(),

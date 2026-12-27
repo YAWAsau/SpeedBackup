@@ -104,7 +104,7 @@ final class AppStateLabelBridge {
             throw e;
         } catch (Exception unavailable) {
             // Display labels are best effort. Keep the original keys and field types.
-            DiagnosticLog.write("daemon_health.log", "APPSTATE_LABELS fallback=raw");
+            DiagnosticLog.write(DiagnosticLog.Level.WARN, "daemon_health.log", "APPSTATE_LABELS fallback=raw");
         }
     }
 }

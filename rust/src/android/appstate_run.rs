@@ -312,11 +312,10 @@ fn retries_never_reuse_appstate_receipts() -> Result {
 }
 
 pub(super) fn flush(j: &Session, size: &str) -> Result {
-    use crate::native_ui::env;
-    let debug = env("SPEED_DEBUG_RUN_DIR");
+    let debug = crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default();
     let enabled =
-        env("SPEED_DEBUG_ENABLE") != "0" && !debug.is_empty() && Path::new(&debug) == j.debug;
-    let worker = env("LOCAL_POOL_JOB_DIR");
+        crate::session_config::current().speed_debug_enable != "0" && !debug.is_empty() && Path::new(&debug) == j.debug;
+    let worker = crate::session_config::current().local_pool_job_dir.clone();
     let evidence = if worker.is_empty() {
         j.debug.to_owned()
     } else {
@@ -429,24 +428,24 @@ fn apply_queue(j: &Session, queue: &Path, dir: &Path, size: &str, debug_enabled:
         }
     }
     let v = counts(&verify, "verify", count)?;
-    log(&format!(
+    log(crate::sblog::outcome(v.ssaid[2] == 0), &format!(
         "SSAID_VERIFY_SUMMARY ok={} failed={}",
         v.ssaid[1], v.ssaid[2]
     ))?;
     if v.warn > 0 {
-        let path = crate::native_ui::env("_UI_FAILURE_FILE");
+        let path = crate::session_config::options().opt_ui_failure_file().to_owned();
         if !path.is_empty() && !present(Path::new(&path)) {
             let msg = tr(&format!(
                 "AppState 驗證發現 {} 個 App 的還原設定與備份不一致，請捲動查看還原摘要。",
                 v.warn
             ));
             if crate::native_ui::record_first(&path, &msg).is_err() {
-                let _ = log("APPSTATE_MISMATCH_NOTICE_FAILED");
+                let _ = log(log::Level::Warn, "APPSTATE_MISMATCH_NOTICE_FAILED");
             }
         }
     }
     ui(
-        "2",
+        (crate::sblog::summary(r.failed != 0, r.warn != 0), "2"),
         &format!(
             "AppState恢復摘要: 成功={} 部分={} 失敗={}",
             r.ok, r.warn, r.failed
@@ -456,7 +455,7 @@ fn apply_queue(j: &Session, queue: &Path, dir: &Path, size: &str, debug_enabled:
     let title = format!("AppState驗證摘要: 一致={}", v.ok);
     if mismatch {
         ui(
-            "0",
+            (crate::sblog::summary(v.failed != 0, true), "0"),
             &format!(
                 "{title} 疑似系統限制={} 不一致={} 失敗={}（詳情見speed_debug）",
                 v.vendor, v.warn, v.failed
@@ -464,7 +463,7 @@ fn apply_queue(j: &Session, queue: &Path, dir: &Path, size: &str, debug_enabled:
         )?
     } else if v.vendor > 0 {
         ui(
-            "3",
+            (log::Level::Warn, "3"),
             &format!(
                 "{title} 疑似系統限制={}（仍有設定差異，詳情見speed_debug）",
                 v.vendor
@@ -660,15 +659,7 @@ pub(super) fn diff_text(_j: &Session, old: &str, new: &str, human: &str) -> Resu
         )?
     }
     if !human.is_empty() {
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .create(true)
-            .mode(0o600)
-            .append(true)
-            .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
-            .open(human)
-        {
-            let _ = writeln!(f, "{}", raw.join("\n"));
-        }
+        crate::sblog::at(Path::new(human),true,||log::info!("{}",raw.join("\n")));
     }
     Ok(())
 }
@@ -779,6 +770,33 @@ pub(super) fn enqueue(j: &Session, args: &[String]) -> Result {
     let [path, entry, pkg, user, mode] = args else {
         return Err(invalid());
     };
+    enqueue_request(
+        j,
+        Enqueue {
+            path,
+            entry,
+            pkg,
+            user,
+            mode,
+        },
+    )
+}
+#[derive(Clone, Copy)]
+pub(super) struct Enqueue<'a> {
+    pub(super) path: &'a str,
+    pub(super) entry: &'a str,
+    pub(super) pkg: &'a str,
+    pub(super) user: &'a str,
+    pub(super) mode: &'a str,
+}
+pub(super) fn enqueue_request(j: &Session, request: Enqueue<'_>) -> Result {
+    let Enqueue {
+        path,
+        entry,
+        pkg,
+        user,
+        mode,
+    } = request;
     let queue = j.tmp.join(QUEUE);
     user_id(user)?;
     if entry.is_empty() || pkg.is_empty() || !clean(pkg) || pkg.contains('\t') {
@@ -880,12 +898,12 @@ fn fallback_home(user: &str) -> Option<String> {
     role_package(pkg).then(|| pkg.to_owned())
 }
 pub(super) fn upload_home(j: &Session) -> String {
-    let cached = crate::native_ui::env("_DEFAULT_HOME_PKG_CACHE");
+    let cached = crate::session_config::options().opt_default_home_pkg_cache().to_owned();
     if role_package(&cached) {
         return cached;
     }
-    let user = crate::native_ui::env("SB_ROOT_USER");
-    let debug = !crate::native_ui::env("SPEED_DEBUG_RUN_DIR").is_empty();
+    let user = crate::session_config::current().sb_root_user.clone();
+    let debug = !crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default().is_empty();
     // Ordering is advisory. Failure to read HOME must never drop an upload.
     j.isolated("upload-role", |scope| {
         query_role(scope, "home", &user, "", debug)
@@ -921,7 +939,7 @@ pub(super) fn protected_role(j: &Session, kind: &str) -> Result<String> {
         return Ok(cached);
     }
     let user = startup::user()?;
-    let debug = !crate::native_ui::env("SPEED_DEBUG_RUN_DIR").is_empty();
+    let debug = !crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default().is_empty();
     let pkg = j
         .isolated("guard-role", |scope| {
             query_role(scope, kind, &user, "", debug)
@@ -994,7 +1012,7 @@ fn query_role(
                 )?
             }
         }
-        return log(&format!(
+        return log(crate::sblog::optional(responded), &format!(
             "ACTION_FOREGROUND_DEX_DISPLAY action={action} responded={responded}"
         ))
         .map(|_| None);
@@ -1011,7 +1029,7 @@ fn query_role(
         pkg.clear();
         if kind == "ime" {
             let raw = crate::android_settings::default_ime(
-                &crate::native_ui::env("SB_ROOT_SOCKET"),
+                &crate::session_config::current().sb_root_socket.clone(),
                 user,
             )
             .unwrap_or_default();
@@ -1043,7 +1061,7 @@ fn query_role(
             source = "dex_exec_settings".into()
         }
     }
-    log(&format!(
+    log(crate::sblog::optional(responded), &format!(
         "DEFAULT_{}_DEX user={user} pkg={pkg} source={source} responded={responded}",
         kind.to_ascii_uppercase()
     ))?;
@@ -1127,15 +1145,14 @@ fn diagnose(j: &Session, bin: &str) -> (&'static str, String, &'static str) {
 // accepted contract. A negative capability bit is a supported relay mode.
 static FEATURES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 pub(super) fn verified_features(j: &Session) -> Result<bool> {
-    use crate::native_ui::env;
     if let Some(&features) = FEATURES.get() {
         return Ok(features);
     }
     j.isolated("appstate-caps", |scope| {
         capabilities(
             scope,
-            &env("EVENT_UNIXSOCK_BIN"),
-            !env("SPEED_DEBUG_RUN_DIR").is_empty(),
+            crate::session_config::options().opt_event_unixsock_bin(),
+            !crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default().is_empty(),
             None,
         )
     })
@@ -1160,7 +1177,7 @@ pub(super) fn capabilities(
                     if debug {
                         j.diagnostic(&out, "appstate_capabilities.json")
                     }
-                    log(&format!("APPSTATE_CAPABILITIES_OK schema=2 directFiles={direct} directSinglePass={single} directTelemetryV2={telemetry}"))?;
+                    log(log::Level::Info, &format!("APPSTATE_CAPABILITIES_OK schema=2 directFiles={direct} directSinglePass={single} directTelemetryV2={telemetry}"))?;
                     let enabled = [direct, single, telemetry]
                         .iter()
                         .all(|v| v.as_str() == "true");
@@ -1199,7 +1216,7 @@ pub(super) fn capabilities(
             ),
         ),
     };
-    log(&format!(
+    log(log::Level::Error, &format!(
         "APPSTATE_CAPABILITIES_DIAG stage={stage} kind={kind} detail={detail} hint={hint}"
     ))?;
     if let Some(action) = action {
@@ -1237,10 +1254,9 @@ fn foreground(j: &Session, pkg: &str) -> Result {
 }
 
 fn query_active(j: &Session, pkg: &str) -> Result<bool> {
-    let env = crate::native_ui::env;
-    let socket = env("SB_ROOT_SOCKET");
+    let socket = crate::session_config::current().sb_root_socket.clone();
     let user = startup::user()?;
-    let debug = env("SPEED_DEBUG_RUN_DIR");
+    let debug = crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default();
     let query = || crate::unixsock::foreground_state(&socket, &user, pkg, &debug);
     let active = match query() {
         Err(125) => {
@@ -1250,21 +1266,21 @@ fn query_active(j: &Session, pkg: &str) -> Result<bool> {
         result => result,
     }
     .map_err(|_| error("foreground query failed"))?;
-    log(&format!(
+    log(log::Level::Info, &format!(
         "FOREGROUND_STATE_BATCH_DAEMON pkg={pkg} active={active}"
     ))?;
     Ok(active)
 }
 
 pub(super) fn protect_active(j: &Session, pkg: &str, enabled: bool) -> Result<bool> {
-    if !enabled || crate::native_ui::env("activity") == "false" {
+    if !enabled || crate::session_config::options().opt_activity() == "false" {
         return Ok(false);
     }
     match query_active(j, pkg) {
         Ok(active) => Ok(active),
         Err(_) => {
             ui_raw(
-                "0",
+                (log::Level::Warn, "0"),
                 &format!("{} {pkg}", tr("無法確認應用活動狀態，已略過")),
             )?;
             Ok(true)

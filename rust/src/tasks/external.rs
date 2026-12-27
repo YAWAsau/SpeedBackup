@@ -41,7 +41,7 @@ impl Mapping {
         ])?;
         let raw = reply_text(reply, "plan", pkg, kind)?;
         let map = Self::parse(user, pkg, kind, source, &raw)?;
-        log(&format!(
+        log(log::Level::Info, &format!(
             "RESTORE_EXTERNAL_POLICY op=plan backend={} transport=dex",
             map.backend
         ))?;
@@ -114,7 +114,7 @@ impl Mapping {
     }
 }
 fn request(args: &[String]) -> Result<crate::unixsock::root_daemon_client::Reply> {
-    let socket = crate::native_ui::env("SB_ROOT_SOCKET");
+    let socket = crate::session_config::current().sb_root_socket.clone();
     Client { socket: &socket }
         .args("hiddenapi", "externalRestorePolicy", args)
         .map_err(|_| error("external storage policy transport failed"))
@@ -207,7 +207,7 @@ impl Tail {
             .join()
             .map_err(|_| error("external repair worker failed"))?;
         let ok = result.repair.is_ok() && matches!(result.verification, "ok" | "limited");
-        log(&format!(
+        log(crate::sblog::outcome(ok), &format!(
             "RESTORE_STREAM_TAIL_JOIN payload={} rc={} elapsedMs={} state={}",
             result.key,
             u8::from(!ok),
@@ -230,17 +230,17 @@ fn verify(map: &Mapping, prefix: &str, keep: bool) -> Result<&'static str> {
         .and_then(|s| s.strip_prefix("restore_source_"))
         .and_then(|s| s.split_once('_'))
         .map_or("", |v| v.0);
-    Ok(crate::speedscan::restore_report::verify(&[
-        text(map.root()?)?,
+    Ok(crate::speedscan::restore_report::verify_request(crate::speedscan::restore_report::Verification {
+        target: text(map.root()?)?,
         prefix,
-        "ignore",
-        "ignore",
-        "ignore",
-        "0",
-        text(base)?,
+        mode: "ignore",
+        owner: "ignore",
+        mtime: "ignore",
+        reuse: "0",
+        base: text(base)?,
         pid,
-        if keep { "1" } else { "0" },
-    ]))
+        keep: if keep { "1" } else { "0" },
+    }))
 }
 #[test]
 fn bind_mount_and_user_through_worker() -> Result {

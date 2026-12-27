@@ -292,7 +292,7 @@ pub(super) fn discover(path: &Path) -> bool {
 pub(super) fn plan(root: &Path, work: &Path) -> io::Result<()> {
     let mut stage = "ROOT_ALIAS";
     let mut index = None;
-    let result = plan_at(root, work, &mut stage, &mut index);
+    let result = plan_at(root, work, &mut stage, &mut index, true).map(drop);
     if let Err(error) = &result {
         let errno = error
             .raw_os_error()
@@ -306,12 +306,32 @@ pub(super) fn plan(root: &Path, work: &Path) -> io::Result<()> {
     }
     result
 }
+pub(crate) struct Candidates(Vec<(String, String)>);
+impl Candidates {
+    pub(crate) fn picker_rows(&self) -> String {
+        let mut rows = String::new();
+        for (name, package) in &self.0 {
+            rows.push_str(name);
+            rows.push('\t');
+            rows.push_str(package);
+            rows.push('\n');
+        }
+        rows
+    }
+}
+#[test]
+fn candidates_match_cli_rows() {
+    let list = Candidates(vec![("App A".into(), "a.b".into()), ("測試".into(), "c.d".into())]);
+    assert_eq!(list.picker_rows(), "App A\ta.b\n測試\tc.d\n");
+    assert!(Candidates(Vec::new()).picker_rows().is_empty());
+}
 pub(crate) fn plan_at(
     root: &Path,
     work: &Path,
     stage: &mut &'static str,
     index: &mut Option<&'static str>,
-) -> io::Result<()> {
+    export_cli: bool,
+) -> io::Result<Candidates> {
     // Permit Android's OS-owned standard alias, then traverse each real component using anchored FDs.
     let primary_alias = Path::new("/storage/self/primary");
     let (root, opened, primary_id) = if let Ok(suffix) = root.strip_prefix(primary_alias) {
@@ -432,13 +452,15 @@ pub(crate) fn plan_at(
         indexes.insert(name.into(), json!({"id":id(&m),"sha":sha}));
     }
     *index = None;
-    let mut rows = String::new();
+    let mut rows = Candidates(Vec::with_capacity(apps.len()));
     for (name, app) in &apps {
         let package = app["pkg"].as_str().ok_or_else(|| fail("missing package"))?;
-        rows.push_str(&format!("{name}\t{package}\n"));
+        rows.0.push((name.clone(), package.to_owned()));
     }
-    *stage = "CANDIDATES_WRITE";
-    write_new(&work.join("candidates.tsv"), rows.as_bytes())?;
+    if export_cli {
+        *stage = "CANDIDATES_WRITE";
+        write_new(&work.join("candidates.tsv"), rows.picker_rows().as_bytes())?;
+    }
     *stage = "ROOT_RESTAT";
     let root_id = id(&opened.metadata()?);
     *stage = "SNAPSHOT_SERIALIZE";
@@ -452,7 +474,8 @@ pub(crate) fn plan_at(
     }
     let snapshot = serde_json::to_vec(&snapshot)?;
     *stage = "SNAPSHOT_WRITE";
-    write_new(&work.join("snapshot.json"), &snapshot)
+    write_new(&work.join("snapshot.json"), &snapshot)?;
+    Ok(rows)
 }
 fn selected(work: &Path, snap: &Value) -> io::Result<Vec<String>> {
     let mut names = BTreeSet::new();

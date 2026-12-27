@@ -153,12 +153,15 @@ fn execute(args: &[String]) -> io::Result<String> {
 }
 #[path = "../runtime/owned_cleanup.rs"]
 mod owned_cleanup;
+pub(crate) fn schedule_cleanup(tmp: &str, proto: &str) -> io::Result<i32> {
+    owned_cleanup::schedule_run(tmp, proto)
+}
 pub(crate) fn schedule_pending(
     files: &std::path::Path,
     tmp: &str,
     protocol: &str,
 ) -> std::io::Result<()> {
-    let user = std::env::var("SPEEDBACKUP_HOST_USER").map_err(std::io::Error::other)?;
+    let user = crate::session_config::inputs().text_speedbackup_host_user().map_err(std::io::Error::other)?;
     if files
         != std::path::Path::new(&format!(
             "/data/user/{user}/io.github.yawasau.speedbackup.webview/files"
@@ -171,14 +174,15 @@ pub(crate) fn schedule_pending(
         "smb" => "smb",
         _ => return Ok(()),
     };
-    if owned_cleanup::run(&["schedule".into(), tmp.into(), proto.into()]) != 0 {
+    if schedule_cleanup(tmp, proto)? != 0 {
         return Err(std::io::Error::other("cleanup schedule"));
     }
     Ok(())
 }
 #[path = "smb_stream.rs"]
 mod stream;
-pub(super) use stream::{inventory_into, manage, preflight_into, transfer, SmbAction, SmbContext};
+pub(super) use stream::Reader;
+pub(super) use stream::{Inventory, inventory_into, manage, preflight_into, transfer, SmbAction, SmbContext};
 pub(super) fn remote_path(url: &str) -> io::Result<&str> {
     Ok(parse(url)?.remote)
 }
@@ -195,6 +199,9 @@ pub(super) fn destination(url: &str, suffix: &str) -> io::Result<(String, String
     Ok((target.share, dir))
 }
 pub fn run(args: &[String]) -> i32 {
+    if matches!(args.first().map(String::as_str), Some("inventory" | "client")) {
+        crate::cpu_affinity::worker(crate::cpu_affinity::Job::Transfer);
+    }
     match args {
         [op, rest @ ..] if op == "inventory" => {
             return stream::inventory(rest).map_or_else(
@@ -333,6 +340,19 @@ fn digest(fields: &[&str]) -> io::Result<String> {
     }
     super::sha256_reader_hex(bytes.as_slice())
 }
+pub(crate) struct PublisherInput<'a> {
+    pub(crate) tmp: &'a str,
+    pub(crate) files: &'a str,
+    pub(crate) bin: &'a str,
+    pub(crate) url: &'a str,
+    pub(crate) user: &'a str,
+    pub(crate) auth: &'a str,
+    pub(crate) conf: &'a str,
+    pub(crate) owner: &'a str,
+    pub(crate) watch: &'a str,
+    pub(crate) binding: &'a str,
+}
+
 struct Publisher<'a> {
     tmp: &'a Path,
     root: PathBuf,
@@ -347,22 +367,49 @@ impl<'a> Publisher<'a> {
         let [tmp, files, bin, url, user, auth, conf, owner, watch, binding] = args else {
             return Err(invalid());
         };
+        Self::from_input(PublisherInput {
+            tmp,
+            files,
+            bin,
+            url,
+            user,
+            auth,
+            conf,
+            owner,
+            watch,
+            binding,
+        })
+    }
+
+    fn from_input(input: PublisherInput<'a>) -> io::Result<Self> {
+        let PublisherInput {
+            tmp,
+            files,
+            bin,
+            url,
+            user,
+            auth,
+            conf,
+            owner,
+            watch,
+            binding,
+        } = input;
         let t = parse(url)?;
         let port = t.port.to_string();
         let scope = digest(&[&t.share, &port, user, t.remote])?;
         let tmp = Path::new(tmp);
-        let auth = match auth.as_str() {
+        let auth = match auth {
             "-N" => "-",
             v => v.strip_prefix("-A ").ok_or_else(invalid)?,
         };
         let common = vec![
             tmp.join(".smb-publisher").display().to_string(),
-            bin.clone(),
+            bin.to_owned(),
             t.share,
             auth.to_owned(),
-            conf.clone(),
+            conf.to_owned(),
             port,
-            owner.clone(),
+            owner.to_owned(),
         ];
         Ok(Self {
             tmp,
@@ -379,6 +426,7 @@ impl<'a> Publisher<'a> {
     }
     fn once(&self, dir: &str, cmd: &str) -> io::Result<(bool, Vec<u8>)> {
         let a = &self.common;
+        crate::cpu_affinity::work_event();
         let mut c = Command::new(&a[1]);
         speedbackup_native_rs::check_deployed_tool(std::path::Path::new(c.get_program()))?;
         c.arg(&a[2]);

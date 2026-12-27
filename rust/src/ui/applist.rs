@@ -733,6 +733,12 @@ pub(crate) fn merge_report(
                     }
                     end = true;
                 }
+                Some("picker")
+                    if begin
+                        && fields.len() == 5
+                        && installed.contains(fields[2])
+                        && fields[3].parse::<u64>().is_ok()
+                        && matches!(fields[4], "-" | "playing" | "running") => {}
                 Some("xposedFramework" | "xposedModules" | "xposedModule") if begin => {}
                 _ => return Err("invalid inventory frame".into()),
             }

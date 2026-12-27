@@ -1,17 +1,17 @@
 //! One restore transaction from the validated selection through the final report.
 use super::*;
-use crate::native_ui::env;
 
-fn prepare(job: &Session, raw: &str, root: &str, user: &str) -> Result {
-    // Role facts and package maps have disjoint outputs. Join both before
-    // touching HOME/IME protection, the freezer or the observer.
+fn prepare(job: &Session, raw: &str, root: &str, user: &str, count: usize) -> Result {
+    // Only start the run's idle host in parallel. No task pin, observer,
+    // HOME/IME protection, app query or freeze until both readers join.
     let tmp = job.tmp;
     let started = Instant::now();
+    let warm = if count > 0 { guard::prescan_warm(job) } else { None };
     let (roles, packages) = speedbackup_native_rs::read_pair(
         || inventory::roles(tmp, root, user),
         || inventory::prefetch(tmp, raw),
     )?;
-    log(&format!(
+    log(crate::sblog::optional(roles.is_ok() && packages.is_ok()), &format!(
         "RESTORE_INVENTORY_JOIN elapsedMs={} roles={} packages={}",
         started.elapsed().as_millis(),
         roles.is_ok(),
@@ -26,17 +26,21 @@ fn prepare(job: &Session, raw: &str, root: &str, user: &str) -> Result {
                     .set([roles[0].clone(), roles[3].clone()]);
             }
         }
-        Err(_) => log("RESTORE_FRAMEWORK_FACTS_PREFETCH_SKIP reason=unavailable")?,
+        Err(_) => log(log::Level::Warn, "RESTORE_FRAMEWORK_FACTS_PREFETCH_SKIP reason=unavailable")?,
     }
     if packages.is_err() {
-        log("RESTORE_PACKAGE_FACTS_PREFETCH_SKIP reason=unavailable")?;
+        log(log::Level::Warn, "RESTORE_PACKAGE_FACTS_PREFETCH_SKIP reason=unavailable")?;
     }
     ui("3", "正在準備批量恢復守護")?;
+    drop(warm); // Reap the launcher on every exit, including failed inventory.
     if let Err(e) = guard::restore_prewarm(job) {
-        log(&format!("RESTORE_FREEZER_PREWARM_SKIP error={e}"))?;
+        log(log::Level::Warn, &format!("RESTORE_FREEZER_PREWARM_SKIP error={e}"))?;
     }
+    let _ = log(log::Level::Info, &format!(
+        "RESTORE_INVENTORY_AND_GUARD elapsedUs={}", started.elapsed().as_micros()
+    ));
     if let Err(e) = guard::observe(job, true, raw, "") {
-        log(&format!("RESTORE_GUARD_BATCH_UNAVAILABLE error={e}"))?;
+        log(log::Level::Warn, &format!("RESTORE_GUARD_BATCH_UNAVAILABLE error={e}"))?;
     }
     Ok(())
 }
@@ -49,10 +53,10 @@ pub(super) fn flush(job: &Session) -> Result {
     if let Err(e) = guard::before_appstate(job) {
         // The overlap guard will reject only affected policy items. Keep
         // unrelated state eligible and let normal finalization retry cleanup.
-        log(&format!("RESTORE_NET_RELEASE_PENDING kind={:?}", e.kind()))?;
+        log(log::Level::Warn, &format!("RESTORE_NET_RELEASE_PENDING kind={:?}", e.kind()))?;
         operation_problem("restore_network_release_pending")?;
     }
-    appstate_run::flush(job, &env("APPSTATE_RESTORE_CHUNK_SIZE"))
+    appstate_run::flush(job, crate::session_config::options().opt_appstate_restore_chunk_size())
 }
 
 #[derive(Debug, PartialEq)]
@@ -128,12 +132,49 @@ fn workflow_admission() {
     assert!(!plan(0, false, false, false, "3", false, false, false).resume);
 }
 
-pub(super) fn workflow(job: &Session, args: &[String]) -> Result {
-    let [base, entry, mode, _, subdir, user, ssaid, _, _, _, target, owner, pool, wifi, messages, calls] =
-        args
-    else {
-        return Err(invalid());
-    };
+pub(super) struct Workflow<'a> {
+    pub selection: restore_selection::SelectionRequest<'a>,
+    pub target: &'a String,
+    pub owner: &'a String,
+    pub pool: &'a String,
+    pub wifi: &'a String,
+    pub messages: &'a String,
+    pub calls: &'a String,
+}
+impl<'a> Workflow<'a> {
+    pub(super) fn parse(args: &'a [String]) -> Result<Self> {
+        let [fields @ .., target, owner, pool, wifi, messages, calls] = args else { return Err(invalid()) };
+        let selection = restore_selection::SelectionRequest::parse(fields)?;
+        Ok(Self {
+            selection,
+            target,
+            owner,
+            pool,
+            wifi,
+            messages,
+            calls,
+        })
+    }
+}
+pub(super) fn workflow(job: &Session, request: Workflow<'_>) -> Result {
+    let Workflow {
+        selection,
+        target,
+        owner,
+        pool,
+        wifi,
+        messages,
+        calls,
+    } = request;
+    let restore_selection::SelectionRequest {
+        base,
+        entry,
+        mode,
+        subdir,
+        user,
+        ssaid_mode: ssaid,
+        ..
+    } = selection;
     if installer::recover(job, user).is_err() {
         return fail("無法復原前次安裝驗證設定，已停止恢復");
     }
@@ -144,7 +185,7 @@ pub(super) fn workflow(job: &Session, args: &[String]) -> Result {
         }
     }
     let enabled = |s: &str| matches!(s, "1" | "true");
-    restore_selection::select(job, &args[..10], |selected| {
+    restore_selection::select(job, selection, |selected| {
         let count = selected.count;
         let p = plan(
             count,
@@ -172,7 +213,7 @@ pub(super) fn workflow(job: &Session, args: &[String]) -> Result {
         )?;
         let total = count.to_string();
         let steps = p.steps.to_string();
-        crate::native_ui::archive_event(&format!("WEBUI_EVENT RESTORE_PLAN\t{total}\t{steps}"));
+        crate::native_ui::archive_event(&format!("WEBUI_EVENT RESTORE_PLAN\t{total}\t{steps}\n"));
         if count > 0 && !p.parallel {
             app_notice(job, 1, count)?;
         }
@@ -192,54 +233,83 @@ pub(super) fn workflow(job: &Session, args: &[String]) -> Result {
             Path::new(base).join("Media")
         };
         let list = job.tmp.join(".restore_stage/mediaList.txt");
-        let args = [
-            "1".into(),
-            total,
-            base.clone(),
-            entry.clone(),
-            mode.clone(),
-            selected.recovery,
-            user.clone(),
-            owner.clone(),
-            label,
-            package,
-            target.clone(),
-            text(&root)?.into(),
-            text(&list)?.into(),
-        ];
         execute(
             job,
-            &args,
+            Batch {
+                apps: Apps {
+                    start: &"1".into(),
+                    end: &total,
+                    base,
+                    entry,
+                    remote: mode,
+                    recovery: &selected.recovery,
+                    user,
+                    owner,
+                    single_label: &label,
+                    single_pkg: &package,
+                },
+                target,
+                media_root: &text(&root)?.into(),
+                media_list: &text(&list)?.into(),
+            },
             selected.media,
             p.steps,
             Some((
                 &selected.raw,
                 &selected.remaining,
+                &selected.compressed,
                 p.parallel.then_some(pool.as_str()),
             )),
         )
     })
 }
 pub(super) fn run(job: &Session, args: &[String]) -> Result {
+    let [fields @ .., target, media_root, media_list] = args else { return Err(invalid()) };
     execute(
         job,
-        args,
-        backup::switch(&env("media_recovery"), false)?,
+        Batch {
+            apps: Apps::parse(fields)?,
+            target,
+            media_root,
+            media_list,
+        },
+        backup::switch(
+            crate::session_config::options()
+                .opt_media_recovery(),
+            false,
+        )?,
         2,
         None,
     )
 }
+struct Batch<'a> {
+    apps: Apps<'a>,
+    target: &'a String,
+    media_root: &'a String,
+    media_list: &'a String,
+}
 fn execute(
     job: &Session,
-    args: &[String],
+    request: Batch<'_>,
     allow_media: bool,
     steps: u8,
-    rows: Option<(&str, &[u128], Option<&str>)>,
+    rows: Option<(&str, &[u128], &[Option<u64>], Option<&str>)>,
 ) -> Result {
-    let [_, count, base, entry, mode, _, user, _, single, _, target, media_root, media_list] = args
-    else {
-        return Err(invalid());
-    };
+    let Batch {
+        apps: plan,
+        target,
+        media_root,
+        media_list,
+    } = request;
+    let Apps {
+        end: count,
+        base,
+        entry,
+        remote: mode,
+        user,
+        single_label: single,
+        ..
+    } = plan;
     let stream = mode == "1";
     let mut media_run = MediaRun::default();
     let started = Instant::now();
@@ -248,41 +318,37 @@ fn execute(
     let result = (|| -> Result {
         let count = count.parse::<usize>().map_err(io::Error::other)?;
         let input;
-        let (raw, remaining, limit) = match rows {
+        let (raw, remaining, compressed, limit) = match rows {
             Some(v) => v,
             None => {
                 input = descriptor_lines(SessionInput::Selection)?;
-                (input.as_str(), &[][..], None)
+                (input.as_str(), &[][..], &[][..], None)
             }
         };
-        prepare(job, raw, target, user)?;
+        prepare(job, raw, target, user, count)?;
         if count > 0 {
-            apps(job, &args[..10], raw, remaining, limit)?;
+            apps(job, plan, raw, remaining, compressed, limit)?;
         }
         Ok(())
     })();
     let interrupted = result.is_err();
     let mut failed = interrupted;
     if let Err(e) = result {
-        let _ = log(&format!("RESTORE_BATCH_FAILED kind={:?}", e.kind()));
+        let _ = log(log::Level::Error, &format!("RESTORE_BATCH_FAILED kind={:?}", e.kind()));
     }
     // Even a rejected row must drain all prior writers before releasing any guard.
     if job.tmp.join(".restore_frozen_uid_dirty").try_exists()?
-        && crate::speedscan::process_helpers::frozen(&[
-            text(job.tmp)?.into(),
-            user.clone(),
-            String::new(),
-        ]) != 0
+        && crate::speedscan::process_helpers::frozen_marker(job.tmp, &user, "", None).is_err()
     {
         operation_problem("restore_old_process_exit_unconfirmed")?;
         return Err(invalid());
     }
-    log(&format!(
+    log(log::Level::Info, &format!(
         "RESTORE_APP_LOOP seconds={}",
         started.elapsed().as_secs()
     ))?;
     crate::native_ui::archive_event(&format!(
-        "WEBUI_EVENT OVERLAY_ITEM\ttail\t1/{steps}\t-\t{}\t{user}",
+        "WEBUI_EVENT OVERLAY_ITEM\ttail\t1/{steps}\t-\t{}\t{user}\n",
         tr("批量套用權限與 SSAID")
     ));
     ui(
@@ -293,11 +359,12 @@ fn execute(
     if let Err(e) = crate::speedscan::run_scope::blocks::release_all(job.tmp) {
         failed = true;
         operation_problem("restore_block_release_failed")?;
-        log(&format!("RESTORE_BLOCK_RELEASE_FAILED error={e}"))?;
+        log(log::Level::Error, &format!("RESTORE_BLOCK_RELEASE_FAILED error={e}"))?;
         ui("0", "未能復原應用啟用狀態，收尾時將再次嘗試。")?;
     }
     let released = guard::after_state(job, false)?;
     failed |= !released;
+    if released { failed |= guard::finish_ime(job, false).is_err(); }
     if deferred.pending() && !released {
         operation_problem("timeline_guards_not_released")?;
         ui("0", "時間軸未重試：恢復守護尚未正常釋放。")?;
@@ -314,13 +381,13 @@ fn execute(
     {
         failed |= media(
             job,
-            &[
-                base.clone(),
-                media_root.clone(),
-                mode.clone(),
-                media_list.clone(),
-                "106".into(),
-            ],
+            MediaRequest {
+                base,
+                dir: media_root,
+                remote: mode,
+                list: media_list,
+                tag: &"106".into(),
+            },
             &mut media_run,
         )
         .is_err();
@@ -339,12 +406,23 @@ fn execute(
     .to_owned();
     if rc != 0 {
         ui("0", &format!("遠端串流還原停止：{why}"))?;
-        log(&format!(
+        log(log::Level::Error, &format!(
             "REMOTE_STREAM_RESTORE_FASTFAIL_END rc={rc} reason={why}"
         ))?;
     }
     failed |= flush(job).is_err();
-    failed |= !guard::after_state(job, true)?;
+    let released = guard::after_state(job, true)?;
+    failed |= !released;
+    if released { failed |= guard::finish_ime(job, true).is_err(); }
+    // A temporary settings error is not a failed app. Report only an
+    // unresolved selection after both release passes, even if a guard
+    // prevented the final attempt. Never retry through a live writer.
+    if job.restore_docs.ime_selection.borrow().is_some() {
+        let _ = ui_raw((log::Level::Warn, "2"), &tr("未能確認原輸入法，請檢查目前的預設鍵盤。"));
+        // Settings selection is advisory. Guard/lease errors are already
+        // accounted for above and still fail the operation independently.
+        let _ = log(log::Level::Warn, "RESTORE_IME_SELECTION_PENDING attempts=exhausted");
+    }
     let fatal = match tail(media_run.space || job.restore_docs.space.get(), rc) {
         Tail::Space => {
             why = "本機可用空間不足或無法確認".into();
@@ -364,29 +442,22 @@ fn execute(
                     p.calls.clone(),
                 ),
                 None => (
-                    env("_restore_system_list"),
-                    if env("_DOWNLOAD_WIFI_SELECTED") == "0" {
+                    crate::session_config::options().opt_restore_system_list().to_owned(),
+                    if crate::session_config::options().opt_download_wifi_selected() == "0" {
                         "0"
                     } else {
                         "1"
                     }
                     .into(),
-                    env("restore_messages"),
-                    env("restore_calllogs"),
+                    crate::session_config::options().opt_restore_messages().to_owned(),
+                    crate::session_config::options().opt_restore_calllogs().to_owned(),
                 ),
             };
-            let system = [
-                mode.clone(),
-                list,
-                env("_RESTORE_SUBDIR"),
-                base.clone(),
-                entry.clone(),
-                wifi,
-                messages,
-                calls,
-                user.clone(),
-            ];
-            if system_session::restore_system(job, &system).is_err() {
+            let system = system_session::SystemRestore {
+                stream: &mode, list: &list, base: &crate::session_config::current().restore_subdir,
+                root: &base, entry: &entry, wifi: &wifi, messages: &messages, calls: &calls, user: &user,
+            };
+            if system_session::restore_request(job, system).is_err() {
                 why = "WiFi／通訊恢復失敗，App 流程已完成".into();
                 1
             } else {

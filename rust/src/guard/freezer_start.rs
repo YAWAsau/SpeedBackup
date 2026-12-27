@@ -18,6 +18,21 @@ fn quote(s: &str) -> String {
         .replace('\n', "%0A")
         .replace('\r', "%0D")
 }
+// The first restore scan precedes SCOPE_BEGIN. It may wait for its
+// own main process to finish publishing argv, but never borrow a watcher.
+thread_local! {
+    static INITIAL_RESTORE: std::cell::RefCell<Option<(i32, String)>> = const { std::cell::RefCell::new(None) };
+}
+struct InitialRestore;
+impl Drop for InitialRestore {
+    fn drop(&mut self) { INITIAL_RESTORE.with(|s| s.replace(None)); }
+}
+pub(in crate::cgfreezer) fn initial_main(t: &cg::KillTarget) -> bool {
+    t.pid > 1 && t.start_time != 0 && (10000..=19999).contains(&(t.uid % 100000))
+        && INITIAL_RESTORE.with(|s| s.borrow().as_ref()
+            .is_some_and(|(u, p)| *u == t.uid / 100000 && *p == t.process))
+}
+
 struct Start<'a> {
     pkg: &'a str,
     user: i32,
@@ -28,6 +43,15 @@ struct Start<'a> {
     token: i32,
 }
 impl Start<'_> {
+    fn arm_initial(&self) -> Option<InitialRestore> {
+        if self.owner != "restore_app_scope" { return None; }
+        INITIAL_RESTORE.with(|s| {
+            let mut slot = s.borrow_mut();
+            if slot.is_some() { return None; }
+            *slot = Some((self.user, self.pkg.to_owned()));
+            Some(InitialRestore)
+        })
+    }
     fn primary(&self) -> bool {
         matches!(self.owner, "backup_app_scope" | "restore_app_scope")
     }
@@ -133,6 +157,7 @@ impl Start<'_> {
     fn execute(&self, state: &Path) -> io::Result<i32> {
         // Serialize admission with final release. Reject an ambiguous journal
         // before touching any cgroup, even on a standalone helper.
+        let begin_at = std::time::Instant::now();
         let _guard = journal_lock(state)?;
         let original = read(state)?;
         if (!original.is_empty() && !original.ends_with('\n'))
@@ -151,7 +176,9 @@ impl Start<'_> {
         };
         let selected = target.as_ref().map(|t| (t.pid, t.start_time));
         let mut trace = Vec::with_capacity(4096);
+        let prep_us = begin_at.elapsed().as_micros();
         let rc = cg::with_cgfreezer_output(&mut trace, || {
+            let _initial = self.arm_initial();
             cg::freeze_package_pass(
                 self.pkg,
                 self.user,
@@ -187,8 +214,10 @@ impl Start<'_> {
         let partial = self.primary() && (failed > 0 || checked != frozen);
         let mut next = original.clone();
         next.push_str(&rows);
+        let sync_at = std::time::Instant::now();
+        let mut io_times = [0; 4];
         let committed = !rows.is_empty()
-            && publish(state, &next)
+            && publish_timed(state, &next, &mut io_times)
                 .inspect_err(|e| {
                     eprintln!(
                         "CGFREEZER_SESSION_JOURNAL ok=false op=publish errno={}",
@@ -232,6 +261,8 @@ impl Start<'_> {
             }
         }
         cg::cgfreezer_write_bytes(&trace);
+        let [write, sync, rename, dir] = io_times;
+        cg::cgfreezer_println(format_args!("CGFREEZER_JOURNAL prepUs={prep_us} publishUs={} executeUs={} writeUs={write} fileSyncUs={sync} renameUs={rename} dirSyncUs={dir}", sync_at.elapsed().as_micros(), begin_at.elapsed().as_micros()));
         cg::cgfreezer_println(format_args!("CGFREEZER_SESSION_START token={} status={status} checked={checked} frozen={frozen} failed={failed} alreadyFrozen={already}",self.token));
         cg::cgfreezer_write_bytes(rows.as_bytes());
         cg::cgfreezer_println(format_args!("CGFREEZER_SESSION_END token={}", self.token));
@@ -252,6 +283,30 @@ pub(crate) fn run(socket: &str, args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn initial_restore_rename_is_local_to_exact_main() {
+        let mut start = Start { pkg: "org.example", user: 0, pid: 0, stamp: 1,
+            owner: "backup_app_scope", token: 2, timeout: 1000 };
+        let mut t = cg::KillTarget { pid: 44, uid: 10123, start_time: 1, process: "org.example".into() };
+        assert!(start.arm_initial().is_none());
+        start.owner = "restore_app_scope";
+        assert!(!initial_main(&t));
+        {
+            let _scope = start.arm_initial().unwrap();
+            assert!(initial_main(&t));
+            for wrong in ["org.example:child", "org.another", "<pre-initialized>"] {
+                t.process = wrong.into();
+                assert!(!initial_main(&t));
+            }
+            t.process = start.pkg.into();
+            for uid in [1000, 110123, 20123] {
+                t.uid = uid;
+                assert!(!initial_main(&t));
+            }
+            t.uid = 10123;
+        }
+        assert!(!initial_main(&t));
+    }
     #[test]
     fn target_and_receipt() {
         let args = "FREEZE_SESSION org.example 0 1500 123 backup_app_scope 1234567 998"

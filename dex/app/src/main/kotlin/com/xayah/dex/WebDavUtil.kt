@@ -2309,14 +2309,14 @@ object WebDavUtil {
         } }
         val headEnd = System.nanoTime()
         if (headCode in 200..299 && headEntry != null && headEntry!!.length >= 0L) {
-            DiagnosticLog.write("webdav_diagnostic.log", "DAV_STAT_TIMING headUs=${(headEnd-timingStart)/1000} propfindUs=0 parseUs=0 totalUs=${(System.nanoTime()-timingStart)/1000} method=HEAD http=$headCode")
+            DiagnosticLog.write(DiagnosticLog.Level.DEBUG, "webdav_diagnostic.log", "DAV_STAT_TIMING headUs=${(headEnd-timingStart)/1000} propfindUs=0 parseUs=0 totalUs=${(System.nanoTime()-timingStart)/1000} method=HEAD http=$headCode")
             return headCode to headEntry
         }
 
         val (pfCode, body) = propfindRaw(user, pass, url, 0)
         val pfEnd = System.nanoTime()
         val entry = if (pfCode in 200..299) parseDavEntries(body).firstOrNull() else null
-        DiagnosticLog.write("webdav_diagnostic.log", "DAV_STAT_TIMING headUs=${(headEnd-timingStart)/1000} propfindUs=${(pfEnd-headEnd)/1000} parseUs=${(System.nanoTime()-pfEnd)/1000} totalUs=${(System.nanoTime()-timingStart)/1000} method=PROPFIND headHttp=$headCode http=$pfCode")
+        DiagnosticLog.write(if (entry != null || pfCode == 404) DiagnosticLog.Level.DEBUG else DiagnosticLog.Level.ERROR, "webdav_diagnostic.log", "DAV_STAT_TIMING headUs=${(headEnd-timingStart)/1000} propfindUs=${(pfEnd-headEnd)/1000} parseUs=${(System.nanoTime()-pfEnd)/1000} totalUs=${(System.nanoTime()-timingStart)/1000} method=PROPFIND headHttp=$headCode http=$pfCode")
         return pfCode to entry
     }
 
@@ -4814,7 +4814,7 @@ object WebDavUtil {
                 if (status in 200..299) HttpCore.readResponseBody(respHeaders, input, bodyOut) else HttpCore.discardErrorResponseBody(respHeaders, input)
             }
             if (code !in 200..299 && code != 404) {
-                DiagnosticLog.write("webdav_diagnostic.log", "DAV_PROPFIND_FAILED depth=$depth http=$code")
+                DiagnosticLog.write(DiagnosticLog.Level.ERROR, "webdav_diagnostic.log", "DAV_PROPFIND_FAILED depth=$depth http=$code")
             }
             code to bodyOut.toByteArray()
         }
@@ -5279,7 +5279,7 @@ object WebDavUtil {
         } catch (_: Exception) {
             // Do not log the server XML, hrefs or exception text.
         }
-        DiagnosticLog.write("webdav_diagnostic.log", "DAV_PROPFIND_PARSE_FAILED bytes=${body.size} http=502")
+        DiagnosticLog.write(DiagnosticLog.Level.ERROR, "webdav_diagnostic.log", "DAV_PROPFIND_PARSE_FAILED bytes=${body.size} http=502")
         throw IOException("HTTP 502 invalid WebDAV multistatus")
     }
 
@@ -5320,7 +5320,7 @@ object WebDavUtil {
 
         fun beginAttempt() {
             attempts++
-            if (attempts == 1) DiagnosticLog.write("webdav_diagnostic.log", "DAV_HEALTH_BEGIN epochMs=${System.currentTimeMillis()} method=PROPFIND depth=0")
+            if (attempts == 1) DiagnosticLog.write(DiagnosticLog.Level.DEBUG, "webdav_diagnostic.log", "DAV_HEALTH_BEGIN epochMs=${System.currentTimeMillis()} method=PROPFIND depth=0")
             http = 0
             transport = "none"
         }
@@ -5348,7 +5348,7 @@ object WebDavUtil {
                 else -> "unknown"
             }
             val ms = (System.nanoTime() - started) / 1_000_000
-            DiagnosticLog.write("webdav_diagnostic.log", "DAV_HEALTH epochMs=${System.currentTimeMillis()} method=PROPFIND depth=0 attempts=$attempts history=${history.joinToString(",")} http=$http transport=$transport auth=$auth directory=$directory property=$property code=$code elapsedMs=$ms")
+            DiagnosticLog.write(if (code == 207) DiagnosticLog.Level.INFO else DiagnosticLog.Level.ERROR, "webdav_diagnostic.log", "DAV_HEALTH epochMs=${System.currentTimeMillis()} method=PROPFIND depth=0 attempts=$attempts history=${history.joinToString(",")} http=$http transport=$transport auth=$auth directory=$directory property=$property code=$code elapsedMs=$ms")
         }
     }
 

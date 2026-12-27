@@ -314,7 +314,7 @@ impl ExitWait {
     pub(crate) fn owned(pid: u32) -> Self {
         let native = Self::pidfd_only(pid);
         if native.fd().is_some()
-            || std::env::var("SPEEDBACKUP_NATIVE_WAIT_BACKEND").as_deref() == Ok("poll")
+            || crate::session_config::inputs().text_speedbackup_native_wait_backend().as_deref() == Ok("poll")
         {
             return native;
         }
@@ -360,7 +360,7 @@ impl ExitWait {
     // Detached workers and peers cannot be observed using waitid. The caller
     // rechecks its condition after every wake, including a perf hangup.
     pub(crate) fn new(pid: u32) -> Self {
-        if std::env::var("SPEEDBACKUP_NATIVE_WAIT_BACKEND").as_deref() == Ok("poll") {
+        if crate::session_config::inputs().text_speedbackup_native_wait_backend().as_deref() == Ok("poll") {
             return Self::Native(None);
         }
         Self::Native(
@@ -372,7 +372,7 @@ impl ExitWait {
 
     fn pidfd_only(pid: u32) -> Self {
         Self::Native(
-            if std::env::var("SPEEDBACKUP_NATIVE_WAIT_BACKEND").as_deref() == Ok("poll") {
+            if crate::session_config::inputs().text_speedbackup_native_wait_backend().as_deref() == Ok("poll") {
                 None
             } else {
                 i32::try_from(pid)
@@ -507,81 +507,74 @@ pub(crate) fn wait_with_tick(
     }
 }
 
-fn trace_open() -> Option<File> {
-    let path = std::env::var_os("SPEEDBACKUP_BOUNDED_LOG").filter(|p| !p.is_empty())?;
-    match fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(f) => Some(f),
-        Err(e) => {
-            eprintln!("NATIVE_BOUNDED_LOG_FAILED stage=open error={}", e);
-            None
-        }
-    }
-}
-fn trace(file: &mut Option<File>, line: String) {
-    if let Some(f) = file {
-        if let Err(e) = writeln!(f, "{}", line) {
-            eprintln!("NATIVE_BOUNDED_LOG_FAILED stage=write error={}", e);
-            *file = None;
-        }
+fn trace(path:&Option<std::ffi::OsString>,line:String,failed:bool) {
+    if let Some(path)=path {
+        crate::sblog::at(Path::new(path),true,||{
+            if failed {log::warn!("{line}");}else{log::info!("{line}");}
+        });
     }
 }
 
+struct Bounded<'a> {
+    ms: u64,
+    tag: &'a str,
+    output: &'a Path,
+    command: &'a [String],
+}
 pub fn bounded(args: &[String]) -> i32 {
-    if args.len() < 4 {
-        return 2;
+    let [timeout, tag, output, command @ ..] = args else { return 2; };
+    let Ok(ms) = timeout.parse() else { return 2; };
+    run_bounded(Bounded { ms, tag, output: Path::new(output), command }).unwrap_or_else(|rc| rc)
+}
+#[test]
+fn bounded_rejects_recursive_or_invalid_before_open() {
+    for (ms, op) in [(600001, "test"), (1, "bounded-run"), (1, "facts-result")] {
+        assert_eq!(run_bounded(Bounded { ms, tag: "test", output: Path::new(""), command: &[op.into()] }), Err(2));
     }
-    let ms = match args[0].parse::<u64>() {
-        Ok(v) if v <= 600_000 => v,
-        _ => return 2,
-    };
-    // Recursive supervisors are not meaningful. Only this executable is launched.
-    if matches!(args[3].as_str(), "bounded-run" | "facts-result") {
-        return 2;
+}
+fn run_bounded(request: Bounded<'_>) -> Result<i32, i32> {
+    let Bounded { ms, tag, output, command } = request;
+    if ms > 600_000 || command.first().is_none_or(|op| matches!(op.as_str(), "bounded-run" | "facts-result")) {
+        return Err(2);
     }
-    let output = match File::create(&args[2]) {
+    let output = match File::create(output) {
         Ok(f) => f,
-        Err(_) => return 1,
+        Err(_) => return Err(1),
     };
     let exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(_) => return 1,
+        Err(_) => return Err(1),
     };
     let start = Instant::now();
     use std::os::fd::AsRawFd;
     let wake = match SignalWake::install() {
         Ok(v) => v,
-        Err(_) => return 125,
+        Err(_) => return Err(125),
     };
     let mut child = match OwnedChild::spawn(
         crate::multicall::native_command(exe)
             .arg("speedscan")
-            .args(&args[3..])
+            .args(command)
             .stdin(Stdio::null())
             .stdout(output)
             .stderr(Stdio::inherit()),
     ) {
         Ok(c) => c,
-        Err(_) => return 1,
+        Err(_) => return Err(1),
     };
     let pid = child.id() as i32;
-    let backend = if std::env::var("SPEEDBACKUP_NATIVE_WAIT_BACKEND").as_deref() == Ok("poll") {
+    let backend = if crate::session_config::inputs().text_speedbackup_native_wait_backend().as_deref() == Ok("poll") {
         "waitpid"
     } else {
         "pidfd-or-waitpid"
     };
-    let mut diagnostic = trace_open();
+    let diagnostic = crate::session_config::inputs().os_speedbackup_bounded_log().filter(|p|!p.is_empty());
     trace(
-        &mut diagnostic,
+        &diagnostic,
         format!(
             "NATIVE_BOUNDED_BEGIN tag={} pid={} timeoutMs={} backend={}",
-            args[1], pid, ms, backend
-        ),
+            tag, pid, ms, backend
+        ), false,
     );
     let result = wait_events(
         &mut child,
@@ -607,7 +600,7 @@ pub fn bounded(args: &[String]) -> i32 {
                     kill(pid, SIGKILL);
                 }
                 if wait_checked(&mut child, Duration::from_millis(700), || Ok(())).is_err() {
-                    eprintln!("NATIVE_BOUNDED_UNREAPED pid={pid}");
+                    log::error!("NATIVE_BOUNDED_UNREAPED pid={pid}");
                 }
             }
             let cancel = CANCEL.load(Ordering::Relaxed);
@@ -622,7 +615,7 @@ pub fn bounded(args: &[String]) -> i32 {
     };
     let done = format!(
         "NATIVE_BOUNDED_DONE tag={} pid={} rc={} elapsedMs={} backend={}",
-        args[1],
+        tag,
         pid,
         rc,
         start.elapsed().as_millis(),
@@ -631,8 +624,8 @@ pub fn bounded(args: &[String]) -> i32 {
     if rc != 0 {
         eprintln!("{}", done);
     }
-    trace(&mut diagnostic, done);
-    rc
+    trace(&diagnostic, done,rc!=0);
+    Ok(rc)
 }
 
 fn regular(path: &Path) -> io::Result<bool> {
@@ -697,10 +690,25 @@ fn result(args: &[String]) -> io::Result<Facts> {
     if args.len() != 9 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "arguments"));
     }
-    let data = Path::new(&args[0]);
-    let sum = Path::new(&args[1]);
-    let dir = Path::new(&args[5]);
-    let stem = &args[6];
+    collect_facts(FactFiles {
+        data: Path::new(&args[0]), sum: Path::new(&args[1]), dir: Path::new(&args[5]),
+        stem: &args[6], scratch: Path::new(&args[8]), prefix: &args[7],
+        succeeded: args[2] == "0", keep: args[3] == "1", error: args[4] == "1",
+    })
+}
+struct FactFiles<'a> {
+    data: &'a Path,
+    sum: &'a Path,
+    dir: &'a Path,
+    stem: &'a str,
+    scratch: &'a Path,
+    prefix: &'a str,
+    succeeded: bool,
+    keep: bool,
+    error: bool,
+}
+fn collect_facts(files: FactFiles<'_>) -> io::Result<Facts> {
+    let FactFiles { data, sum, dir, stem, scratch, prefix, succeeded, keep, error } = files;
     if !stem.starts_with("speedscan_")
         || stem.contains('/')
         || stem.contains('\\')
@@ -711,7 +719,7 @@ fn result(args: &[String]) -> io::Result<Facts> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "scope"));
     }
     // Only diagnostic files under the explicitly supplied scratch/log directories.
-    let scratch = fs::canonicalize(&args[8])?;
+    let scratch = fs::canonicalize(scratch)?;
     let logs = fs::canonicalize(dir)?;
     for p in [data, sum] {
         let parent = fs::canonicalize(p.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
@@ -727,7 +735,7 @@ fn result(args: &[String]) -> io::Result<Facts> {
     let mut rows = 0;
     if regular(data)? {
         for line in BufReader::new(read_regular(data)?).split(b'\n') {
-            if line?.starts_with(args[7].as_bytes()) {
+            if line?.starts_with(prefix.as_bytes()) {
                 rows += 1;
             }
         }
@@ -737,15 +745,15 @@ fn result(args: &[String]) -> io::Result<Facts> {
         read_regular(sum)?.take(700).read_to_end(&mut summary)?;
     }
     let summary = String::from_utf8_lossy(&summary).replace(['\n', '\r'], "|");
-    let ok = args[2] == "0" && regular(data)? && fs::metadata(data)?.len() > 0;
-    let detail = if ok && args[3] == "1" {
+    let ok = succeeded && regular(data)? && fs::metadata(data)?.len() > 0;
+    let detail = if ok && keep {
         format!(
             "kept:{}",
             data.file_name()
                 .ok_or(io::ErrorKind::InvalidInput)?
                 .to_string_lossy()
         )
-    } else if !ok && args[4] == "1" {
+    } else if !ok && error {
         let a = preserve(data, dir, &format!("{}.error.tsv", stem))?;
         let b = preserve(sum, dir, &format!("{}.error.summary.txt", stem))?;
         format!("error:{},{}", a, b)
@@ -754,7 +762,7 @@ fn result(args: &[String]) -> io::Result<Facts> {
     } else {
         "none".into()
     };
-    if !(ok && args[3] == "1") {
+    if !(ok && keep) {
         remove(data)?;
         remove(sum)?;
     }
@@ -861,7 +869,7 @@ mod lifecycle_tests {
 
     #[test]
     fn automatic_child_backend_has_no_idle_tick() -> io::Result<()> {
-        if std::env::var("SPEEDBACKUP_NATIVE_WAIT_BACKEND").as_deref() == Ok("poll") {
+        if crate::session_config::inputs().text_speedbackup_native_wait_backend().as_deref() == Ok("poll") {
             return Ok(());
         }
         verify_idle_child(false)
@@ -1010,14 +1018,28 @@ impl Drop for PrivateDir {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn diagnostic(args: &[String]) -> io::Result<()> {
+pub(crate) struct FactRequest<'a> {
+    pub scratch: &'a str,
+    pub log: &'a str,
+    pub keep: &'a str,
+    pub error: &'a str,
+    pub kind: &'a str,
+    pub normal: &'a str,
+    pub on_error: &'a str,
+    pub max: &'a str,
+    pub timeout: &'a str,
+    pub package: &'a str,
+    pub entry: &'a str,
+    pub reason: &'a str,
+    pub base: &'a str,
+    pub root: &'a str,
+    pub label: &'a str,
+    pub extra: &'a [String],
+}
+pub(crate) fn diagnostic(request: FactRequest<'_>) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     use std::time::{SystemTime, UNIX_EPOCH};
-    let [scratch, log, keep, error, kind, normal, on_error, max, timeout, package, entry, reason, base, root, label, extra @ ..] =
-        args
-    else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
+    let FactRequest { scratch, log, keep, error, kind, normal, on_error, max, timeout, package, entry, reason, base, root, label, extra } = request;
     let media = kind == "media";
     let pack = kind == "pack";
     if !media && !pack && kind != "root" {
@@ -1037,7 +1059,7 @@ fn diagnostic(args: &[String]) -> io::Result<()> {
         }
         format!("{root}/{label}")
     } else {
-        root.clone()
+        root.to_owned()
     };
     if !Path::new(&root).is_dir() {
         return Ok(());
@@ -1077,11 +1099,8 @@ fn diagnostic(args: &[String]) -> io::Result<()> {
     let max = decimal(max, "20000");
     let depth = decimal(base, "4");
     let mut child = vec![
-        decimal(timeout, "5000").into(),
-        format!("{name}_{}", kv(reason)),
-        path(&sum),
         cmd.into(),
-        root.clone(),
+        root.to_owned(),
         path(&data),
     ];
     if media {
@@ -1098,20 +1117,18 @@ fn diagnostic(args: &[String]) -> io::Result<()> {
         )?;
         child.extend([path(&file), max.into()]);
     }
-    let rc = bounded(&child);
+    let rc = run_bounded(Bounded {
+        ms: decimal(timeout, "5000").parse().unwrap_or(u64::MAX),
+        tag: &format!("{name}_{}", kv(reason)),
+        output: Path::new(&path(&sum)),
+        command: &child,
+    }).unwrap_or_else(|rc| rc);
     let keep = enabled(keep);
     let error = enabled(error);
-    let receipt = result(&[
-        path(&data),
-        path(&sum),
-        rc.to_string(),
-        u8::from(keep).to_string(),
-        u8::from(error).to_string(),
-        log.clone(),
-        stem.clone(),
-        prefix.into(),
-        path(&temp.0),
-    ])?;
+    let receipt = collect_facts(FactFiles {
+        data: &data, sum: &sum, dir, stem: &stem, scratch: &temp.0,
+        prefix, succeeded: rc == 0, keep, error,
+    })?;
     if receipt.ok && keep {
         preserve(&data, dir, &format!("{stem}.tsv"))?;
         preserve(&sum, dir, &format!("{stem}.summary.txt"))?;
@@ -1141,7 +1158,13 @@ fn diagnostic(args: &[String]) -> io::Result<()> {
     file.write_all(line.as_bytes())
 }
 pub(super) fn facts_command(args: &[String]) -> i32 {
-    match diagnostic(args) {
+    let [scratch, log, keep, error, kind, normal, on_error, max, timeout, package, entry, reason, base, root, label, extra @ ..] =
+        args
+    else {
+        eprintln!("NATIVE_FACTS_FAILED {}", io::Error::from(io::ErrorKind::InvalidInput));
+        return 1;
+    };
+    match diagnostic(FactRequest { scratch, log, keep, error, kind, normal, on_error, max, timeout, package, entry, reason, base, root, label, extra }) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("NATIVE_FACTS_FAILED {e}");

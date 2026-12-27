@@ -1,7 +1,6 @@
 package io.github.yawasau.speedbackup.webview
 
 import android.content.Intent
-import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,7 +28,7 @@ import androidx.compose.ui.unit.sp
 import org.json.JSONObject
 
 /** Uses the same offline appearance snapshot and components as the main menu. */
-@Composable internal fun AuthorizationPage(failure: RootAccessFailure, manager: SuManager?, retry: () -> Unit, share: () -> Unit) {
+@Composable internal fun AuthorizationPage(failure: RootAccessFailure, manager: SuManager?, retry: () -> Unit, share: (() -> Unit) -> Unit) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val defaultModel = remember(context, configuration) { NativeAppearance(context).apply(JSONObject()) }
@@ -45,6 +44,12 @@ import org.json.JSONObject
     val user = android.os.Process.myUid() / 100000
     var unavailable by remember(failure, manager) { mutableStateOf(emptySet<String>()) }
     var picking by remember(failure, manager, unavailable) { mutableStateOf(false) }
+    // This standalone activity and its picker do not share the menu's window.
+    var notice by remember(failure, manager) { mutableStateOf<NativeToastBus.Event?>(null) }
+    fun dismissNotice(id: Long) { if (notice?.id == id) notice = null }
+    fun unavailableNotice(long: Boolean = false) {
+        notice = NativeToastBus.event(tr("此使用者無法開啟此頁面。"), long, warning = true)
+    }
     val discovered by key(context, failure, manager) {
         produceState<List<SuManager>?>(null) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -64,7 +69,7 @@ import org.json.JSONObject
         try { context.startActivity(intent); return true }
         catch (e: RuntimeException) {
             if (e !is android.content.ActivityNotFoundException && e !is SecurityException) throw e
-            Toast.makeText(context, tr("此使用者無法開啟此頁面。"), Toast.LENGTH_LONG).show()
+            unavailableNotice(long = true)
             return false
         }
     }
@@ -104,36 +109,39 @@ import org.json.JSONObject
                 }
             }
             Dialog(onDismissRequest = { picking = false }) {
-                Column(Modifier.fillMaxWidth().fillMaxHeight(.78f)
-                    .background(card, RoundedCornerShape(22.dp)).padding(18.dp)) {
-                    BasicText(tr("選擇要開啟的應用"), style = nativeTextStyle(ink, 18.sp, FontWeight.SemiBold))
-                    BasicTextField(search, { search = it }, singleLine = true,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
-                        textStyle = nativeTextStyle(ink, 16.sp, FontWeight.Normal),
-                        cursorBrush = androidx.compose.ui.graphics.SolidColor(accent),
-                        decorationBox = { field ->
-                            if (search.isEmpty()) BasicText(tr("搜尋名稱或套件名稱"), style = nativeTextStyle(muted, 16.sp, FontWeight.Normal))
-                            field()
-                        })
-                    if (filtered.isEmpty()) BasicText(tr(if (apps == null) "載入中…" else "沒有符合的應用"),
-                        style = nativeTextStyle(muted, 14.sp, FontWeight.Normal))
-                    LazyColumn(Modifier.weight(1f)) {
-                        items(filtered, key = { it.first }) { (pkg, label) ->
-                            Column(Modifier.fillMaxWidth().clickable {
-                                val intent = try { context.packageManager.getLaunchIntentForPackage(pkg) }
-                                    catch (_: RuntimeException) { null }
-                                if (intent != null && intent.component?.packageName == pkg) {
-                                    picking = false
-                                    open(intent)
-                                } else Toast.makeText(context, tr("此使用者無法開啟此頁面。"), Toast.LENGTH_SHORT).show()
-                            }.padding(vertical = 9.dp)) {
-                                BasicText(label, style = nativeTextStyle(ink, 16.sp, FontWeight.Medium), maxLines = 1)
-                                BasicText(pkg, style = nativeTextStyle(muted, 13.sp, FontWeight.Normal))
+                Box(Modifier.fillMaxWidth().fillMaxHeight(.78f)) {
+                    Column(Modifier.fillMaxSize()
+                        .background(card, RoundedCornerShape(22.dp)).padding(18.dp)) {
+                        BasicText(tr("選擇要開啟的應用"), style = nativeTextStyle(ink, 18.sp, FontWeight.SemiBold))
+                        BasicTextField(search, { search = it }, singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                            textStyle = nativeTextStyle(ink, 16.sp, FontWeight.Normal),
+                            cursorBrush = androidx.compose.ui.graphics.SolidColor(accent),
+                            decorationBox = { field ->
+                                if (search.isEmpty()) BasicText(tr("搜尋名稱或套件名稱"), style = nativeTextStyle(muted, 16.sp, FontWeight.Normal))
+                                field()
+                            })
+                        if (filtered.isEmpty()) BasicText(tr(if (apps == null) "載入中…" else "沒有符合的應用"),
+                            style = nativeTextStyle(muted, 14.sp, FontWeight.Normal))
+                        LazyColumn(Modifier.weight(1f)) {
+                            items(filtered, key = { it.first }) { (pkg, label) ->
+                                Column(Modifier.fillMaxWidth().clickable {
+                                    val intent = try { context.packageManager.getLaunchIntentForPackage(pkg) }
+                                        catch (_: RuntimeException) { null }
+                                    if (intent != null && intent.component?.packageName == pkg) {
+                                        picking = false
+                                        open(intent)
+                                    } else unavailableNotice()
+                                }.padding(vertical = 9.dp)) {
+                                    BasicText(label, style = nativeTextStyle(ink, 16.sp, FontWeight.Medium), maxLines = 1)
+                                    BasicText(pkg, style = nativeTextStyle(muted, 13.sp, FontWeight.Normal))
+                                }
                             }
                         }
+                        NativeDialogButton(tr("取消"),style,ink,card,nativeTextStyle(ink, 16.sp, FontWeight.Medium),
+                            modifier=Modifier.fillMaxWidth()) { picking = false }
                     }
-                    NativeDialogButton(tr("取消"),style,ink,card,nativeTextStyle(ink, 16.sp, FontWeight.Medium),
-                        modifier=Modifier.fillMaxWidth()) { picking = false }
+                    NativeToastHost(model, notice, true, ::dismissNotice)
                 }
             }
         }
@@ -187,6 +195,7 @@ import org.json.JSONObject
                         val title = if (choices.size == 1) candidate.name else "${candidate.name} (${candidate.pkg})"
                         NativeDialogButton(tr("開啟 %s").format(title),style,ink,card,button,modifier=Modifier.fillMaxWidth(),primary=choices.size == 1) {
                             val intent = SuManager.entry(context.packageManager, candidate)
+                            if (intent == null) unavailableNotice()
                             if (intent == null || !open(intent)) candidate.pkg?.let { unavailable = unavailable + it }
                         }
                     }
@@ -194,10 +203,13 @@ import org.json.JSONObject
                         NativeDialogButton(tr("手動選擇管理器"),style,ink,card,button,modifier=Modifier.fillMaxWidth()) { picking = true }
                     }
                     NativeDialogButton(tr("重新檢查授權"),style,ink,card,button,modifier=Modifier.fillMaxWidth(),primary=choices.isEmpty(),onClick=retry)
-                    NativeDialogButton(tr("分享啟動診斷"),style,ink,card,button,modifier=Modifier.fillMaxWidth(),primary=false,onClick=share)
+                    NativeDialogButton(tr("分享啟動診斷"),style,ink,card,button,modifier=Modifier.fillMaxWidth(),primary=false) {
+                        share { notice = NativeToastBus.event(tr("正在準備啟動診斷")) }
+                    }
                     if (users != null) NativeDialogButton(tr("開啟系統使用者設定"),style,ink,card,button,modifier=Modifier.fillMaxWidth()) { open(users) }
                 }
             }
+            if (!(showManualPicker && picking)) NativeToastHost(model, notice, true, ::dismissNotice)
         }
         }
     }

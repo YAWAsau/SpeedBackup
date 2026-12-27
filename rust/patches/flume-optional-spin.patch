@@ -1,0 +1,109 @@
+--- a/rust/vendor/flume/Cargo.toml
++++ b/rust/vendor/flume/Cargo.toml
+@@ -51,6 +51,7 @@
+ 
+ [features]
+ async = [
++    "dep:spin1",
+     "futures-sink",
+     "futures-core",
+ ]
+@@ -63,8 +64,8 @@
+     "select",
+     "fastrand",
+ ]
+-select = []
+-spin = []
++select = ["dep:spin1"]
++spin = ["dep:spin1"]
+ 
+ [lib]
+ name = "flume"
+@@ -186,6 +187,7 @@
+ default-features = false
+ 
+ [dependencies.spin1]
++optional = true
+ version = "0.12.3"
+ features = ["mutex"]
+ package = "spin"
+--- a/rust/vendor/flume/src/lib.rs
++++ b/rust/vendor/flume/src/lib.rs
+@@ -43,6 +43,11 @@
+ #[cfg(feature = "spin")]
+ use spin1::{Mutex as Spinlock, MutexGuard as SpinlockGuard};
+ use std::fmt::Formatter;
++#[cfg(any(
++    feature = "select",
++    all(feature = "spin", any(target_family = "unix", target_family = "windows"))
++))]
++use std::thread;
+ use std::{
+     collections::VecDeque,
+     fmt,
+@@ -51,7 +56,6 @@
+         atomic::{AtomicBool, AtomicUsize, Ordering},
+         Arc, Weak,
+     },
+-    thread,
+     time::{Duration, Instant},
+ };
+ 
+@@ -314,6 +318,7 @@
+         (ret, self.signal())
+     }
+ 
++    #[cfg(any(feature = "async", feature = "select"))]
+     pub fn is_empty(&self) -> bool {
+         self.lock().map(|s| s.is_none()).unwrap_or(true)
+     }
+@@ -322,6 +327,7 @@
+         self.lock().unwrap().take()
+     }
+ 
++    #[cfg(any(feature = "async", feature = "select"))]
+     pub fn trigger(signal: S) -> Arc<Self>
+     where
+         S: Sized,
+@@ -333,6 +339,7 @@
+         &self.1
+     }
+ 
++    #[cfg(any(feature = "async", feature = "select"))]
+     pub fn fire_nothing(&self) -> bool {
+         self.signal().fire()
+     }
+@@ -461,6 +468,7 @@
+         }
+     }
+ 
++    #[cfg(any(feature = "async", feature = "select"))]
+     fn try_wake_receiver_if_pending(&mut self) {
+         if !self.queue.is_empty() {
+             while Some(false) == self.waiting.pop_front().map(|s| s.fire_nothing()) {}
+--- a/rust/vendor/flume/src/signal.rs
++++ b/rust/vendor/flume/src/signal.rs
+@@ -1,5 +1,6 @@
++#[cfg(any(feature = "async", feature = "select"))]
++use std::any::Any;
+ use std::{
+-    any::Any,
+     thread::{self, Thread},
+     time::Duration,
+ };
+@@ -10,6 +11,7 @@
+     /// is fired, otherwise a wakeup could be missed, leading to a lost message until one is eagerly
+     /// grabbed by a receiver.
+     fn fire(&self) -> bool;
++    #[cfg(any(feature = "async", feature = "select"))]
+     fn as_any(&self) -> &(dyn Any + 'static);
+     fn as_ptr(&self) -> *const ();
+ }
+@@ -27,6 +29,7 @@
+         self.0.unpark();
+         false
+     }
++    #[cfg(any(feature = "async", feature = "select"))]
+     fn as_any(&self) -> &(dyn Any + 'static) {
+         self
+     }

@@ -273,11 +273,11 @@ pub(crate) fn on_start() {
         }
     }
     if !leased {
-        eprintln!("RUNTIME_CACHE_CLEANUP retained reason=no-bootstrap-lease");
+        log::warn!("RUNTIME_CACHE_CLEANUP retained reason=no-bootstrap-lease");
         return;
     }
     if let Err(e) = collect() {
-        eprintln!("RUNTIME_CACHE_CLEANUP retained reason={e}");
+        log::warn!("RUNTIME_CACHE_CLEANUP retained reason={e}");
     }
 }
 fn collect() -> io::Result<()> {
@@ -319,7 +319,7 @@ fn collect() -> io::Result<()> {
             // UidPolicyLock intentionally keeps its cross-version lock inode here.
             match fs::remove_dir(legacy_tmp) {
                 Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => eprintln!(
+                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => log::warn!(
                     "RUNTIME_CACHE_CLEANUP retained path={} reason=locks-or-recovery-state",
                     legacy_tmp.display()
                 ),
@@ -327,7 +327,7 @@ fn collect() -> io::Result<()> {
             }
         }
     }
-    eprintln!("RUNTIME_CACHE_CLEANUP removedFiles={removed}");
+    log::info!("RUNTIME_CACHE_CLEANUP removedFiles={removed}");
     Ok(())
 }
 

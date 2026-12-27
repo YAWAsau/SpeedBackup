@@ -739,7 +739,198 @@ fn no_mounts(root: &Path, requested: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-fn run(args: &[String]) -> io::Result<()> {
+// Pin the controller's run, never TMPDIR (which can be a pool worker's scratch
+// directory). The file broker and fresh processes inherit the same run scope.
+struct ClearRun {
+    path: std::path::PathBuf,
+    dir: File,
+}
+impl ClearRun {
+    fn pin() -> io::Result<Self> {
+        let path = crate::session_config::inputs()
+            .os_speedbackup_run_tmpdir()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(bad)?;
+        let dir = super::run_scope::run_dir(&path)?;
+        check_clear_run(&dir, &dir)?;
+        Ok(Self { path, dir })
+    }
+
+    fn check(&self) -> io::Result<()> {
+        let now = super::run_scope::run_dir(&self.path)?;
+        check_clear_run(&self.dir, &now)
+    }
+}
+fn check_clear_run(pinned: &File, current: &File) -> io::Result<()> {
+    let a = pinned.metadata()?;
+    let b = current.metadata()?;
+    if !a.is_dir() || (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return Err(io::Error::other("restore run replaced"));
+    }
+    // lstat relative to the pin. Even an empty file or a dangling link is
+    // evidence. Only actual absence admits a mutation.
+    for flag in [c".cgroup_freezer_tainted", c".cgroup_attempt_failed"] {
+        match entry_stat(pinned, &flag.to_owned()) {
+            Ok(_) => return Err(io::Error::other("tainted restore guard")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+fn guarded(action: impl FnOnce(&ClearRun) -> i32) -> i32 {
+    match ClearRun::pin() {
+        Ok(run) => action(&run),
+        Err(e) => denied("admission", e),
+    }
+}
+fn denied(phase: &str, e: io::Error) -> i32 {
+    eprintln!("INTERNAL_CLEAR_GUARD_FAILED phase={phase} mutated=false error={e}");
+    74 // Never the retriable LIVE receipt.
+}
+
+// The Dex client combines two different results (live before mutation and
+// live after clear) into the same rebound reply. On legacy kernels only,
+// keep an open, root-private receipt for the first payload of this package.
+// Nothing here can authorize a write, and file workers never call Binder.
+pub(crate) struct FirstClear {
+    run: ClearRun,
+    receipt: File,
+    target: String,
+    token: String,
+}
+fn first_path(run: &ClearRun, user: u32, pkg: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/proc/self/fd/{}/.restore-first-{user}-{pkg}", run.dir.as_raw_fd()))
+}
+fn receipt_file(f: &File) -> io::Result<()> {
+    let m = f.metadata()?;
+    if !m.is_file() || m.uid() != 0 || m.nlink() != 1 || m.mode() & 0o7777 != 0o600 {
+        return Err(bad());
+    }
+    Ok(())
+}
+pub(crate) fn legacy_clear() -> bool {
+    matches!(Path::new("/sys/fs/cgroup/cgroup.controllers").try_exists(), Ok(false))
+}
+impl FirstClear {
+    pub(crate) fn claim(user: &str, pkg: &str, token: Option<String>) -> io::Result<Option<Self>> {
+        if !legacy_clear() { return Ok(None); }
+        let user: u32 = user.parse().map_err(|_| bad())?;
+        if pkg.is_empty() || !pkg.bytes().all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b)) {
+            return Err(bad());
+        }
+        let run = ClearRun::pin()?;
+        // Claim for every first kind, even if it isn't user. Never remove
+        // or re-open the claim for a later payload, retry or replacement.
+        let receipt = match OpenOptions::new().read(true).write(true).create_new(true)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(first_path(&run, user, pkg))
+        {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        receipt_file(&receipt)?;
+        Ok(token.map(|token| Self {
+            run, receipt, token, target: format!("/data/user/{user}/{pkg}"),
+        }))
+    }
+    pub(crate) fn untouched(self, fields: &[&str; 7]) -> io::Result<bool> {
+        use std::io::Read;
+        self.run.check()?;
+        receipt_file(&self.receipt)?;
+        let m = fs::symlink_metadata(&self.target)?;
+        let mut proof = String::new();
+        self.receipt.take(256).read_to_string(&mut proof)?;
+        Ok(m.is_dir() && first_live_proof(&proof, &self.token, fields, m.uid(), m.dev(), m.ino()))
+    }
+}
+fn first_live_proof(proof: &str, token: &str, fields: &[&str; 7], uid: u32, dev: u64, ino: u64) -> bool {
+    let expected = format!("75 {uid} {dev} {ino}\n");
+    fields[0] == uid.to_string() && fields[1] == token
+        && fields[2] == dev.to_string() && fields[3] == ino.to_string()
+        && proof == expected.repeat(2)
+}
+#[test]
+fn conditional_rebound_requires_two_unchanged_pre_mutation_receipts() {
+    let fields = ["10111", "17", "8", "53", "1", "9", "-"];
+    let one = "75 10111 8 53\n";
+    let check = |proof: &str| first_live_proof(proof, "17", &fields, 10111, 8, 53);
+    let both = one.repeat(2);
+    assert!(check(&both));
+    assert!(!first_live_proof(&both, "18", &fields, 10111, 8, 53));
+    for bad in [String::new(), one.into(), one.repeat(3), format!("closed\n{one}"),
+        format!("{one}closed\n"), format!("{one}76 10111 8 53\n"), both.replace("53", "54"),
+        both.replace("8", "9"), both.replace("10111", "10112")] {
+        assert!(!check(&bad));
+    }
+}
+fn note_probe(run: &ClearRun, pkg: &str, uid: u32, target: &str, rc: i32) -> io::Result<()> {
+    use std::io::Write;
+    if !legacy_clear() { return Ok(()); }
+    let user = uid / 100000;
+    let mut file = match OpenOptions::new().append(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(first_path(run, user, pkg)) {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    run.check()?;
+    receipt_file(&file)?;
+    // Everything except a positive pre-mutation live scan burns the proof,
+    // including a successful admission followed by a post-clear live scan.
+    if rc != crate::procwait::LIVE_BEFORE_MUTATION || target != format!("/data/user/{user}/{pkg}") {
+        return file.write_all(b"closed\n");
+    }
+    let m = fs::symlink_metadata(target)?;
+    if !m.is_dir() || m.uid() != uid { return Err(bad()); }
+    file.write_all(format!("75 {uid} {} {}\n", m.dev(), m.ino()).as_bytes())
+}
+
+#[test]
+fn late_guard_failure_preserves_the_old_tree() -> io::Result<()> {
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+    let root = std::env::temp_dir().join(format!("internal-clear-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let run = root.join(".run_fixture");
+    let app = root.join("app");
+    fs::create_dir(&run)?;
+    fs::create_dir(&app)?;
+    let previous = app.join("old");
+    fs::write(&previous, b"old contents")?;
+    let tree = File::open(&app)?;
+    let dev = tree.metadata()?.dev();
+    let pinned = File::open(&run)?;
+    // An arbitrary scratch directory must never authorize production clear.
+    assert!(super::run_scope::run_dir(&run).is_err());
+    let commit = || {
+        check_clear_run(&pinned, &File::open(&run)?)?;
+        clear_small(&tree, dev)
+    };
+    for name in [".cgroup_freezer_tainted", ".cgroup_attempt_failed"] {
+        check_clear_run(&pinned, &pinned)?;
+        let marker = run.join(name);
+        fs::write(&marker, b"")?;
+        assert!(commit().is_err());
+        assert_eq!(fs::read(&previous)?, b"old contents");
+        fs::remove_file(&marker)?;
+        symlink("missing", &marker)?;
+        assert!(commit().is_err());
+        fs::remove_file(&marker)?;
+    }
+    let saved = root.join("old-run");
+    fs::rename(&run, &saved)?;
+    assert!(commit().is_err());
+    fs::create_dir(&run)?;
+    assert!(commit().is_err());
+    assert_eq!(fs::read(&previous)?, b"old contents");
+    fs::remove_dir(&run)?;
+    fs::rename(&saved, &run)?;
+    assert_eq!(commit()?, 2);
+    assert!(!previous.try_exists()?);
+    fs::remove_dir_all(root)
+}
+
+fn run(args: &[String], guard: &ClearRun) -> io::Result<i32> {
     let start = Instant::now();
     if args.len() != 4 {
         return Err(bad());
@@ -782,7 +973,7 @@ fn run(args: &[String]) -> io::Result<()> {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             println!("INTERNAL_TREE_CLEAR_OK absent=true removed=0 workers=0");
-            return Ok(());
+            return Ok(0);
         }
         Err(e) => return Err(e),
     };
@@ -841,6 +1032,11 @@ fn run(args: &[String]) -> io::Result<()> {
         .map(|x| (x.0).1)
         .collect();
     let check_ms = start.elapsed().as_millis();
+    // Respawn reconciliation, quiet waiting and the read-only tree plan can
+    // all outlive the caller's original TaskFence admission.
+    if let Err(e) = guard.check() {
+        return Ok(denied("before_mutation", e));
+    }
     let removed = if empty {
         1
     } else {
@@ -863,12 +1059,18 @@ fn run(args: &[String]) -> io::Result<()> {
         return Err(bad());
     }
     println!("INTERNAL_TREE_CLEAR_OK checked={checked} removed={} checkMs={check_ms} clearMs={} elapsedMs={} workers={} rootPreserved=true",removed-1,start.elapsed().as_millis()-check_ms,start.elapsed().as_millis(),if empty{0}else if checked<=256{1}else{8});
-    Ok(())
+    Ok(0)
 }
 // The worker, not a diagnostic string or timeout, must attest that the
 // checked clear finished AND a later process scan saw a concrete target.
-fn post_clear_result(watch: bool, rc: i32) -> i32 {
+fn post_clear_result(watch: bool, rc: i32, legacy: bool) -> i32 {
     if watch && rc == crate::procwait::LIVE_BEFORE_MUTATION {
+        // 76 is the Dex writer-promotion path. v1 has no continuous UID
+        // writer, so never expose a second conditional clear after mutation.
+        if legacy {
+            eprintln!("INTERNAL_CLEAR_POST_MUTATION_LIVE retry=false");
+            return 74;
+        }
         eprintln!("INTERNAL_CLEAR_COMPLETE_THEN_LIVE");
         return 76;
     }
@@ -877,14 +1079,19 @@ fn post_clear_result(watch: bool, rc: i32) -> i32 {
 
 #[test]
 fn post_clear_requires_positive_live_scan() {
-    assert_eq!(post_clear_result(true, crate::procwait::LIVE_BEFORE_MUTATION), 76);
+    assert_eq!(post_clear_result(true, crate::procwait::LIVE_BEFORE_MUTATION, false), 76);
+    assert_eq!(post_clear_result(true, crate::procwait::LIVE_BEFORE_MUTATION, true), 74);
     for rc in [0, 1, 64, 124, 125] {
-        assert_eq!(post_clear_result(true, rc), rc);
+        assert_eq!(post_clear_result(true, rc, true), rc);
+        assert_eq!(post_clear_result(true, rc, false), rc);
     }
-    assert_eq!(post_clear_result(false, 75), 75);
+    assert_eq!(post_clear_result(false, 75, false), 75);
 }
 
 pub fn quiet_command(args: &[String], require_empty_first: bool) -> i32 {
+    guarded(|guard| quiet_clear(args, require_empty_first, guard))
+}
+fn quiet_clear(args: &[String], require_empty_first: bool, guard: &ClearRun) -> i32 {
     let watch = require_empty_first && args.len() == 5 && args[2] == "user"
         && args[4] == "watch-respawn";
     let args = if watch { &args[..4] } else { args };
@@ -914,6 +1121,11 @@ pub fn quiet_command(args: &[String], require_empty_first: bool) -> i32 {
         user,
         require_empty_first,
     );
+    if watch {
+        if let Err(e) = note_probe(guard, pkg, uid, &args[0], before) {
+            return denied("probe_receipt", e);
+        }
+    }
     if require_empty_first && before == crate::procwait::LIVE_BEFORE_MUTATION {
         eprintln!("INTERNAL_CLEAR_LIVE_BEFORE_MUTATION");
         return before;
@@ -923,18 +1135,21 @@ pub fn quiet_command(args: &[String], require_empty_first: bool) -> i32 {
         return before;
     }
     let pre_ms = begin.elapsed().as_millis();
-    let rc = command(args);
+    let rc = clear(args, guard);
     if rc != 0 {
         return rc;
     }
     let clear_ms = begin.elapsed().as_millis() - pre_ms;
     let after = post_clear_result(watch, crate::procwait::wait_scan_gone_with_admission(
         "pkg", pkg, 1000, 120, user, watch,
-    ));
+    ), legacy_clear());
     eprintln!("INTERNAL_QUIET_DONE rc={after} beforeMs={pre_ms} clearMs={clear_ms} afterMs={} stableMs=120",begin.elapsed().as_millis()-pre_ms-clear_ms);
     after
 }
 pub fn frozen_command(args: &[String]) -> i32 {
+    guarded(|guard| frozen_clear(args, guard))
+}
+fn frozen_clear(args: &[String], guard: &ClearRun) -> i32 {
     if args.len() != 4 {
         return 64;
     }
@@ -963,7 +1178,7 @@ pub fn frozen_command(args: &[String]) -> i32 {
         }
     };
     let pre_ms = begin.elapsed().as_millis();
-    let rc = command(args);
+    let rc = clear(args, guard);
     if rc != 0 {
         return rc;
     }
@@ -979,8 +1194,11 @@ pub fn frozen_command(args: &[String]) -> i32 {
     0
 }
 pub fn command(args: &[String]) -> i32 {
-    match run(args) {
-        Ok(()) => 0,
+    guarded(|guard| clear(args, guard))
+}
+fn clear(args: &[String], guard: &ClearRun) -> i32 {
+    match run(args, guard) {
+        Ok(rc) => rc,
         Err(e) => {
             eprintln!("INTERNAL_TREE_FAILED error={e} partialChangesPossible=true");
             1

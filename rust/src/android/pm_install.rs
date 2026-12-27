@@ -48,24 +48,44 @@ fn package(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.".contains(&b))
 }
-fn parse<'a>(args: &[&'a str]) -> Option<Request<'a>> {
-    let [route, user, pkg, stage, installer, uid, data, dex, sdk, allow, attribute, socket, journal, plan, mode, auto, auto_user] =
-        args
-    else {
-        return None;
-    };
-    if !matches!(*route, "single" | "split" | "hybrid")
+pub(crate) struct InstallInput<'a>{
+    pub route: &'a str,
+    pub user: &'a str,
+    pub pkg: &'a str,
+    pub stage: &'a str,
+    pub installer: &'a str,
+    pub uid: &'a str,
+    pub data: &'a str,
+    pub dex: &'a str,
+    pub sdk: &'a str,
+    pub allow: &'a str,
+    pub attribute: &'a str,
+    pub socket: &'a str,
+    pub journal: &'a str,
+    pub plan: &'a str,
+    pub mode: &'a str,
+    pub auto: &'a str,
+    pub auto_user: &'a str,
+}
+impl<'a> InstallInput<'a>{
+    fn parse(args:&[&'a str])->Option<Self>{
+        let [route, user, pkg, stage, installer, uid, data, dex, sdk, allow, attribute, socket, journal, plan, mode, auto, auto_user]=args else{return None;};
+        Some(Self{route, user, pkg, stage, installer, uid, data, dex, sdk, allow, attribute, socket, journal, plan, mode, auto, auto_user})
+    }
+    fn validate(self)->Option<Request<'a>>{
+        let Self{route, user, pkg, stage, installer, uid, data, dex, sdk, allow, attribute, socket, journal, plan, mode, auto, auto_user}=self;
+    if !matches!(route, "single" | "split" | "hybrid")
         || !number(user)
         || !number(auto_user)
         || !package(pkg)
         || !Path::new(stage).is_absolute()
         || !Path::new(journal).is_absolute()
-        || !matches!(*auto, "0" | "1")
+        || !matches!(auto, "0" | "1")
     {
         return None;
     }
-    if *route == "hybrid"
-        && (*installer != "com.android.vending"
+    if route == "hybrid"
+        && (installer != "com.android.vending"
             || !crate::install_facts::vending_dir(user, data)
             || !Path::new(data).is_dir())
     {
@@ -80,22 +100,22 @@ fn parse<'a>(args: &[&'a str]) -> Option<Request<'a>> {
         uid,
         data,
         dex,
-        bypass: sdk.parse::<u32>().is_ok_and(|s| s > 33) && *allow == "1",
+        bypass: sdk.parse::<u32>().is_ok_and(|s| s > 33) && allow == "1",
         attribute: matches!(
-            *attribute,
+            attribute,
             "1" | "true" | "True" | "TRUE" | "yes" | "YES" | "on" | "ON"
         ) && !matches!(
-            *installer,
+            installer,
             "" | "null" | "NULL" | "clear" | "CLEAR" | "none" | "NONE" | "-"
         ) && package(installer),
         socket,
         journal,
-        developer: plan == user && *mode == "required",
-        auto: *auto == "1",
+        developer: plan == user && mode == "required",
+        auto: auto == "1",
         auto_user,
     })
 }
-
+}
 struct Guard<'a> {
     req: &'a Request<'a>,
     developer: bool,
@@ -135,9 +155,13 @@ impl<'a> Guard<'a> {
         };
         let text = String::from_utf8_lossy(&reply.body);
         eprintln!("INSTALL_AUTO_RESTORE {text}");
-        reply.code == 0
+        let confirmed = reply.code == 0
             && super::remote_ops::read_result(&text, "install-auto-restore", "ok")
-                .is_ok_and(|f| f.first() == Some(&owner))
+                .is_ok_and(|f| f.first() == Some(&owner));
+        if !confirmed {
+            log::error!("INSTALL_AUTO_RESTORE_UNCONFIRMED rc={}", reply.code);
+        }
+        confirmed
     }
     fn begin(&mut self, hybrid: bool) -> bool {
         if !self.ready() {
@@ -296,13 +320,15 @@ fn root_session(
         result.ms = t.elapsed().as_millis()
     }
     eprintln!("PM_ROOT session={session} outcome={outcome}");
-    prior.unwrap_or(match outcome {
+    let code = prior.unwrap_or(match outcome {
         "unknown" => 75,
         "success" => 0,
         "older_sdk" => 78,
         "parse_failure" => 79,
         _ => 1,
-    })
+    });
+    log::log!(crate::sblog::outcome(code == 0), "PM_ROOT outcome={outcome} rc={code}");
+    code
 }
 fn transact(r: Request, result: &mut Receipt) -> Option<i32> {
     let stage = Path::new(r.stage);
@@ -361,6 +387,7 @@ fn transact(r: Request, result: &mut Receipt) -> Option<i32> {
         guard.finish();
         result.cleanup |= guard.pending;
         result.ms = guard.start.map_or(0, |t| t.elapsed().as_millis());
+        log::log!(crate::sblog::outcome(rc == 0), "PM_HYBRID outcome={outcome} rc={rc}");
         eprintln!("PM_HYBRID session={session} outcome={outcome}");
         rc
     } else {
@@ -371,15 +398,14 @@ fn transact(r: Request, result: &mut Receipt) -> Option<i32> {
     }
     Some(rc)
 }
-pub(super) fn install_receipt(args: &[&str]) -> Receipt {
-    let mut result = Receipt::default();
-    result.rc = parse(args)
-        .and_then(|r| transact(r, &mut result))
-        .unwrap_or(1);
-    result
+pub(crate) fn install_receipt(input:InstallInput<'_>)->Result<Receipt,Receipt>{
+    let mut result=Receipt::default();
+    result.rc=input.validate().and_then(|r|transact(r,&mut result)).unwrap_or(1);
+    if result.rc==0 {Ok(result)}else{Err(result)}
 }
 pub(super) fn install(args: &[&str]) {
-    let result = install_receipt(args);
+    let result=InstallInput::parse(args).map(|req|install_receipt(req).unwrap_or_else(|failed|failed))
+        .unwrap_or_else(||Receipt{rc:1,..Default::default()});
     println!(
         "SBINSTALL1\t{}\t{}\t{}\t{}\t{}",
         result.rc,
@@ -419,19 +445,10 @@ pub(super) fn existing_logged(user: &str, pkg: &str, evidence: &std::path::Path)
                 started.elapsed().as_millis(),
                 msg.chars().take(360).collect::<String>()
             );
-            use std::{io::Write, os::unix::fs::OpenOptionsExt};
             if evidence.is_absolute() && evidence.is_dir() {
-                if let Ok(mut out) = std::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .mode(0o600)
-                    .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
-                    .open(evidence.join("install_session.log"))
-                {
-                    let _ = writeln!(out, "{line}");
-                }
+                crate::sblog::at(&evidence.join("install_session.log"),true,||log::info!("{line}"));
             } else {
-                eprintln!("{line}");
+                log::warn!("{line}");
             }
             if !complete {
                 return 75;
@@ -467,7 +484,8 @@ mod tests {
             "1",
             "0",
         ];
-        let r = parse(&args).unwrap();
+        assert!(InstallInput::parse(&args[..16]).is_none());
+        let r = InstallInput::parse(&args).unwrap().validate().unwrap();
         assert_eq!(
             create(&r, false),
             [

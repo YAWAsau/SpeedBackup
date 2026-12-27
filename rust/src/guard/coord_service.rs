@@ -34,7 +34,7 @@ static OWNER: OnceLock<(i32, i64)> = OnceLock::new();
 static STOP: AtomicBool = AtomicBool::new(false);
 thread_local! { static CALLBACK:RefCell<Option<UnixStream>>=const { RefCell::new(None) }; }
 pub(super) fn run_dir() -> PathBuf {
-    std::env::var_os("SPEEDBACKUP_RUN_TMPDIR")
+    crate::session_config::inputs().os_speedbackup_run_tmpdir()
         .unwrap_or_default()
         .into()
 }
@@ -80,7 +80,7 @@ fn checked_dir(d: PathBuf) -> io::Result<PathBuf> {
 }
 pub(super) fn endpoint() -> Out {
     let d = run_dir();
-    let p = std::env::var_os("SPEEDBACKUP_CGROUP_FREEZER_SOCKET")
+    let p = crate::session_config::inputs().os_speedbackup_cgroup_freezer_socket()
         .map(PathBuf::from)
         .unwrap_or_else(|| d.join("cg.sock"));
     require(p == d.join("cg.sock") || p == d.join("c"))?;
@@ -138,7 +138,7 @@ pub(super) fn journal(op: &str, rows: &[Entry]) -> Out {
         require(PEER.get().is_some_and(|&(pid, birth)| pinned(pid, birth)))?;
     }
     let root = checked()?;
-    let path = std::env::var_os("SPEEDBACKUP_CGROUP_FREEZER_STATE_FILE")
+    let path = crate::session_config::inputs().os_speedbackup_cgroup_freezer_state_file()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join(super::super::freezer_sessions::NAME));
@@ -295,6 +295,7 @@ fn wait_for_host_lock(
     birth: i64,
     deadline: Instant,
 ) -> io::Result<()> {
+    let mut changes = None;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),
@@ -305,8 +306,23 @@ fn wait_for_host_lock(
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         require(pinned(pid, birth) && Instant::now() < deadline)?;
-        thread::sleep(Duration::from_millis(20));
+        if changes.is_none() {
+            let lock = path.with_file_name(".guard.lock");
+            changes = Some(speedbackup_native_rs::event_condition::PathWake::new(&[path, &lock]));
+            continue; // subscribe before repeating both lock and owner checks
+        }
+        wait_lock_hint(&mut changes, deadline);
     }
+}
+// Filesystem notifications indicate socket publication/removal or a lock
+// close. Only try_lock and the pinned owner handshake can resolve contention.
+fn wait_lock_hint(changes: &mut Option<speedbackup_native_rs::event_condition::PathWake>, deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20));
+    if let Some(events) = changes {
+        if events.wait(None, left, true).is_ok() { return; }
+        *changes = None;
+    }
+    thread::sleep(deadline.saturating_duration_since(Instant::now()).min(left));
 }
 // The cg daemon's lifetime lock survives loss of the coordinator. Wait
 // for its owner-death recovery instead of replacing the live socket.
@@ -315,7 +331,14 @@ fn wait_for_child_lock(path: &str, deadline: Instant) -> io::Result<()> {
         match super::super::daemon_owner_lock(path) {
             Ok(_lock) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20))
+                let until = deadline.min(Instant::now() + Duration::from_millis(20));
+                // A short-lived lock attempt closes its own writable fd. Watch
+                // the socket inode instead, never our own IN_CLOSE_WRITE.
+                if Path::new(path).symlink_metadata().is_ok_and(|m| m.file_type().is_socket()) {
+                    super::super::cgroup_lease::wait_for_unlink(Path::new(path), until);
+                    if !Path::new(path).try_exists().unwrap_or(true) { continue; }
+                }
+                thread::sleep(until.saturating_duration_since(Instant::now()));
             }
             Err(e) => return Err(e),
         }
@@ -476,8 +499,13 @@ fn ready_survives_launcher_exit() {
 }
 fn serve(pid: i32, birth: i64, root: &str) -> io::Result<()> {
     let (_lock, path) = claim(pid, birth, root)?;
+    // Independent readers can use the original allowed CPUs. Preserve the
+    // controller's fast-core policy without narrowing an entire worker pool
+    // to, e.g., the two big cores on Android 9.
+    super::super::proc_scan::prewarm();
     crate::cpu_affinity::worker(crate::cpu_affinity::Job::Guard);
     let child = start_cg()?;
+    crate::cgfreezer::prioritize_guard();
     let work = (|| {
         if let Some(id) = bound_socket() { let _ = BOUND.set(id); }
         let listener = UnixListener::bind(&path)?;
@@ -528,6 +556,28 @@ fn serve(pid: i32, birth: i64, root: &str) -> io::Result<()> {
     drain(child, clean)?;
     work
 }
+fn join_owner(handle: thread::JoinHandle<i32>, until: Instant) -> io::Result<()> {
+    if handle.is_finished() { return require(handle.join().ok() == Some(0)); }
+    // Wait for join itself, including TLS destructors. A STOP receipt or
+    // dropping the inbox alone does not certify a clean thread exit.
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::Builder::new().name("cg-join".into()).spawn(move || {
+        let _ = tx.send(handle.join().ok());
+    })?;
+    require(rx.recv_timeout(until.saturating_duration_since(Instant::now())).ok() == Some(Some(0)))
+}
+
+#[test]
+fn join_owner_checks_status_and_deadline() {
+    let until = || Instant::now() + Duration::from_secs(1);
+    assert!(join_owner(thread::spawn(|| 0), until()).is_ok());
+    assert!(join_owner(thread::spawn(|| 74), until()).is_err());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pending = thread::spawn(move || { let _ = rx.recv(); 0 });
+    assert!(join_owner(pending, Instant::now()).is_err());
+    let _ = tx.send(());
+}
+
 fn drain(mut core: Core, clean: bool) -> io::Result<()> {
     let receipt = native("STOP", 4000).is_ok_and(|r| {
         r.starts_with("CGFREEZER_DAEMON_EXIT ok=true ")
@@ -537,10 +587,7 @@ fn drain(mut core: Core, clean: bool) -> io::Result<()> {
             && field(&r, "cleanupVerified") == "true"
     });
     let until = Instant::now() + Duration::from_secs(2);
-    while !core.thread.is_finished() && Instant::now() < until {
-        thread::sleep(Duration::from_millis(10))
-    }
-    require(core.thread.is_finished() && core.thread.join().ok() == Some(0))?;
+    join_owner(core.thread, until)?;
     require(clean && receipt)?;
     core.reaper
         .stdin
@@ -577,7 +624,7 @@ fn init(pid: i32, socket: &str) -> io::Result<()> {
         let _ = child.wait();
         return require(owns(&path, pid, birth).unwrap_or(false));
     }
-    eprintln!("GUARD_COLD_START ownerPid={pid} hostPid={} elapsedUs={}", child.id(), started.elapsed().as_micros());
+    log::info!("GUARD_COLD_START ownerPid={pid} hostPid={} elapsedUs={}", child.id(), started.elapsed().as_micros());
     // Long-lived controller callers must also reap their own helper.
     let _ = thread::Builder::new().spawn(move || {
         let _ = child.wait();

@@ -1406,7 +1406,7 @@ pub(crate) mod scope_client;
 pub(crate) mod root_daemon_client;
 #[path = "../remote/webdav_lifecycle.rs"]
 mod webdav_lifecycle;
-pub(crate) use webdav_lifecycle::{managed as dav_managed, reason as dav_error, supervise_root};
+pub(crate) use webdav_lifecycle::{stop as dav_stop, reason as dav_error, supervise_root};
 
 #[path = "../remote/webdav_request.rs"]
 mod webdav_request;
@@ -1471,7 +1471,7 @@ pub(crate) fn run() {
     } else if args[1] == "guard-integrity-unix" && args.len() == 3 {
         guard_integrity(&args[2])
     } else if args[1] == "root-batch-unix" && args.len() == 18 {
-        let text = std::env::var("SPEEDBACKUP_BATCH_TEXT").unwrap_or_default();
+        let text = crate::session_config::inputs().text_speedbackup_batch_text().unwrap_or_default();
         let Some(batch) = speedbackup_native_rs::handoff::batch(&args[4..], &text) else {
             std::process::exit(2)
         };
@@ -1496,7 +1496,7 @@ pub(crate) fn run() {
         let at = 3;
         // Header bytes never enter argv or logs, and may be non-UTF-8 just as
         // the old Shell pipe permitted. environ is restricted to the owner.
-        let prefix = std::env::var_os("SPEEDBACKUP_DAV_REQUEST").map(|s| s.into_vec());
+        let prefix = crate::session_config::inputs().os_speedbackup_dav_request().map(|s| s.into_vec());
         std::env::remove_var("SPEEDBACKUP_DAV_REQUEST");
         if args.len() != at + 2
             || !matches!(args.last().map(String::as_str), Some("0" | "-1"))

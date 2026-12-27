@@ -259,24 +259,12 @@ impl<'a> Request<'a> {
         })
     }
     fn issue(&self, target: &str, ids: [i32; 3], out: &mut String) -> io::Result<bool> {
-        let r = actions::release(&[
-            "backupGuardRelease".into(),
-            self.user.to_string(),
-            target.into(),
-            ids[0].to_string(),
-            ids[1].to_string(),
-            ids[2].to_string(),
-            self.timeout.to_string(),
-            self.corrective.to_string(),
-            if self.mode == "all" {
-                "-".into()
-            } else {
-                self.paused.into()
-            },
-            self.wchan.to_string(),
-            self.thaw.to_string(),
-            self.verify.to_string(),
-        ])?;
+        let r = actions::release_request(actions::Request {
+            user: self.user, pkg: target, observer: ids[0], cgroup: ids[1], net: ids[2],
+            timeout: self.timeout, attempts: self.corrective,
+            paused: if self.mode == "all" { "-" } else { self.paused },
+            sample: self.wchan == 1, thaw: self.thaw, verify: self.verify == 1,
+        })?;
         out.push_str(&r);
         Ok(actions::restored(&r, "backup-guard-release", -1))
     }

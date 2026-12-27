@@ -458,7 +458,10 @@ fn appstate_prescan_prep_dedupes_and_checks_cache() {
     let dir = tmp_dir("sb_appstate_prep");
     let pkgs_out = dir.join("pkgs.lst");
     let cache = dir.join("pkg_appstate");
-    fs::write(&cache, "com.a\t{}\ncom.b\t{}\n").expect("write cache");
+    let state = r#"{"recordType":"snapshot","schemaVersion":2,"packageName":"com.a","permissions":[],"otherAppOps":[],"specialAccess":{},"batterySettings":{},"text":"a\tb"}"#;
+    let a = format!("com.a\t{state}\n");
+    let b = a.replace("com.a", "com.b");
+    fs::write(&cache, format!("{a}{b}")).expect("write cache");
     let res = appstate_prescan_prep(
         &pkgs_out,
         &cache,
@@ -474,6 +477,20 @@ fn appstate_prescan_prep_dedupes_and_checks_cache() {
     let miss =
         appstate_prescan_prep(&pkgs_out, &cache, &["com.a".into(), "com.c".into()]).expect("ok");
     assert_eq!(miss, "total=2 bodyBytes=12 cacheHit=0 firstMissing=com.c");
+    for tail in [
+        "", "com.b", "com.b\t", "com.b\t[1]", "com.b\t{", "bad key\t{}", "com.b\t{}!",
+        "com.b\t{}", "com.b\t{\"packageName\":\"com.b\"}",
+        a.trim_end(), &format!("com.b\t{state}"), &b.trim_end().replace("\t{", "\t{\t"),
+        &b.trim_end().replace(r#""permissions":[]"#, r#""permissions":[null]"#),
+        &b.trim_end().replace(r#""otherAppOps":[]"#, r#""otherAppOps":[1]"#),
+    ] {
+        fs::write(&cache, format!("{a}{tail}\n")).unwrap();
+        let result = appstate_prescan_prep(&pkgs_out, &cache, &["com.a".into()]).unwrap();
+        assert!(result.contains("cacheHit=0 "), "{tail}");
+    }
+    fs::write(&cache, [a.as_bytes(), b"\xff\n"].concat()).unwrap();
+    let corrupt = appstate_prescan_prep(&pkgs_out, &cache, &["com.a".into()]).unwrap();
+    assert!(corrupt.contains("cacheHit=0 "));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -698,7 +715,7 @@ fn batch6_guard_collect_compare_scope_and_rel_children_work() {
         "OK\tcom.b\ttrue\t10002\t20\nOK\tcom.a\ttrue\t10001\t10\nMISSING\tcom.c\tfalse\t\t\n",
     )
     .expect("write");
-    restore_facts_build_maps(&facts, &inst, &uids, &vers).expect("ok");
+    restore_facts_build_maps(&fs::read_to_string(&facts).unwrap(), &inst, &uids, &vers).expect("ok");
     assert_eq!(fs::read_to_string(&inst).expect("read"), "com.a\ncom.b\n");
     assert_eq!(
         fs::read_to_string(&uids).expect("read"),
@@ -882,7 +899,7 @@ fn batch6_guard_collect_compare_scope_and_rel_children_work() {
             "Filesystem Size Used Avail Use% Mounted\n/dev/a 100G 40G 60G 40% /data\n"
         )
         .expect("ok"),
-        Some("總共:100G已用:40G剩餘:60G使用率:40%".to_owned())
+        Some("總共:100G 已用:40G 剩餘:60G 使用率:40%".to_owned())
     );
     assert_eq!(
         df_parse("fstype", "/dev/a f2fs 100G 40G 60G 40% /data\n").expect("ok"),

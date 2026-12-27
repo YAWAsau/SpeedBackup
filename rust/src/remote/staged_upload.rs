@@ -53,7 +53,7 @@ pub(super) fn precheck(j: &Session, write: Option<&str>) -> Result {
         return Err(invalid());
     }
     if write.is_some() {
-        log(&format!("SMB_WRITE_PREFLIGHT_OK base={suffix}"))?;
+        log(log::Level::Info, &format!("SMB_WRITE_PREFLIGHT_OK base={suffix}"))?;
     }
     Ok(())
 }
@@ -73,7 +73,7 @@ pub(super) fn reconcile(j: &Session, files: &Path, share: bool) -> Result {
 }
 
 fn transfer_id() -> String {
-    if crate::native_ui::env("SPEED_DEBUG_ENABLE") == "0" {
+    if crate::session_config::current().speed_debug_enable == "0" {
         return String::new();
     }
     fs::read_to_string("/proc/sys/kernel/random/uuid")
@@ -125,7 +125,7 @@ pub(super) fn wait_retry(j: &Session, rel: &str, index: usize) -> Result<bool> {
         j.stop_transfer(rel, 1, "upload retries exhausted")?;
         return Ok(false);
     };
-    ui_raw("3", &format!("{}{rel}", tr("上傳中斷，等待重試：")))?;
+    ui_raw((log::Level::Warn, "3"), &format!("{}{rel}", tr("上傳中斷，等待重試：")))?;
     let link = Link::current()?;
     if link.pin.is_empty() {
         // An unbound upload may retry the same destination after backoff.
@@ -167,10 +167,9 @@ struct Upload<'a> {
 impl Upload<'_> {
     fn diagnose(&self, id: &str, start: u64, pid: Option<&str>) -> Result {
         use crate::{
-            native_ui::env,
             speedscan::{remote_link, shell_helpers},
         };
-        if env("SPEED_DEBUG_ENABLE") == "0" {
+        if crate::session_config::current().speed_debug_enable == "0" {
             return Ok(());
         }
         let (dir, link_host, iface, peer, flag) = route_watch::diagnostics();
@@ -200,25 +199,24 @@ impl Upload<'_> {
             .unwrap_or("unknown");
         let changed = present(&flag);
         let mut summary = Vec::new();
-        remote_link::diagnose(
-            &[
-                self.j.protocol.clone(),
-                id.into(),
-                first.into(),
-                u8::from(changed).to_string(),
-                if link_host.is_empty() {
+        remote_link::diagnose_request(remote_link::LinkFailure {
+            protocol: &self.j.protocol,
+            tag: id,
+            first,
+            changed: &u8::from(changed).to_string(),
+            host: &if link_host.is_empty() {
                     crate::speedscan::remote_control::endpoint(&self.j.protocol, &base_url()?)?.0
                 } else {
                     link_host.clone()
                 },
-                link_host,
-                iface,
-                peer,
-                start.to_string(),
-            ],
+            bound: &link_host,
+            iface: &iface,
+            peer: &peer,
+            start: &start.to_string(),
+        },
             &mut summary,
         )?;
-        log(&format!(
+        log(log::Level::Error, &format!(
             "STREAM_UPLOAD_FAIL rel={} {fact} {}",
             self.full,
             String::from_utf8_lossy(&summary).trim_end()
@@ -300,7 +298,7 @@ impl Upload<'_> {
                     let _ = self.diagnose(&id, start, Some(pid));
                 }
             }
-            log(&format!(
+            log(log::Level::Error, &format!(
                 "SMB_STREAM_UPLOAD_FAILED stage={stage} rc={rc} rel={}",
                 self.rel
             ))?;
@@ -345,7 +343,7 @@ impl Upload<'_> {
             )?;
             let (exit, http) = job.finish()?;
             if exit != 0 && rc == 0 {
-                let _ = log(&format!(
+                let _ = log(log::Level::Error, &format!(
                     "WEBDAV_PUBLISH_FAILED bytes={size} http={http} rc={exit}"
                 ));
                 let message = if http == "604" {
@@ -370,12 +368,12 @@ impl Upload<'_> {
                 // The managed publisher emits its local authenticated base. A
                 // host change is valid only after identity-pinned rediscovery.
                 let link = Link::current()?;
-                let conf = crate::native_ui::env("conf_path");
+                let conf = crate::session_config::current().conf_path.clone();
                 ensure(!link.pin.is_empty() && link.automatic)?;
                 let (expected, resolved) =
                     crate::speedscan::remote_health::transfer_target(Path::new(&conf))?;
                 ensure(
-                    expected == link.pin
+                    crate::speedscan::applist_web::lan_discovery::matches_transfer(&link.pin, &expected, &resolved)
                         && resolved.trim_end_matches('/') == url.trim_end_matches('/'),
                 )?;
                 link.resolved(&j.protocol, &url)?;
@@ -399,7 +397,7 @@ impl Upload<'_> {
         }
         let cache = j.tmp.join(".remote_files");
         if cache.is_file() && !remote_helpers::remote_entry(&cache, self.rel, true)? {
-            log(&format!("REMOTE_FILELIST_NOTE_FAILED rel={}", self.rel))?;
+            log(log::Level::Warn, &format!("REMOTE_FILELIST_NOTE_FAILED rel={}", self.rel))?;
         }
         Ok(true)
     }
@@ -488,9 +486,8 @@ impl Upload<'_> {
     }
 }
 
-// The parent still owns the freeze lease. Pass it a staged ticket only after
-// joining both producers and the counted transport. Only the parent may
-// commit after the guard decision (including changed-as-read retry).
+// Pass the archive owner a staged ticket only after joining both producers
+// and the counted transport. Only the owner may commit or retry an item.
 pub(super) fn archive(j: &Session, args: &[String]) -> Result {
     let rc = archive_rc(j, args, None)?;
     if rc != 0 {
@@ -589,7 +586,7 @@ pub(super) fn archive_rc(
         } else {
             producer
         };
-        if transport == 0 {
+        if transport == 0 && matches!(producer, 0 | 1) {
             ensure(size > 0 && present(&upload.ticket))?;
             if j.protocol == "webdav" {
                 ensure(matches_ticket(&read(&upload.ticket)?, &upload.full, size))?;
@@ -610,11 +607,7 @@ pub(super) fn archive_rc(
 
 fn schedule(j: &Session) {
     if let Ok(tmp) = text(j.tmp) {
-        let _ = smb_runtime::run(&[
-            "schedule".into(),
-            tmp.into(),
-            if j.protocol == "smb" { "smb" } else { "dav" }.into(),
-        ]);
+        let _ = smb_runtime::schedule_cleanup(tmp, if j.protocol == "smb" { "smb" } else { "dav" });
     }
 }
 // Shared only by the producer and finalizer in one private run scope.
@@ -721,12 +714,71 @@ pub(super) fn finalize_rc(
     args: &[String],
     receipt: &mut Option<pack::Metrics>,
 ) -> Result<u8> {
-    use crate::speedscan::{archive_receipts, stream_finish_into};
     let [mode, rb, comp, raw, start, status, perf, origin, path, pkg, label, entry, guard, enabled] =
         args
     else {
         return Err(invalid());
     };
+    finalize_rc_request(
+        j,
+        FinalizeUpload {
+            mode,
+            rb,
+            comp,
+            raw,
+            start,
+            status,
+            perf,
+            origin,
+            path,
+            pkg,
+            label,
+            entry,
+            accept_warning: guard == "0",
+            enabled,
+        },
+        receipt,
+    )
+}
+#[derive(Clone, Copy)]
+pub(super) struct FinalizeUpload<'a> {
+    pub(super) mode: &'a str,
+    pub(super) rb: &'a str,
+    pub(super) comp: &'a str,
+    pub(super) raw: &'a str,
+    pub(super) start: &'a str,
+    pub(super) status: &'a str,
+    pub(super) perf: &'a str,
+    pub(super) origin: &'a str,
+    pub(super) path: &'a str,
+    pub(super) pkg: &'a str,
+    pub(super) label: &'a str,
+    pub(super) entry: &'a str,
+    pub(super) accept_warning: bool,
+    pub(super) enabled: &'a str,
+}
+pub(super) fn finalize_rc_request(
+    j: &Session,
+    request: FinalizeUpload<'_>,
+    receipt: &mut Option<pack::Metrics>,
+) -> Result<u8> {
+    use crate::speedscan::{archive_receipts, stream_finish_into};
+    let FinalizeUpload {
+        mode,
+        rb,
+        comp,
+        raw,
+        start,
+        status,
+        perf,
+        origin,
+        path,
+        pkg,
+        label,
+        entry,
+        accept_warning,
+        enabled,
+    } = request;
     let mut rc = status.parse::<u8>().map_err(|_| invalid())?;
     let rel = if comp.eq_ignore_ascii_case("tar") {
         format!("{rb}.tar")
@@ -776,23 +828,23 @@ pub(super) fn finalize_rc(
             Ok((n, code)) if code == rc => {
                 size = n;
                 if rc == 1
-                    && archive_receipts::decision(&[
-                        perf.clone(),
-                        comp.clone(),
-                        "1".into(),
-                        raw.clone(),
-                        pkg.clone(),
-                        entry.clone(),
-                        enabled.clone(),
-                        "0".into(),
-                        "0".into(),
-                        guard.clone(),
-                        "1".into(),
-                    ])
+                    && archive_receipts::decision_request(archive_receipts::ArchiveDecision {
+                        perf: &perf,
+                        comp: &comp,
+                        stream: "1",
+                        raw: &raw,
+                        pkg: &pkg,
+                        entry: &entry,
+                        enabled: &enabled,
+                        allow: "0",
+                        retry: "0",
+                        accept_warning,
+                        payload: "1",
+                    })
                     .is_ok_and(|status| status == 0)
                 {
                     rc = 0;
-                    log(&format!("TAR_CHANGED_XLOG_SOFT_OK mode={mode}-stream rb={rb} comp={comp} pkg={pkg} entry={entry} original_rc=1 action=accept_archive"))?;
+                    log(log::Level::Warn, &format!("TAR_CHANGED_XLOG_SOFT_OK mode={mode}-stream rb={rb} comp={comp} pkg={pkg} entry={entry} original_rc=1 action=accept_archive"))?;
                 }
             }
             _ => rc = 65,
@@ -818,18 +870,18 @@ pub(super) fn finalize_rc(
         &[
             String::new(),
             String::new(),
-            perf.clone(),
+            perf.to_owned(),
             text(&j.debug.join("stream_entry_perf_pending.tsv"))?.into(),
             j.protocol.clone(),
-            rb.clone(),
-            comp.clone(),
+            rb.to_owned(),
+            comp.to_owned(),
             rc.to_string(),
-            origin.clone(),
-            path.clone(),
-            pkg.clone(),
-            label.clone(),
-            entry.clone(),
-            raw.clone(),
+            origin.to_owned(),
+            path.to_owned(),
+            pkg.to_owned(),
+            label.to_owned(),
+            entry.to_owned(),
+            raw.to_owned(),
             if rc == 0 {
                 size.to_string()
             } else {
@@ -838,7 +890,7 @@ pub(super) fn finalize_rc(
             if j.protocol == "smb" {
                 rel.clone()
             } else {
-                upload.full.clone()
+                upload.full
             },
             text(&j.tmp.join(".backup_manifest"))?.into(),
             base,
@@ -856,7 +908,7 @@ pub(super) fn finalize_rc(
             let stored = fields.next().ok_or_else(invalid)?;
             if status == 0 && rc == 0 && number(stored)? == size {
                 *receipt = Some(pack::Metrics {
-                    key: rb.clone(),
+                    key: rb.to_owned(),
                     stored: stored.into(),
                     input: input.into(),
                     stream: true,
@@ -864,7 +916,7 @@ pub(super) fn finalize_rc(
                 result = true;
             }
         } else {
-            let _ = log(line);
+            let _ = log(log::Level::Info, line);
         }
     }
     Ok(if result {
@@ -1057,7 +1109,7 @@ impl Session<'_> {
         let out = self.root.join("statrel");
         let start = Instant::now();
         let (rc, http) = dav(self, &["statrel", rel], None, Some(&out), None)?;
-        log(&format!(
+        log(crate::sblog::outcome(rc == 0), &format!(
             "SOURCE_PRECHECK_TIMING totalMs={} rc={rc} http={http}",
             start.elapsed().as_millis()
         ))?;
@@ -1077,10 +1129,10 @@ impl Session<'_> {
     ) -> Result<(u8, String, bool)> {
         let id = transfer_id();
         if self.protocol == "webdav" {
-            let selection = if crate::native_ui::env("SPEEDBACKUP_ICON_READ_TIMEOUT") == "1"
-                && crate::native_ui::env("SPEEDBACKUP_SELECTION_FLOW") == "remote"
+            let selection = if crate::session_config::options().opt_speedbackup_icon_read_timeout() == "1"
+                && crate::session_config::options().opt_speedbackup_selection_flow() == "remote"
             {
-                crate::native_ui::env("SPEEDBACKUP_SELECTION_REPORT")
+                crate::session_config::options().opt_speedbackup_selection_report().to_owned()
             } else {
                 String::new()
             };
@@ -1233,7 +1285,7 @@ impl Session<'_> {
         ensure(size > 0 && rel.ends_with("/Media/app_details.json"))?;
         let verified = self.confirm_index_file(rel, &size.to_string());
         if !matches!(verified, Ok(true)) {
-            let _ = log(&format!(
+            let _ = log(log::Level::Error, &format!(
                 "MEDIA_INDEX_POSTUPLOAD_UNCONFIRMED protocol={} expectedBytes={size}", self.protocol
             ));
         }

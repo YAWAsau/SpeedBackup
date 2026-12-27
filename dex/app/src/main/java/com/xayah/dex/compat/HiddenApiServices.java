@@ -37,6 +37,10 @@ public final class HiddenApiServices {
         if (binder == null) {
             throw new IllegalStateException("service binder is null: " + serviceName);
         }
+        // ServiceManager can itself hand out a proxy for a dead generation.
+        if (!(binder instanceof android.os.IBinder) || !((android.os.IBinder) binder).isBinderAlive()) {
+            throw new android.os.DeadObjectException();
+        }
         Object service = HiddenApiReflection.invokeFlexible(
                 HiddenApiReflection.classForNameCached(stubClassName), "asInterface", binder);
         if (service == null) {

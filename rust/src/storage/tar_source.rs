@@ -3,8 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-#[path = "../guard/owner_policy.rs"]
-mod owner_policy;
+use super::owner_policy;
 #[cfg(unix)]
 use std::path::Path;
 
@@ -725,7 +724,7 @@ pub(super) fn capture_into(
             None => fs::File::from(io::stdout().as_fd().try_clone_to_owned()?),
         };
         let streaming_output = (!standalone
-            || std::env::var_os("SPEEDBACKUP_TAR_CLOSE_OUTPUT").as_deref()
+            || crate::session_config::inputs().os_speedbackup_tar_close_output().as_deref()
                 == Some(std::ffi::OsStr::new("1")))
             && output.metadata()?.file_type().is_fifo();
         if gated {
@@ -903,12 +902,21 @@ pub(crate) fn verify_receipt(
     mtime: &str,
     emit: bool,
 ) -> i32 {
+    verify_inner(root, prefix, mode, owner, mtime, emit, None)
+}
+
+pub(super) fn verify_created(root:&str,prefix:&str,owner:&str,audit:&mut super::private_extract::Audit)->i32 {
+    verify_inner(root, prefix, "keep", owner, "ignore", true, Some(audit))
+}
+
+fn verify_inner(root:&str,prefix:&str,mode:&str,owner:&str,mtime:&str,emit:bool,
+    mut audit:Option<&mut super::private_extract::Audit>)->i32 {
     use std::io::BufRead;
     use std::os::unix::{
         ffi::OsStrExt,
         fs::{FileTypeExt, MetadataExt},
     };
-    let run = || -> io::Result<i32> {
+    let mut run = || -> io::Result<i32> {
         match fs::remove_file(format!("{prefix}.verify")) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -983,7 +991,10 @@ pub(crate) fn verify_receipt(
             let mut managed_marker = false;
             let mut check = || -> io::Result<bool> {
                 let p = safe(&m.path)?;
-                let a = fs::symlink_metadata(&p)?;
+                let mut a = fs::symlink_metadata(&p)?;
+                if let Some(proof) = audit.as_deref_mut() {
+                    proof.check(&p, &mut a, (m.kind, m.uid, m.gid))?;
+                }
                 let t = a.file_type();
                 let kind = if a.is_file() {
                     b'0'
@@ -1120,7 +1131,11 @@ pub(crate) fn verify_receipt(
                 }
                 Ok(matched || managed_marker)
             };
-            match check() {
+            let checked = check();
+            if audit.is_some() && !matches!(checked, Ok(true)) {
+                return Ok(1);
+            }
+            match checked {
                 Ok(true) => {
                     if managed_marker {
                         limited += 1;
@@ -1141,6 +1156,7 @@ pub(crate) fn verify_receipt(
                 }
             }
         }
+        if audit.as_ref().is_some_and(|a| !a.complete()) { return Ok(1); }
         if count != expected {
             return Err(bad("manifest count mismatch"));
         }

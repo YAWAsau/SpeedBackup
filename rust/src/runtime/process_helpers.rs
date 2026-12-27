@@ -8,9 +8,9 @@ mod process_policy;
 
 /// Diagnostics must not be written to a controller's framed stdout.
 pub(crate) fn protect_worker(pid: u32, tag: &str) {
-    let root = crate::native_ui::env("SPEEDBACKUP_RUN_TMPDIR");
-    if let Ok(report) = process_policy::protect(pid, tag, std::path::Path::new(&root)) {
-        let _ = crate::speedscan::debug_archive::session_log(&report);
+    let root = crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default();
+    if let Ok((level, report)) = process_policy::protect(pid, tag, std::path::Path::new(&root)) {
+        let _ = crate::speedscan::debug_archive::session_log(level, &report);
     }
 }
 
@@ -206,11 +206,13 @@ pub(crate) fn cmd_cgfreezer_caps_ok(args: &[String]) -> i32 {
     if args.len() < 2 {
         return 2;
     }
-    let lines = match read_lines_lossy(Path::new(&args[0])) {
-        Ok(v) => v,
-        Err(_) => return 1,
-    };
-    let required = &args[1];
+    match freezer_caps(Path::new(&args[0]), &args[1]) {
+        Ok(true) => 0,
+        _ => 1,
+    }
+}
+pub(crate) fn freezer_caps(path: &Path, required: &str) -> io::Result<bool> {
+    let lines = read_lines_lossy(path)?;
     let mut raw = 0u64;
     let mut raw_ok = false;
     let mut legacy = 0u64;
@@ -253,17 +255,7 @@ pub(crate) fn cmd_cgfreezer_caps_ok(args: &[String]) -> i32 {
             }
         }
     }
-    if raw > 0 {
-        if raw == 1 && raw_ok {
-            0
-        } else {
-            1
-        }
-    } else if legacy == 1 && legacy_ok {
-        0
-    } else {
-        1
-    }
+    Ok(if raw > 0 { raw == 1 && raw_ok } else { legacy == 1 && legacy_ok })
 }
 
 /// Replaces `_speedscan_required_caps_missing_summary` awk.
@@ -415,33 +407,33 @@ fn reap_dirty(pkg: &str, path: &Path, user: i32) -> io::Result<()> {
 }
 
 pub(super) fn frozen(args: &[String]) -> i32 {
-    let [dir, user, pkg, rest @ ..] = args else {
-        return 2;
-    };
-    let Ok(user) = user.parse::<i32>() else {
-        return 2;
-    };
-    if user < 0 || !Path::new(dir).is_absolute() {
-        return 2;
-    }
-    // All marker writers must serialize through deletion, including the PID wait.
-    let Ok(lock) = File::open(dir) else { return 1 };
-    if lock.try_lock().is_err() {
-        return 1;
-    }
-    let path = Path::new(dir).join(".restore_frozen_uid_dirty");
-    let result = match rest {
-        [label, snapshot] if is_valid_android_pkg(pkg) => {
-            mark_dirty(pkg, label, snapshot, &path, user)
-        }
-        [] => reap_dirty(pkg, &path, user),
+    let [dir, user, pkg, rest @ ..] = args else { return 2 };
+    let change = match rest {
+        [label, snapshot] => Some((label.as_str(), snapshot.as_str())),
+        [] => None,
         _ => return 2,
     };
-    if result.is_ok() {
-        0
-    } else {
-        1
-    }
+    frozen_marker(Path::new(dir), user, pkg, change).err().unwrap_or(0)
+}
+
+pub(crate) fn frozen_marker(dir: &Path, user: &str, pkg: &str, change: Option<(&str, &str)>) -> Result<(), i32> {
+    let user = user.parse::<i32>().map_err(|_| 2)?;
+    if user < 0 || !dir.is_absolute() { return Err(2); }
+    // Serialize marker updates through deletion, including the PID wait.
+    let lock = File::open(dir).map_err(|_| 1)?;
+    lock.try_lock().map_err(|_| 1)?;
+    let path = dir.join(".restore_frozen_uid_dirty");
+    match change {
+        Some((label, snapshot)) if is_valid_android_pkg(pkg) => mark_dirty(pkg, label, snapshot, &path, user),
+        None => reap_dirty(pkg, &path, user),
+        _ => return Err(2),
+    }.map_err(|_| 1)
+}
+
+#[test]
+fn frozen_marker_rejects_invalid_targets() {
+    assert_eq!(frozen_marker(Path::new("relative"), "0", "a.b", None), Err(2));
+    assert_eq!(frozen_marker(Path::new("/"), "-1", "a.b", None), Err(2));
 }
 
 #[test]

@@ -288,7 +288,7 @@ fn ram_display(id: Option<u32>, size: Option<u32>, product: &str, spec: &str) ->
     if !spec.is_empty() && spec != "null" {
         parts.push(spec.to_owned());
     }
-    parts.join(" ")
+    parts.join(" · ")
 }
 fn ram_info(spec: &str) -> String {
     ram_display(
@@ -1254,7 +1254,7 @@ fn execute(op: &str, v: &V, a: &Vars, file: &str) -> Result<Vec<V>, String> {
                 count += 1;
             }
             let info = format!("JSON_BATCH edits={count}");
-            let logged = std::env::var_os("SPEEDBACKUP_INFO_LOG")
+            let logged = crate::session_config::inputs().os_speedbackup_info_log()
                 .filter(|p| !p.is_empty())
                 .and_then(|p| {
                     std::fs::OpenOptions::new()
@@ -2030,12 +2030,11 @@ pub(super) fn update_identity(text: &str) -> Result<(String, String), String> {
     Ok((pkg, code.replace([' ', '\t', '\r', '\n'], "")))
 }
 
-pub(super) fn backup_update_plan(args: &[String]) -> i32 {
-    let work = (|| -> Result<String, String> {
-        if args.len() != 3 {
-            return Err("args".into());
-        }
-        let input = read_bounded_text(&args[0]).map_err(|_| "input")?;
+pub(super) struct UpdatePlan<'a>{
+    pub input:&'a str,pub root:&'a str,pub map:&'a str,
+}
+pub(super) fn backup_update_plan(req:UpdatePlan<'_>)->Result<String,String>{
+        let input = read_bounded_text(req.input).map_err(|_| "input")?;
         let mut output = String::from("UPDATE_PLAN_1\n");
         let mut count = 0;
         for row in input.lines() {
@@ -2056,7 +2055,7 @@ pub(super) fn backup_update_plan(args: &[String]) -> i32 {
             {
                 return Err("legacy input".into());
             }
-            let file = Path::new(&args[1]).join(safe).join("app_details.json");
+            let file = Path::new(req.root).join(safe).join("app_details.json");
             let absent = match fs::metadata(&file) {
                 Ok(m) if m.is_file() => m.len() == 0,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => true,
@@ -2073,7 +2072,7 @@ pub(super) fn backup_update_plan(args: &[String]) -> i32 {
                 if record_pkg != pkg || old.is_empty() || !old.bytes().all(|c| c.is_ascii_digit()) {
                     return Err("legacy identity".into());
                 }
-                let map = read_bounded_text(&args[2]).map_err(|_| "map read")?;
+                let map = read_bounded_text(req.map).map_err(|_| "map read")?;
                 if map.contains('\0') {
                     return Err("legacy map".into());
                 }
@@ -2097,7 +2096,8 @@ pub(super) fn backup_update_plan(args: &[String]) -> i32 {
         }
         output.push_str(&format!("END_UPDATE_PLAN_1\t{count}\n"));
         Ok(output)
-    })();
+}
+pub(super) fn write_update_plan(work:Result<String,String>)->i32{
     match work {
         Ok(output) => {
             if io::stdout().write_all(output.as_bytes()).is_ok() {
@@ -2150,31 +2150,33 @@ fn restore_ssaid_convert_doc(
     Ok((record, filtered))
 }
 
-pub(super) fn restore_ssaid_state(args: &[String]) -> i32 {
-    if args.len() != 6 || args[2].is_empty() || args[4].is_empty() || args[5].is_empty() {
-        return 1;
+pub(super) struct SsaidRequest<'a> {
+    pub input: &'a str,
+    pub entry: &'a str,
+    pub pkg: &'a str,
+    pub user: &'a str,
+    pub record_path: &'a str,
+    pub filtered_path: &'a str,
+}
+pub(super) fn restore_ssaid_state(req: SsaidRequest<'_>) -> Result<(), String> {
+    let SsaidRequest { input, entry, pkg, user, record_path, filtered_path } = req;
+    if pkg.is_empty() || record_path.is_empty() || filtered_path.is_empty() {
+        return Err("missing SSAID target".into());
     }
-    let work = (|| -> Result<(), String> {
-        let metadata = fs::metadata(&args[0]).map_err(|e| e.to_string())?;
-        if !metadata.is_file() || metadata.len() == 0 {
-            return Err("legacy source".into());
-        }
-        let body = read_bounded_text(&args[0]).map_err(|e| e.to_string())?;
-        let docs = documents(&body)?;
-        if docs.len() != 1 {
-            return Err("legacy multi-document path".into());
-        }
-        let (record, filtered) =
-            restore_ssaid_convert_doc(&docs[0], &args[0], &args[1], &args[2], &args[3])?;
-        fs::write(&args[4], record.as_bytes()).map_err(|e| e.to_string())?;
-        fs::write(&args[5], filtered.as_bytes()).map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if work.is_ok() {
-        0
-    } else {
-        1
+    let metadata = fs::metadata(input).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err("legacy source".into());
     }
+    let body = read_bounded_text(input).map_err(|e| e.to_string())?;
+    let docs = documents(&body)?;
+    if docs.len() != 1 {
+        return Err("legacy multi-document path".into());
+    }
+    let (record, filtered) =
+        restore_ssaid_convert_doc(&docs[0], input, entry, pkg, user)?;
+    fs::write(record_path, record.as_bytes()).map_err(|e| e.to_string())?;
+    fs::write(filtered_path, filtered.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 // One immutable metadata scan, no writes. Live installed and scratch-path checks

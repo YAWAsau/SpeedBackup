@@ -1,7 +1,6 @@
 //! Run ledger for one serial controller or one pool worker. The worker owns
 //! its scratch directory. Pool reconciliation merges the individual ledgers.
 use super::*;
-use crate::native_ui::env;
 use std::{
     cell::Cell,
     os::unix::fs::OpenOptionsExt,
@@ -47,7 +46,7 @@ impl<'a> Journal<'a> {
         {
             return Err(invalid());
         }
-        let codec = env("Compression_method");
+        let codec = crate::session_config::current().compression_method.clone();
         let source = if stream { j.protocol.as_str() } else { "local" };
         let codec = if app == "Media" && pkg.is_empty() {
             "tar".into()
@@ -232,6 +231,8 @@ fn retry_and_skip_reconcile() -> Result {
         sizes: Default::default(),
         resume: Default::default(),
         dav_delete: Default::default(),
+        config: crate::session_config::current(),
+        smb_reader: Default::default(),
         roots: Default::default(),
         restore_docs: Default::default(),
     };
@@ -266,8 +267,56 @@ pub(in super::super) struct Accounting(
     Cell<[u64; 6]>,
     std::cell::OnceCell<String>,
     std::cell::RefCell<String>,
+    // Completed apps only. The plan may include undispatched or interrupted rows.
+    Cell<[usize; 3]>,
 );
+pub(super) struct RunSummary<'a>(&'a Accounting, usize);
+impl Drop for RunSummary<'_> {
+    fn drop(&mut self) {
+        if let Some(row) = self.0.summary(self.1) {
+            crate::native_ui::archive_event(&row);
+        }
+    }
+}
 impl Accounting {
+    pub(super) fn begin_apps(&self, total: usize) -> RunSummary<'_> {
+        self.3.set([0; 3]);
+        RunSummary(self, total)
+    }
+    pub(super) fn count_app(&self, outcome: AppOutcome) {
+        let index = match outcome {
+            AppOutcome::Succeeded => 0,
+            AppOutcome::Failed => 1,
+            AppOutcome::Skipped => 2,
+            AppOutcome::Unfinished => return,
+        };
+        let mut counts = self.3.get();
+        counts[index] += 1;
+        self.3.set(counts);
+    }
+    pub(super) fn collapsed_apps(&self, total: usize, remaining: usize) -> Result {
+        let skipped = total.checked_sub(remaining).ok_or_else(invalid)?;
+        self.3.set([0, 0, skipped]);
+        Ok(())
+    }
+    fn summary(&self, total: usize) -> Option<String> {
+        let [succeeded, failed, skipped] = self.3.get();
+        if total == 0 || succeeded.checked_add(failed)?.checked_add(skipped)? > total {
+            return None;
+        }
+        Some(format!(
+            "WEBUI_EVENT RUN_SUMMARY succeeded={succeeded} failed={failed} skipped={skipped} total={total}\n"
+        ))
+    }
+    fn worker_outcome(&self) -> Result<AppOutcome> {
+        match self.3.get() {
+            [1, 0, 0] => Ok(AppOutcome::Succeeded),
+            [0, 1, 0] => Ok(AppOutcome::Failed),
+            [0, 0, 1] => Ok(AppOutcome::Skipped),
+            [0, 0, 0] => Ok(AppOutcome::Unfinished),
+            _ => Err(invalid()),
+        }
+    }
     pub(in super::super) fn add_audio(&self, rows: &str) -> Result {
         self.2
             .try_borrow_mut()
@@ -282,7 +331,7 @@ impl Accounting {
             for row in rows.lines() {
                 ui_raw("2", row)?;
             }
-            log(&format!("AUDIO_PLAYBACK_SKIP_SUMMARY apps={rows}"))?;
+            log(log::Level::Info, &format!("AUDIO_PLAYBACK_SKIP_SUMMARY apps={rows}"))?;
         }
         Ok(())
     }
@@ -293,7 +342,7 @@ impl Accounting {
         self.1
             .get()
             .cloned()
-            .unwrap_or_else(|| env("SB_WORKER_PLAN"))
+            .unwrap_or_else(|| crate::session_config::options().opt_sb_worker_plan().to_owned())
     }
 
     pub(in super::super) fn merge(&self, row: [u64; 6]) -> Result {
@@ -355,8 +404,9 @@ impl Accounting {
         let tail = FP_STATS.get().map(|s| s.encode()).unwrap_or_default();
         writeln!(
             f,
-            "{}{tail}",
-            self.0.get().map(|v| v.to_string()).join("\t")
+            "{}\tapp1\t{}{tail}",
+            self.0.get().map(|v| v.to_string()).join("\t"),
+            self.worker_outcome()?.code()
         )?;
         f.sync_all()
     }

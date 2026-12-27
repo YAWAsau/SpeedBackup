@@ -44,7 +44,7 @@ pub(crate) fn lower(path: &str) -> Option<String> {
 }
 // Android's POSIX regex ABI, from the NDK regex.h. Reuse the configured ERE.
 #[cfg(target_os = "android")]
-fn excluded(expr: &str, value: &str) -> bool {
+pub(super) fn excluded(expr: &str, value: &str) -> bool {
     use std::ffi::{c_char, c_void, CString};
     #[repr(C)]
     struct Regex {
@@ -77,7 +77,7 @@ fn excluded(expr: &str, value: &str) -> bool {
     }
 }
 #[cfg(not(target_os = "android"))]
-fn excluded(expr: &str, value: &str) -> bool {
+pub(super) fn excluded(expr: &str, value: &str) -> bool {
     !expr.is_empty() && value.contains(expr)
 }
 fn usb(mounts: &str, exclude: &str) -> Option<(String, String)> {
@@ -127,7 +127,7 @@ pub(super) fn summary(path: &str, source: &str) -> String {
         .or_else(|| lower(path).filter(|s| Path::new(s).exists()))
         .filter(|s| s != path)
     {
-        output.push_str(&terminal_text(&format!("\n-└─ {label}: ")));
+        output.push_str(&format!("\n-└─ {}: ", terminal_text(label)));
         output.push_str(&p);
     }
     output
@@ -209,7 +209,25 @@ pub(super) fn format_amount(raw: &str, full: bool) -> String {
         human
     }
 }
-fn total(path: &str, before: &str) -> Option<String> {
+pub(super) fn prepare(dir: &Path, stream: bool) -> Option<String> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    if stream {
+        if dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && dir
+                .file_name()
+                .is_some_and(|s| s.as_encoded_bytes().starts_with(b"Backup_"))
+        {
+            // remove_dir cannot recurse or remove a nonempty directory.
+            let _ = fs::remove_dir(dir);
+        }
+    } else {
+        fs::create_dir_all(dir).ok()?
+    }
+    Some(String::new())
+}
+pub(super) fn total(path: &str, before: &str) -> Option<String> {
     let scan = super::scan(Path::new(path));
     if scan.errors != 0 {
         return None;
@@ -235,25 +253,7 @@ pub(super) fn run(args: &[String]) -> Option<String> {
         ("plan", [base, output, entry, name, exclude, choose]) => {
             plan(base, output, entry, name, exclude, choose)
         }
-        ("prepare", [path, stream]) => {
-            let dir = Path::new(path);
-            if !dir.is_absolute() {
-                return None;
-            }
-            if stream == "1" {
-                if dir.symlink_metadata().is_ok_and(|m| m.is_dir())
-                    && dir
-                        .file_name()
-                        .is_some_and(|s| s.as_encoded_bytes().starts_with(b"Backup_"))
-                {
-                    // remove_dir cannot recurse or remove a nonempty directory.
-                    let _ = fs::remove_dir(dir);
-                }
-            } else {
-                fs::create_dir_all(dir).ok()?
-            }
-            Some(String::new())
-        }
+        ("prepare", [path, stream]) => prepare(Path::new(path), stream == "1"),
         ("summary", [path, source]) => Some(summary(path, source)),
         ("size" | "full", [input]) => Some(format_amount(input, action == "full")),
         ("total", [path, before]) => total(path, before),

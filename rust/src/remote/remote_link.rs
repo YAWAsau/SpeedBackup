@@ -162,13 +162,21 @@ fn peer(hop: &str, iface: &str) -> String {
         false,
     )
     .unwrap_or_default();
-    let mut fields = data.split_whitespace();
-    let _ = fields.find(|v| *v == "lladdr");
-    fields
-        .next()
-        .filter(|v| mac(v))
-        .unwrap_or_default()
-        .to_owned()
+    neighbour_mac(&data, hop).unwrap_or_default()
+}
+
+fn neighbour_mac(data: &str, hop: &str) -> Option<String> {
+    let mut rows = data.lines().filter(|line| line.split_whitespace().next() == Some(hop));
+    let row = rows.next()?;
+    if rows.next().is_some() || !row.split_whitespace().any(|v|
+        matches!(v, "REACHABLE" | "STALE" | "DELAY" | "PROBE" | "PERMANENT"))
+        || row.split_whitespace().any(|v| matches!(v, "FAILED" | "INCOMPLETE" | "NOARP")) {
+        return None;
+    }
+    let mut fields = row.split_whitespace();
+    fields.find(|v| *v == "lladdr")?;
+    let address = fields.next()?.to_ascii_lowercase();
+    (mac(&address) && u8::from_str_radix(&address[..2], 16).ok()? & 1 == 0).then_some(address)
 }
 pub(crate) fn observe(host: &str, warm: bool) -> Option<(String, String, String)> {
     if !private(host) {
@@ -473,12 +481,27 @@ fn watch(
         }
     }
 }
-pub(super) fn diagnose(args: &[String], mut output: impl std::io::Write) -> io::Result<i32> {
+pub(super) fn diagnose(args: &[String], output: impl std::io::Write) -> io::Result<i32> {
     let [protocol, tag, first, changed, host, bound, iface, peer, start] = args else {
         return Ok(2);
     };
-    let first = match first.as_str() {
-        "rx_rst" | "rx_fin" | "tx_rst" | "local_close" => first.as_str(),
+    diagnose_request(LinkFailure { protocol, tag, first, changed, host, bound, iface, peer, start }, output)
+}
+pub(super) struct LinkFailure<'a> {
+    pub(super) protocol: &'a str,
+    pub(super) tag: &'a str,
+    pub(super) first: &'a str,
+    pub(super) changed: &'a str,
+    pub(super) host: &'a str,
+    pub(super) bound: &'a str,
+    pub(super) iface: &'a str,
+    pub(super) peer: &'a str,
+    pub(super) start: &'a str,
+}
+pub(super) fn diagnose_request(input: LinkFailure<'_>, mut output: impl std::io::Write) -> io::Result<i32> {
+    let LinkFailure { protocol, tag, first, changed, host, bound, iface, peer, start } = input;
+    let first = match first {
+        "rx_rst" | "rx_fin" | "tx_rst" | "local_close" => first,
         _ => "unknown",
     };
     let prefix = format!("LINK_FAILURE type={protocol} tag={tag} first={first}");
@@ -504,7 +527,7 @@ pub(super) fn diagnose(args: &[String], mut output: impl std::io::Write) -> io::
         "yes"
     };
     let peer = if mac(peer) && matches!(direct, "yes" | "lost") {
-        peer.as_str()
+        peer
     } else {
         ""
     };
@@ -732,6 +755,18 @@ pub fn run(args: &[String]) -> i32 {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reject_invalid_neighbours() {
+        let host = "192.168.1.2";
+        for (state, valid) in [("REACHABLE", true), ("STALE", true), ("FAILED", false),
+                               ("INCOMPLETE", false), ("NOARP", false), ("", false)] {
+            let row = format!("{host} dev wlan0 lladdr 02:AB:cd:ef:01:02 {state}");
+            assert_eq!(super::neighbour_mac(&row, host).is_some(), valid);
+            assert!(super::neighbour_mac(&row, "192.168.1.3").is_none());
+            assert!(super::neighbour_mac(&format!("{row}\n{row}"), host).is_none());
+        }
+    }
+
     use super::*;
     #[test]
     fn bound_peer_may_roam_but_another_lan_times_out() {

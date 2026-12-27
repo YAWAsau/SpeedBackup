@@ -44,6 +44,11 @@ internal fun NativeSpeedTestView(
 ) {
     val context = LocalContext.current
     val epoch = data.optString("epoch")
+    var offset by rememberResumeInt(data.optString("resumeSession"),"speedtest:scroll")
+    val viewport=rememberScrollState(offset.coerceAtLeast(0))
+    LaunchedEffect(viewport){
+        snapshotFlow{if(viewport.isScrollInProgress)null else viewport.value}.collect{it?.let{v->offset=v}}
+    }
     val material = LocalNativeMaterial.current
     val uiStyle = if (material) "material" else "miuix"
     val scale = LocalNativeUiScale.current
@@ -149,25 +154,19 @@ internal fun NativeSpeedTestView(
                 .navigationBarsPadding()
         ) {
             val headerInset = nativeHeaderInset(material)
-            val uiStyleSpec = nativeUiStyle()
             Column(
                 Modifier
                     .weight(1f)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(viewport)
                     .padding(horizontal = nativeListSideMargin, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 // Header aligned to canonical outer page title standard
-                Column(Modifier.padding(horizontal = headerInset, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    BasicText(
-                        NativeLanguage.text(context, if (isLocalMode) "本機儲存測速" else "遠端串流測速"),
-                        style = nativeTextStyle(color = text, fontSize = uiStyleSpec.titleSize.sp, fontWeight = uiStyleSpec.titleWeight, scale = scale)
-                    )
-                    BasicText(
-                        NativeLanguage.text(context, if (isLocalMode) "量測 /data 分區 UFS 順序寫入與繞過快取讀取速度" else "量測目前遠端目標的端到端串流速度"),
-                        style = ts(15, false, text.copy(alpha = 0.62f))
-                    )
-                }
+                NativePageHeading(
+                    NativeLanguage.text(context, if (isLocalMode) "本機儲存測速" else "遠端串流測速"),
+                    text, scale, Modifier.padding(horizontal = headerInset, vertical = 2.dp),
+                    subtitle = NativeLanguage.text(context, if (isLocalMode) "量測 /data 分區 UFS 順序寫入與繞過快取讀取速度" else "量測目前遠端目標的端到端串流速度")
+                )
 
                 // 1. Vivid Hero Dashboard Card
                 NativeComponentCard(uiStyle, cardColor, controlInk, backdrop = backdrop, miuixRadius = 24.dp) {
@@ -182,7 +181,7 @@ internal fun NativeSpeedTestView(
                         Modifier
                             .fillMaxWidth()
                             .background(wash)
-                            .padding(18.dp),
+                            .padding(horizontal = 16.dp, vertical = 18.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         // Top bar: Protocol + ready pill + optional grade chip

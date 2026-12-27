@@ -411,7 +411,12 @@ public class HiddenApiUtil {
             if (!isColdInfoCommand(cmd)) {
                 HiddenApiBypassBridge.installExemptionsOnce();
             }
-            onCommand(cmd, args);
+            try {
+                onCommand(cmd, args);
+            } catch (UidPolicyLock.StateUnavailable unavailable) {
+                DaemonOutput.current().print(UID_STATE_UNAVAILABLE);
+                System.exit(1);
+            }
         } else {
             onHelp();
         }
@@ -477,7 +482,17 @@ public class HiddenApiUtil {
         }
     }
 
+    private static final String UID_STATE_UNAVAILABLE = "UID_NET_BLOCK_STATE_UNAVAILABLE\n";
+
     static DaemonRunResult runDaemonCommand(String command, byte[] bodyBytes) {
+        try {
+            return dispatchDaemonCommand(command, bodyBytes);
+        } catch (UidPolicyLock.StateUnavailable unavailable) {
+            return new DaemonRunResult(1, UID_STATE_UNAVAILABLE);
+        }
+    }
+
+    private static DaemonRunResult dispatchDaemonCommand(String command, byte[] bodyBytes) {
         command = command == null ? "" : command.trim();
         if ("multicastAcquire".equals(command) && bodyBytes.length == 0) {
             String id = MulticastGuard.acquire();
@@ -1004,8 +1019,17 @@ public class HiddenApiUtil {
             // Confirmed clean root, then a concrete process start before extraction.
         }
         requireSameRestoreTarget(user,pkg,token,target,policy,initial);
-        if (!ActivityCompat.forceStopPackageNoThrow(pkg,user))
-            throw new IllegalStateException("restore respawn stop failed");
+        // Do not promote a writer against the middle of a restart burst.
+        // The pause confers no authority. Recheck the complete target,
+        // including the observer token and directory inode, before acting.
+        ProcessObserverUtil.awaitRestoreRespawn(user, pkg, initial.st_uid);
+        requireSameRestoreTarget(user,pkg,token,target,policy,initial);
+        try (StopPolicy.DeathEvents.Waiter deaths = ProcessObserverUtil.watchRestoreExit(initial.st_uid)) {
+            long seen = deaths.snapshot();
+            if (!ActivityCompat.forceStopPackageNoThrow(pkg,user))
+                throw new IllegalStateException("restore respawn stop failed");
+            ProcessObserverUtil.awaitRestoreExit(user, pkg, initial.st_uid, token, deaths, seen);
+        }
         requireSameRestoreTarget(user,pkg,token,target,policy,initial);
         try {
             // The conditional worker probes immediately and also watches both
@@ -2897,8 +2921,9 @@ public class HiddenApiUtil {
             String line = "DISPLAY_SAMPLE elapsedMs=" + android.os.SystemClock.elapsedRealtime()
                     + " requested=" + (mode == 0 ? "blank" : mode == 2 ? "normal" : "invalid")
                     + " rc=" + result.rc + " interactive=" + interactive + " panel=" + panelPower();
-            android.util.Log.i("SpeedBackupPower", line);
-            DiagnosticLog.write("main.log", line + "\n");
+            DiagnosticLog.Level level = result.rc == 0 ? DiagnosticLog.Level.INFO : DiagnosticLog.Level.ERROR;
+            android.util.Log.println(level.priority, "SpeedBackupPower", line);
+            DiagnosticLog.write(level, "main.log", line);
         } catch (RuntimeException | LinkageError ignored) { /* diagnostic only */ }
         return result;
     }

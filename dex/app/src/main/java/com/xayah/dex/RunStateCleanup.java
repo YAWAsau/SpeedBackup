@@ -22,6 +22,31 @@ final class RunStateCleanup {
             this.operation=operation; this.environment=environment; this.basename=basename;
         }
         String statePath() { return scopedPath(environment, basename); }
+        // A lookup never publishes a new fallback owner. Only ENOENT means
+        // an absent journal, other filesystem errors must block recovery.
+        java.io.File existingState() {
+            String override = System.getenv(environment);
+            if (override != null && !override.isEmpty()) return new java.io.File(override);
+            String run = configuredTmpDir();
+            java.io.File root = run == null ? GuardLifecycle.existingFallbackRun() : new java.io.File(run);
+            return root == null ? null : new java.io.File(root, basename).getAbsoluteFile();
+        }
+        java.io.File[] entries() {
+            java.io.File dir = existingState();
+            if (dir == null) return new java.io.File[0];
+            try {
+                android.system.StructStat st = android.system.Os.lstat(dir.getPath());
+                if (!android.system.OsConstants.S_ISDIR(st.st_mode)) throw new java.io.IOException("invalid journal");
+                java.io.File[] files = dir.listFiles();
+                if (files == null) throw new java.io.IOException("journal enumeration failed");
+                return files;
+            } catch (android.system.ErrnoException e) {
+                if (e.errno == android.system.OsConstants.ENOENT) return new java.io.File[0];
+                throw new UidPolicyLock.StateUnavailable(e);
+            } catch (java.io.IOException e) {
+                throw new UidPolicyLock.StateUnavailable(e);
+            }
+        }
         abstract String release(String reason);
     }
     // Used at owner initialization, before any recovery record is acquired.
@@ -34,11 +59,24 @@ final class RunStateCleanup {
         return new java.io.File(dir, basename).getAbsolutePath();
     }
     static String scopedTmpDir() {
+        String dir = configuredTmpDir();
+        return dir != null ? dir : GuardLifecycle.fallbackRunDirectory();
+    }
+    private static String configuredTmpDir() {
         String run = System.getenv("SPEEDBACKUP_RUN_TMPDIR");
         if (run != null && !run.isEmpty()) return run;
         String tmp = System.getenv("TMPDIR");
         if (tmp != null && tmp.contains(".run_") && !tmp.isEmpty()) return tmp;
-        return GuardLifecycle.fallbackRunDirectory();
+        return null;
+    }
+    // An unscoped reader has no private journal to create. All published
+    // fallback runs (including this JVM's) are in the managed scan roots.
+    static java.io.File configuredUidState() {
+        Resource r = Resource.UID_NETWORK;
+        String override = System.getenv(r.environment);
+        if (override != null && !override.isEmpty()) return new java.io.File(override);
+        String run = configuredTmpDir();
+        return run == null ? null : new java.io.File(run, r.basename).getAbsoluteFile();
     }
     /** Only the Binder wake restriction is recovered here, on request from Rust. */
     public static void main(String[] args) {

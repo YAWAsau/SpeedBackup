@@ -103,22 +103,17 @@ final class GuardEvents {
         } catch (Exception e) {
             // A lost reply is not permission to replay the event. Taint the run
             // even if the coordinator is unreachable, and deny coverage/identity.
-            try {
-                File taint = new File(RunStateCleanup.scopedTmpDir(), ".cgroup_freezer_tainted");
-                taint.createNewFile();
-            } catch (Exception ignored) {}
+            taintUnconfirmed();
             android.util.Log.e("SpeedBackupGuard","unconfirmed " + op, e);
             switch (op) {
                 case "observerAction": return "-1\ttrue\tfalse\nFINAL result=still-alive-or-unverified reason=guard_unavailable\n";
                 case "observerProbe": return "none\t0";
                 case "observerPreferred":
-                case "hasActivePrimaryAppScopeSession":
                 case "primaryIntegrityFailed": return "true";
                 case "nativeBackupObserverToken": return "-1";
                 case "observeBackupProcessFast":
-                case "observePrimaryUid":
-                case "observePrimaryUidBound":
-                case "reconcileBackupObserverRefresh": return "HARD";
+                case "hasActivePrimaryAppScopeSession":
+                case "observerEvent": return "HARD";
                 default: return "GUARD_UNAVAILABLE\n";
             }
         }
@@ -205,6 +200,14 @@ final class GuardEvents {
 
     static String facts(String[] a, Runnable prepare) throws Exception {
         switch (a[0]) {
+            case "warmPreflight": {
+                AudioPlaybackGuard.warm(Integer.parseInt(a[1]));
+                // Initialize service handles only. No package lookup, authorization
+                // or wake lock acquisition until the real startPreflight request.
+                PackageManagerUtil.getPackageManager(HiddenApiHelper.getContext()).packageManager();
+                HiddenApiHelper.getContext().getSystemService(PowerManager.class);
+                return "OK";
+            }
             case "observerFacts": return ProcessObserverUtil.guardActionFacts(a);
             case "prepareLeaf": prepare.run(); return "OK";
             case "wakeLock": return wakeLock(a[1], Boolean.parseBoolean(a[2]));
@@ -253,8 +256,9 @@ final class GuardEvents {
         try {
             PackageManager pm = PackageManagerUtil.getPackageManager(HiddenApiHelper.getContext()).packageManager();
             PackageManagerHidden hidden = Refine.unsafeCast(pm);
-            int flags = PackageManager.GET_ACTIVITIES | PackageManager.GET_RECEIVERS
-                    | PackageManager.GET_PROVIDERS | PackageManager.GET_SERVICES;
+            // Only services can make an exclusive UID opaque. Avoid parceling the
+            // other component arrays until we know the leaf policy needs them.
+            int flags = PackageManager.GET_SERVICES;
             PackageInfo info = hidden.getPackageInfoAsUser(pkg, flags, user);
             if (info != null && info.applicationInfo != null && pkg.equals(info.packageName)) {
                 ApplicationInfo app = info.applicationInfo;
@@ -268,6 +272,18 @@ final class GuardEvents {
                     if (owners == null || !java.util.Arrays.asList(owners).contains(pkg))
                         throw new IllegalStateException("package_uid_owner_unavailable");
                     exclusive = owners.length == 1;
+                }
+                if (!exclusive) {
+                    PackageInfo full = hidden.getPackageInfoAsUser(pkg, flags | PackageManager.GET_ACTIVITIES
+                            | PackageManager.GET_RECEIVERS | PackageManager.GET_PROVIDERS, user);
+                    if (full == null || full.applicationInfo == null || !pkg.equals(full.packageName)
+                            || full.applicationInfo.uid != uid || full.firstInstallTime != info.firstInstallTime
+                            || full.lastUpdateTime != info.lastUpdateTime
+                            || !java.util.Objects.equals(full.sharedUserId, info.sharedUserId)) {
+                        throw new IllegalStateException("package_identity_changed");
+                    }
+                    info = full;
+                    app = full.applicationInfo;
                 }
                 // A shared UID cannot attribute custom process names to one of its packages.
                 // For an exclusive UID the native scan also checks every live process with that UID.
@@ -323,54 +339,32 @@ final class GuardEvents {
     static void markPrimaryIntegrityFailure(int userId, String packageName, String reason) {
         call("markPrimaryIntegrityFailure", userId, packageName, reason);
     }
-    static String observeBackupProcessFast(int user, String pkg, int uid, int pid, String event) {
-        String result = call("observeBackupProcessFast", user, pkg, uid, pid, event);
-        return "null".equals(result) ? null : result;
+    static void taintUnconfirmed() {
+        try {
+            File taint = new File(RunStateCleanup.scopedTmpDir(), ".cgroup_freezer_tainted");
+            taint.createNewFile();
+        } catch (Exception ignored) {}
+    }
+    static void observerUnconfirmed(int user, String pkg, String reason) {
+        taintUnconfirmed();
+        markPrimaryIntegrityFailure(user, pkg, reason);
+    }
+    static StopPolicy.ObserverReply observerEvent(int user, String pkg, int uid, int pid, String event,
+                                 Runnable prepare, java.util.function.Consumer<String> audit) {
+        StopPolicy.ObserverReply reply = StopPolicy.forwardObserver(
+                () -> request(prepare, "observerEvent", user, pkg, uid, pid, event), audit);
+        if (reply == StopPolicy.ObserverReply.HARD)
+            observerUnconfirmed(user, pkg, "observer-event-" + event);
+        return reply;
+    }
+    static boolean retireKilledRestoreMember(int user, String pkg, int uid, int pid, int token) {
+        return "RETIRED".equals(call("observeBackupProcessFast", user, pkg, uid, pid, "retire-killed", token));
     }
     static int nativeBackupObserverToken(int user, String pkg) {
         return Integer.parseInt(call("nativeBackupObserverToken", user, pkg));
     }
     static boolean matchesRespawnUid(int user, String pkg, int token, int uid) {
         return Boolean.parseBoolean(call("matchesRespawnUid", user, pkg, token, uid));
-    }
-    static boolean hasNativeLeafObserver(int user, String pkg) {
-        return Boolean.parseBoolean(call("hasNativeLeafObserver", user, pkg));
-    }
-    static boolean reconcileBoundRename(int user, String pkg, int uid, int pid) {
-        return Boolean.parseBoolean(call("reconcileBoundRename", user, pkg, uid, pid));
-    }
-    static boolean reconcileBoundRename(int user, String pkg, int uid, int pid, boolean mainStart) {
-        return Boolean.parseBoolean(call("reconcileBoundRename", user, pkg, uid, pid, mainStart));
-    }
-    static void hintMainBirth(int user, String pkg, int uid, int pid) {
-        call("hintMainBirth", user, pkg, uid, pid);
-    }
-    static boolean observeLeafProcessHint(int user, String pkg, int pid) {
-        return Boolean.parseBoolean(call("observeLeafProcessHint", user, pkg, pid));
-    }
-    static boolean observeLeafProcessHint(int user, String pkg, int pid, Runnable prepareLeaf) {
-        return Boolean.parseBoolean(request(prepareLeaf, "observeLeafProcessHint", user, pkg, pid, prepareLeaf != null));
-    }
-    static String observePrimaryUid(int user, String pkg, int uid, int pid, boolean died) {
-        return call("observePrimaryUid", user, pkg, uid, pid, died);
-    }
-    static boolean observeDepartedBackupPid(int user, String pkg, int uid, int pid) {
-        return Boolean.parseBoolean(call("observeDepartedBackupPid", user, pkg, uid, pid));
-    }
-    static String reconcileBackupObserverRefresh(int user, String pkg, int uid, int pid) {
-        return call("reconcileBackupObserverRefresh", user, pkg, uid, pid);
-    }
-    static String observePrimaryUidBound(int user, String pkg, int uid, int pid) {
-        return call("observePrimaryUidBound", user, pkg, uid, pid);
-    }
-    static boolean recordPrimaryProcessDeath(int user, String pkg, int uid, int pid) {
-        return Boolean.parseBoolean(call("recordPrimaryProcessDeath", user, pkg, uid, pid));
-    }
-    static String refreshPrimaryAppScopePackageFreeze(int userId, String packageName, String reason, int timeoutMs) {
-        return call("refreshPrimaryAppScopePackageFreeze", userId, packageName, reason, timeoutMs);
-    }
-    static String refreshPrimaryAppScopePackageFreeze(int userId, String packageName, String reason, int timeoutMs, int eventPid) {
-        return call("refreshPrimaryAppScopePackageFreeze", userId, packageName, reason, timeoutMs, eventPid);
     }
     static boolean hasV1BackupScope(int user, String pkg) {
         return Boolean.parseBoolean(call("hasV1BackupScope", user, pkg));
@@ -379,7 +373,14 @@ final class GuardEvents {
         return call("restoreObserverPackage", userId, pkg, reason);
     }
     static boolean hasActivePrimaryAppScopeSession(int userId, String packageName, int skipToken) {
-        return Boolean.parseBoolean(call("hasActivePrimaryAppScopeSession", userId, packageName, skipToken));
+        return !"false".equals(call("hasActivePrimaryAppScopeSession", userId, packageName, skipToken));
+    }
+    // Only standalone fallback may need this post-inventory ownership check.
+    static boolean fallbackBlocked(int userId, String packageName) {
+        String result = call("hasActivePrimaryAppScopeSession", userId, packageName, -1);
+        if (!"true".equals(result) && !"false".equals(result))
+            throw new IllegalStateException("unconfirmed observer route");
+        return "true".equals(result);
     }
     static boolean isOwnedPidFrozen(int user, String pkg, int pid) {
         return Boolean.parseBoolean(call("isOwnedPidFrozen", user, pkg, pid));

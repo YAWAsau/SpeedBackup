@@ -8,6 +8,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import io.github.yawasau.speedbackup.notifications.PillTile;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Binder;
@@ -95,9 +96,8 @@ public final class WorkNotificationProvider extends ContentProvider {
                     case "live-pill":
                         if (data == null || data.getBinder("lease") == null)
                             throw new IllegalArgumentException("missing pill lease");
-                        android.os.Parcelable tile = data.getParcelable("pillIcon");
                         if (!DetachedTaskPill.INSTANCE.accept(app, arg, data.getBinder("lease"), data.getString("frame"),
-                                tile instanceof android.graphics.Bitmap ? (android.graphics.Bitmap) tile : null))
+                                PillTile.read(data)))
                             reply.putBoolean("disabled", true);
                         break;
                     case "live-dismissed":
@@ -118,17 +118,20 @@ public final class WorkNotificationProvider extends ContentProvider {
                         if (!enabled || !nm.areNotificationsEnabled()) return reply;
                         String uiLanguage = NativeLanguage.saved(app);
                         boolean simplified = "zh-Hans".equals(uiLanguage);
-                        boolean english = "en".equals(uiLanguage);
-                        if (nm.getNotificationChannel(channel) == null) {
-                            NotificationChannel ch = new NotificationChannel(channel,
-                                    english ? "Live task progress (Live Updates)" : (simplified ? "任务实时进度 (Live Updates)" : "任務即時進度 (Live Updates)"),
-                                    NotificationManager.IMPORTANCE_DEFAULT);
+                        String channelName = NativeCatalog.Companion.get(app).text("任務即時進度 (Live Updates)", uiLanguage);
+                        NotificationChannel ch = nm.getNotificationChannel(channel);
+                        if (ch == null) {
+                            ch = new NotificationChannel(channel, channelName, NotificationManager.IMPORTANCE_DEFAULT);
                             ch.setSound(null,null);
                             ch.enableVibration(false);
                             ch.setShowBadge(false);
                             nm.createNotificationChannel(ch);
+                            ch = nm.getNotificationChannel(channel);
+                        } else if (!channelName.equals(ch.getName())) {
+                            ch.setName(channelName);
+                            nm.createNotificationChannel(ch);
                         }
-                        if(nm.getNotificationChannel(channel).getImportance()==NotificationManager.IMPORTANCE_NONE)return reply;
+                        if(ch==null||ch.getImportance()==NotificationManager.IMPORTANCE_NONE)return reply;
                         reply.putBoolean("enabled",true);
                         reply.putBoolean("simplified",simplified);
                         reply.putString("language",uiLanguage);

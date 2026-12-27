@@ -83,7 +83,7 @@ pub(super) fn retention(
             Err(_) => "舊通訊備份清理未完成",
         },
     );
-    log(&format!(
+    log(crate::sblog::optional(result.is_ok()), &format!(
         "COMMUNICATIONS_RETENTION_DONE confirmedRemoved={} failed={} elapsedMs={}",
         if result.is_ok() {
             removed.to_string()
@@ -155,12 +155,12 @@ fn prune_communications(
             continue;
         }
         let Ok(current) = index(j, remote, &base, kind) else {
-            log("COMMUNICATIONS_RETENTION_SKIP reason=pointer_unreadable")?;
+            log(log::Level::Warn, "COMMUNICATIONS_RETENTION_SKIP reason=pointer_unreadable")?;
             failed = true;
             continue;
         };
         let Some(stale) = retired(kind, &current, &list) else {
-            log("COMMUNICATIONS_RETENTION_SKIP reason=current_missing")?;
+            log(log::Level::Warn, "COMMUNICATIONS_RETENTION_SKIP reason=current_missing")?;
             failed = true;
             continue;
         };
@@ -185,12 +185,12 @@ fn prune_communications(
             match index(j, remote, &base, kind) {
                 Ok(latest) if latest == current => (),
                 Ok(_) => {
-                    log("COMMUNICATIONS_RETENTION_SKIP reason=pointer_changed")?;
+                    log(log::Level::Warn, "COMMUNICATIONS_RETENTION_SKIP reason=pointer_changed")?;
                     failed = true;
                     break;
                 }
                 Err(_) => {
-                    log("COMMUNICATIONS_RETENTION_SKIP reason=pointer_unreadable")?;
+                    log(log::Level::Warn, "COMMUNICATIONS_RETENTION_SKIP reason=pointer_unreadable")?;
                     failed = true;
                     break;
                 }
@@ -203,7 +203,7 @@ fn prune_communications(
                         || backup_directory()? != leaf
                         || !j.delete_at(&leaf, group, false)?
                     {
-                        log(&format!("COMMUNICATIONS_RETENTION_STOP kind={kind} removed={done} reason=delete_unconfirmed"))?;
+                        log(log::Level::Warn, &format!("COMMUNICATIONS_RETENTION_STOP kind={kind} removed={done} reason=delete_unconfirmed"))?;
                         return Err(error("communications retention failed"));
                     }
                 } else {
@@ -264,10 +264,33 @@ fn save(j: &Session, dir: &str, stream: &str, messages: &str, calls: &str, scope
         return Ok(());
     }
     let remote = stream == "1" && !j.protocol.is_empty();
+    let clone_candidate = startup::user()? == XSPACE_USER;
+    let (mut scope, mut messages, mut calls) = (scope, messages, calls);
     let mut failed = false;
     for kind in KINDS {
         if !chosen(kind, messages, calls) {
             continue;
+        }
+        if clone_candidate {
+            match phone_io("availability", kind, Stdio::null(), Stdio::null()) {
+                CLONE_ABSENT => {
+                    // Scope retention to published groups, preserving the absent group's index.
+                    scope = "backup";
+                    if kind == "messages" { messages = "0"; } else { calls = "0"; }
+                    ui((log::Level::Warn, "2"), if kind == "messages" {
+                        "雙開空間未提供獨立簡訊／MMS，已略過備份並保留原索引"
+                    } else {
+                        "雙開空間未提供獨立通話紀錄，已略過備份並保留原索引"
+                    })?;
+                    continue;
+                }
+                0 => {}
+                rc => {
+                    failed = true;
+                    ui("0", &format!("通訊備份失敗: {kind} rc={rc}，上次成功索引保留"))?;
+                    continue;
+                }
+            }
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -330,7 +353,7 @@ fn save(j: &Session, dir: &str, stream: &str, messages: &str, calls: &str, scope
     }
     if retention(j, remote, dir, scope, messages, calls).is_err() {
         ui(
-            "2",
+            (log::Level::Warn, "2"),
             if remote {
                 "通訊備份已發布，舊世代清理未完成，將於下次重試"
             } else {
@@ -341,25 +364,13 @@ fn save(j: &Session, dir: &str, stream: &str, messages: &str, calls: &str, scope
     Ok(())
 }
 fn phone_io(op: &str, kind: &str, input: Stdio, output: Stdio) -> i32 {
-    let env = crate::native_ui::env;
-    let log = env("SPEED_DEBUG_ERR_LOG");
+    let log = crate::session_config::current().speed_debug_err_log.clone();
     let Ok(user) = startup::user() else { return 65 };
-    telephony_io(
-        &[
-            env("DEX_APP_PROCESS_BIN"),
-            env("DEX_APP_PROCESS_BASE"),
-            op.into(),
-            kind.into(),
-            user,
-            if log.is_empty() {
-                "/dev/null".into()
-            } else {
-                log
-            },
-        ],
-        input,
-        output,
-    )
+    let config = crate::session_config::current();
+    telephony_io(PhoneRequest {
+        exe: &config.dex_app_process_bin, base: &config.dex_app_process_base,
+        op, kind, user: &user, log_path: if log.is_empty() { "/dev/null" } else { &log },
+    }, input, output)
 }
 fn import_generation(j: &Session, remote: bool, path: &str, kind: &str) -> Result {
     use super::super::super::workflow;
@@ -406,10 +417,18 @@ fn import_generation(j: &Session, remote: bool, path: &str, kind: &str) -> Resul
 }
 
 fn restore(j: &Session, dir: &str, remote: bool, kind: &str, user: &str) -> Result {
+    if user == XSPACE_USER {
+        if startup::user()? != user { return Err(invalid()); }
+        match phone_io("availability", kind, Stdio::null(), Stdio::null()) {
+            CLONE_ABSENT => return ui((log::Level::Warn, "2"), &format!("雙開空間未提供獨立通訊服務，已略過恢復: {kind}，未寫入。")),
+            0 => (),
+            _ => return fail(&format!("通訊恢復前檢查失敗: {kind}，未寫入。")),
+        }
+    }
     if kind == "messages" && user != "0" {
         match phone_io("probe","messages",Stdio::null(),Stdio::null()){
  0=>(),
- 20=>return ui("2",&format!("略過簡訊／MMS 恢復：系統共用資料無法隔離至 user {user}；未寫入，繼續其他項目。")),
+ 20=>return ui((log::Level::Warn, "2"),&format!("略過簡訊／MMS 恢復：系統共用資料無法隔離至 user {user}；未寫入，繼續其他項目。")),
  _=>return fail(&format!("簡訊／MMS 恢復前檢查失敗：user {user}，未寫入。"))
  }
     }
@@ -510,7 +529,7 @@ fn wifi_selected(j: &Session, list: &str, base: &str, mode: &str) -> Result {
     Ok(())
 }
 fn system_overlay(kind: &str, label: &str) {
-    let user = crate::native_ui::env("SB_ROOT_USER");
+    let user = crate::session_config::current().sb_root_user.clone();
     if !user.is_empty() && user.bytes().all(|b| b.is_ascii_digit()) {
         crate::native_ui::archive_event(&format!(
             "WEBUI_EVENT OVERLAY_ITEM\t{kind}\t-\t-\t{}\t{user}\n",
@@ -567,7 +586,7 @@ fn save_wifi(j: &Session, dir: &str, exe: &str, base: &str, timeout: &str) -> Re
     }
     publish_file::publish(&stage, &folder.join("wifi.json"), Some(0o600), false, None)?;
     ui("1", "wifi備份成功")?;
-    log(&format!("OK: {}", tr("wifi備份")))
+    log(log::Level::Info, &format!("OK: {}", tr("wifi備份")))
 }
 // Scope the publication to this completed collection. An older wifi.json
 // is never sufficient evidence to upload after the new collection failed.
@@ -595,7 +614,7 @@ fn standalone_wifi(
         crate::speedscan::applist_web::tool_result("wifi", serde_json::json!({"reason":"collect"}));
         return Err(e);
     }
-    let networks = if std::env::var("SB_NATIVE_TOOL").as_deref() == Ok("wifi") {
+    let networks = if crate::session_config::inputs().text_sb_native_tool().as_deref() == Ok("wifi") {
         fs::File::open(folder.join("wifi.json"))
             .ok()
             .and_then(|file| {
@@ -630,7 +649,6 @@ fn standalone_wifi(
 fn restore_networks(j: &Session, mut input: fs::File) -> Result {
     // Both modes use NetworkUtil's stream result contract. A successful
     // process exit alone says nothing about individual networks.
-    let env = crate::native_ui::env;
     // Private per-attempt scope removes even a partially written file on error.
     let scope = Scope::child(j.root, "wifi-restore")?;
     let staged = scope.0.join("wifi-input.json");
@@ -657,7 +675,7 @@ fn restore_networks(j: &Session, mut input: fs::File) -> Result {
             Ok(_) => return fail("無法確認 Wi-Fi 恢復結果，請先檢查已儲存的網路再重試"),
             Err(cause) => {
                 let failure = cause.get_ref().and_then(|e| e.downcast_ref::<WifiFailure>());
-                eprintln!("WIFI_RESTORE_REPLY failure={failure:?} kind={:?}", cause.kind());
+                log::warn!("WIFI_RESTORE_REPLY failure={failure:?} kind={:?}", cause.kind());
                 return fail(match failure {
                     Some(WifiFailure::Busy) => "另一項 Wi-Fi 工作正在執行，請稍後再試",
                     Some(WifiFailure::Input) => "無法讀取 Wi-Fi 備份或格式有誤，未套用設定",
@@ -673,8 +691,8 @@ fn restore_networks(j: &Session, mut input: fs::File) -> Result {
         // Only the open descriptor is required by the legacy CLI.
         let stdin = fs::File::open(&staged)?;
         fs::remove_file(&staged)?;
-        let mut cmd = Command::new(env("DEX_APP_PROCESS_BIN"));
-        cmd.arg(env("DEX_APP_PROCESS_BASE"))
+        let mut cmd = Command::new(j.config.dex_app_process_bin.clone());
+        cmd.arg(j.config.dex_app_process_base.clone())
             .args(["com.xayah.dex.NetworkUtil", "restoreNetworks", "-"])
             .stdin(stdin)
             .stdout(fs::File::create_new(&out)?)
@@ -690,13 +708,8 @@ fn restore_networks(j: &Session, mut input: fs::File) -> Result {
     };
     let result = summary(&body);
     if let Some([networks, unsupported, failed]) = result {
-        if let Ok(mut log) = fs::OpenOptions::new()
-            .append(true)
-            .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
-            .open(env("SPEEDBACKUP_INFO_LOG"))
-        {
-            let _ = writeln!(log, "WIFI_RESTORE_SUMMARY {networks} {unsupported} {failed}");
-        }
+        crate::sblog::at(Path::new(&j.config.info_log),false,||
+            log::log!(if failed != 0 { log::Level::Error } else { crate::sblog::optional(unsupported == 0) }, "WIFI_RESTORE_SUMMARY {networks} {unsupported} {failed}"));
         crate::speedscan::applist_web::tool_result(
             "recover_wifi",
             serde_json::json!({"networks":networks,"unsupported":unsupported,"failed":failed}),
@@ -730,14 +743,14 @@ fn missing_wifi() -> Result {
 fn wifi_local(j: &Session, dir: &str) -> Result {
     let path = Path::new(dir);
     if !path.is_dir() {
-        if std::env::var("SB_NATIVE_TOOL").as_deref() == Ok("recover_wifi") {
+        if crate::session_config::inputs().text_sb_native_tool().as_deref() == Ok("recover_wifi") {
             return missing_wifi();
         }
         return ui_raw("0", &format!("{dir}{}", tr("不存在，Wi-Fi 無法恢復")));
     }
     let file = path.join("wifi.json");
     if !file.is_file() {
-        if std::env::var("SB_NATIVE_TOOL").as_deref() == Ok("recover_wifi") {
+        if crate::session_config::inputs().text_sb_native_tool().as_deref() == Ok("recover_wifi") {
             return missing_wifi();
         }
         return ui("", "wifi.json遺失");
@@ -771,25 +784,24 @@ pub(super) fn backup_system(
     stream: bool,
     wifi: &str,
 ) -> Result {
-    let env = crate::native_ui::env;
     let networks = if matches!(wifi, "0" | "false" | "False" | "FALSE") {
         ui("3", "WiFi備份已關閉，略過")
     } else {
         save_wifi(
             j,
             text(wifi_dir)?,
-            &env("DEX_APP_PROCESS_BIN"),
-            &env("DEX_APP_PROCESS_BASE"),
-            &env("WIFI_BACKUP_TIMEOUT"),
+            &j.config.dex_app_process_bin,
+            &j.config.dex_app_process_base,
+            crate::session_config::options().opt_wifi_backup_timeout(),
         )
     };
     let communications = save(
         j,
         text(&root.join("communications"))?,
         if stream { "1" } else { "0" },
-        &env("backup_messages"),
-        &env("backup_calllogs"),
-        &env("_SELECTION_CONFIRMED_KIND"),
+        &j.config.backup_messages,
+        &j.config.backup_calllogs,
+        &j.config.selection_confirmed_kind,
     );
     networks.and(communications)
 }
@@ -803,7 +815,7 @@ pub(super) fn remote_tail(
 ) -> Result<u8> {
     let user = startup::user()?;
     if user != crate::unixsock::root_daemon_client::current_user()
-        || crate::native_ui::env("CLASSPATH") != connection::tool("classes.dex")?
+        || j.config.classpath != connection::tool("classes.dex")?
     {
         return Err(invalid());
     }
@@ -814,30 +826,29 @@ pub(super) fn remote_tail(
         Some((plan, base)) => ("1", format!("{plan}.system"), base),
         None => ("0", String::new(), ""),
     };
-    let args = [
-        stream.into(),
-        list,
-        base.into(),
-        root.into(),
-        root.into(),
-        wifi.into(),
-        messages.into(),
-        calls.into(),
-        user,
-    ];
-    let result = j.isolated("restore-system", |scope| restore_system(scope, &args));
+    let request = SystemRestore { stream, list: &list, base, root, entry: root, wifi, messages, calls, user: &user };
+    let result = j.isolated("restore-system", |scope| restore_request(scope, request));
     match result {
         Ok(()) => Ok(0),
         Err(e) => {
-            log(&format!("RESTORE_SYSTEM_TAIL_FAILED kind={:?}", e.kind()))?;
+            log(log::Level::Error, &format!("RESTORE_SYSTEM_TAIL_FAILED kind={:?}", e.kind()))?;
             Ok(1)
         }
     }
+}
+pub(super) struct SystemRestore<'a> {
+    pub(super) stream: &'a str, pub(super) list: &'a str, pub(super) base: &'a str,
+    pub(super) root: &'a str, pub(super) entry: &'a str, pub(super) wifi: &'a str,
+    pub(super) messages: &'a str, pub(super) calls: &'a str, pub(super) user: &'a str,
 }
 pub(super) fn restore_system(j: &Session, args: &[String]) -> Result {
     let [stream, list, base, root, entry, wifi, m, c, user] = args else {
         return Err(invalid());
     };
+    restore_request(j, SystemRestore { stream, list, base, root, entry, wifi, messages: m, calls: c, user })
+}
+pub(super) fn restore_request(j: &Session, request: SystemRestore<'_>) -> Result {
+    let SystemRestore { stream, list, base, root, entry, wifi, messages: m, calls: c, user } = request;
     if stream == "1" {
         let plan = Path::new(list);
         if !plan.is_file() {
@@ -939,7 +950,8 @@ mod tests {
 /// Dedicated stream applet. The payload never enters a String or a UI pipe.
 /// TelephonyUtil.restoreSession validates the first frame and imports the second.
 pub(crate) fn telephony(args: &[String]) -> i32 {
-    telephony_io(args, Stdio::inherit(), Stdio::inherit())
+    let [exe, base, op, kind, user, log_path] = args else { return 2; };
+    telephony_io(PhoneRequest { exe, base, op, kind, user, log_path }, Stdio::inherit(), Stdio::inherit())
 }
 
 pub(super) fn validate_download(kind: &str, payload: &Path) -> Result {
@@ -950,33 +962,47 @@ pub(super) fn validate_download(kind: &str, payload: &Path) -> Result {
     if !input.metadata()?.is_file() {
         return Err(invalid());
     }
-    let get = |key| std::env::var(key).map_err(io::Error::other);
-    let args = [
-        get("DEX_APP_PROCESS_BIN")?,
-        get("DEX_APP_PROCESS_BASE")?,
-        "validate".into(),
-        kind.into(),
-        startup::user()?,
-        get("SPEED_DEBUG_ERR_LOG")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "/dev/null".into()),
-    ];
-    let rc = telephony_io(&args, input.into(), Stdio::null());
+    let config = crate::session_config::inputs();
+    let log = &crate::session_config::current().speed_debug_err_log;
+    let rc = telephony_io(PhoneRequest {
+        exe: &config.text_dex_app_process_bin().map_err(io::Error::other)?,
+        base: &config.text_dex_app_process_base().map_err(io::Error::other)?,
+        op: "validate", kind, user: &startup::user()?,
+        log_path: if log.is_empty() { "/dev/null" } else { log },
+    }, input.into(), Stdio::null());
     if rc != 0 {
         return Err(error(&format!("telephony validation failed rc={rc}")));
     }
     Ok(())
 }
 
-fn telephony_io(args: &[String], input: Stdio, output: Stdio) -> i32 {
-    let [exe, base, op, kind, user, log_path] = args else {
-        return 2;
-    };
+const XSPACE_USER: &str = "999";
+const CLONE_ABSENT: i32 = -21;
+fn confirmed_absence(op: &str, user: &str, kind: &str, rc: i32, diagnostics: &[u8]) -> bool {
+    op == "availability" && user == XSPACE_USER && rc == 21
+        && diagnostics.split(|b| *b == b'\n')
+            .any(|line| line.strip_prefix(b"TELEPHONY_CLONE_ABSENT ") == Some(kind.as_bytes()))
+}
+#[test]
+fn clone_absence_requires_explicit_matching_evidence() {
+    let proof = b"TELEPHONY_CLONE_ABSENT calls\n";
+    assert!(confirmed_absence("availability","999","calls",21,proof));
+    assert!(!confirmed_absence("availability","0","calls",21,proof));
+    assert!(!confirmed_absence("availability","999","messages",21,proof));
+    assert!(!confirmed_absence("backup","999","calls",21,proof));
+    assert!(!confirmed_absence("availability","999","calls",1,proof));
+    assert!(!confirmed_absence("availability","999","calls",21,b"PROVIDER_QUERY_NULL"));
+}
+
+struct PhoneRequest<'a> {
+    exe: &'a str, base: &'a str, op: &'a str, kind: &'a str, user: &'a str, log_path: &'a str,
+}
+fn telephony_io(request: PhoneRequest<'_>, input: Stdio, output: Stdio) -> i32 {
+    let PhoneRequest { exe, base, op, kind, user, log_path } = request;
     if !matches!(
-        op.as_str(),
-        "validate" | "restore-session" | "backup" | "probe"
-    ) || !KINDS.contains(&kind.as_str())
+        op,
+        "validate" | "restore-session" | "backup" | "probe" | "availability"
+    ) || !KINDS.contains(&kind)
         || user.parse::<u32>().is_err()
     {
         return 2;
@@ -1029,7 +1055,7 @@ fn telephony_io(args: &[String], input: Stdio, output: Stdio) -> i32 {
         return 1;
     }
     crate::speedscan::process_helpers::protect_worker(proc.id(), "app_process_telephony");
-    let limit = if op == "probe" { 30 } else { 1800 };
+    let limit = if op == "probe" || op == "availability" { 30 } else { 1800 };
     let signals = [child::SignalWake::controller_fd()];
     let rc = match child::wait_events(&mut proc, Duration::from_secs(limit), &signals, || {
         if child::SignalWake::received() != 0 {
@@ -1043,12 +1069,8 @@ fn telephony_io(args: &[String], input: Stdio, output: Stdio) -> i32 {
                 format!("TELEPHONY_WORKER_FAILED op={op} kind={kind} timeoutSec={limit} error={e}");
             let _ = writeln!(io::stderr(), "{message}");
             if log_path != "/dev/null" {
-                if let Ok(mut file) = speedbackup_native_rs::open_diagnostic_log(log_path) {
-                    if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(200)) {
-                        let _ = file.write_all(&bytes);
-                    }
-                    let _ = writeln!(file, "{message}");
-                }
+                let bytes=rx.recv_timeout(Duration::from_millis(200)).unwrap_or_default();
+                crate::sblog::at(Path::new(log_path),true,||log::error!("{}\n{message}",String::from_utf8_lossy(&bytes)));
             }
             return match e.kind() {
                 io::ErrorKind::TimedOut => 124,
@@ -1059,13 +1081,12 @@ fn telephony_io(args: &[String], input: Stdio, output: Stdio) -> i32 {
     };
     let diagnostics = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
     if log_path != "/dev/null" && !diagnostics.is_empty() {
-        if let Ok(mut file) = speedbackup_native_rs::open_diagnostic_log(log_path) {
-            let _ = file.write_all(&diagnostics);
-        }
+        crate::sblog::at(Path::new(log_path),true,||log::info!("{}",String::from_utf8_lossy(&diagnostics)));
     }
     if rc == 0 {
         return 0;
     }
+    if confirmed_absence(op,user,kind,rc,&diagnostics) { return CLONE_ABSENT; }
     let diag = String::from_utf8_lossy(&diagnostics);
     let message = if diag.contains("TELEPHONY_ERROR_CODE=SHARED_MESSAGES_PROVIDER") {
         if op == "probe" {

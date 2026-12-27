@@ -2,6 +2,7 @@ package io.github.yawasau.speedbackup.webview
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
@@ -34,6 +35,18 @@ internal fun nativeDocumentRoute(data:JSONObject?):String = data?.let {
             ?:it.optJSONObject("screen")?.let{screen->screen.optString("key")} ?:"picker"
     }?:""
 
+// A prompt is an overlay, never a navigation destination or an interactive
+// copy of its parent. A console's log rows have already been extracted by prepare().
+internal fun NativeChrome.Prepared.canBackPrompt():Boolean {
+    if(data.optBoolean("prompt") || data.has("overlay"))return false
+    if(data.has("menu"))return !data.optBoolean("menuHandoff")
+    val screen=data.optJSONObject("screen") ?: return true // picker, schedule or speed test
+    if(screen.optBoolean("dialogOnly") || screen.has("dialog"))return false
+    if(logs.isNotEmpty())return true
+    val nodes=screen.getJSONArray("nodes")
+    return (0 until nodes.length()).any{nodes.getJSONObject(it).optString("kind")!="loading"}
+}
+
 // A pointer can go down on the revealed Functions tab before its live
 // document arrives. Keep the composition for a matching preview only.
 // Never copy controls, action IDs or dispatchers from the previous session.
@@ -54,6 +67,87 @@ private class MenuPresentation {
 
 // Consume only the live document, never an animated page or back preview.
 // Keep counters (no message text) across activity recreation on the UI thread.
+internal object NativeToastBus {
+    data class Event(val id: Long, val message: String, val long: Boolean, val warning: Boolean)
+    private val seq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    var current by mutableStateOf<Event?>(null)
+    @Volatile var attached: Boolean = false
+    fun event(message: String, long: Boolean = false, warning: Boolean = false) =
+        Event(seq.incrementAndGet(), message, long, warning)
+    fun show(context: android.content.Context, message: String, long: Boolean = false, warning: Boolean = false) {
+        val text = message.trim()
+        if (text.isEmpty()) return
+        main.post {
+            if (attached) {
+                current = event(text, long, warning)
+            } else {
+                android.widget.Toast.makeText(
+                    context.applicationContext,
+                    text,
+                    if (long) android.widget.Toast.LENGTH_LONG else android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+    fun dismiss(id: Long) {
+        if (current?.id == id) current = null
+    }
+}
+
+@Composable
+internal fun NativeToastHost(data: JSONObject, toastEvent: NativeToastBus.Event?, visible: Boolean, dismiss: (Long) -> Unit) {
+    val toastVisible = visible &&
+        androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val remaining = androidx.compose.runtime.remember(toastEvent?.id) {
+        longArrayOf(if (toastEvent?.long == true) 3800L else 2600L)
+    }
+    LaunchedEffect(toastEvent?.id, toastVisible) {
+        if (!toastVisible) return@LaunchedEffect
+        val ev = toastEvent ?: return@LaunchedEffect
+        val start = android.os.SystemClock.uptimeMillis()
+        try {
+            kotlinx.coroutines.delay(remaining[0])
+            dismiss(ev.id)
+        } finally {
+            remaining[0] = (remaining[0] - (android.os.SystemClock.uptimeMillis() - start)).coerceAtLeast(0L)
+        }
+    }
+    Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.BottomCenter) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = toastEvent != null && toastVisible,
+            enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.slideInVertically { it / 2 },
+            exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.slideOutVertically { it / 2 },
+            modifier = Modifier.padding(bottom = 104.dp, start = 20.dp, end = 20.dp)
+        ) {
+            val ev = toastEvent ?: return@AnimatedVisibility
+            val material = LocalNativeMaterial.current
+            val cardBg = if (material) androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerHighest else Color(data.optLong("cardColor", data.optLong("background", 0xff242424L)).toInt())
+            val cardInk = if (material) androidx.compose.material3.MaterialTheme.colorScheme.onSurface else Color(data.optLong("controlForeground", data.optLong("foreground", 0xffeeeeeeL)).toInt())
+            val pillBorder = if (cardInk.luminance() > .5f) Color.White.copy(alpha = .12f) else Color.Black.copy(alpha = .08f)
+            val pillShape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp)
+            val isWarn = ev.warning || ev.message.contains("失敗") || ev.message.contains("無法") || ev.message.contains("找不到") || ev.message.contains("逾時") || ev.message.contains("錯誤") || ev.message.contains("警告") || ev.message.contains("failed", true) || ev.message.contains("error", true)
+            val dotColor = if (isWarn) Color(0xFFF59E0B) else Color(0xFF22C55E)
+            Row(
+                Modifier.background(cardBg, pillShape)
+                    .border(1.dp, pillBorder, pillShape)
+                    .clickable { dismiss(ev.id) }
+                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp)
+            ) {
+                Box(Modifier.size(8.dp).background(dotColor, androidx.compose.foundation.shape.RoundedCornerShape(999.dp)))
+                androidx.compose.foundation.text.BasicText(
+                    ev.message,
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = nativeTextStyle(color = cardInk, fontSize = 13.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium),
+                    maxLines = 2
+                )
+            }
+        }
+    }
+}
+
 internal object NativeMenuFeedback {
     private val seen=linkedMapOf<String,Pair<Long,Long>>()
     fun take(epoch:String,statusId:Long,status:String,monitorId:Long,monitor:String,inline:Boolean):String {
@@ -75,6 +169,7 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action,privat
     private var state by mutableStateOf<JSONObject?>(null)
     private var contentSignature=""
     private var promptBackground by mutableStateOf<Prepared?>(null)
+    private var lastMenuBackground:Prepared?=null
     private var navigationGeneration by mutableIntStateOf(0)
     private var navMoving by mutableStateOf(false)
     private var menuHandoff by mutableStateOf(false)
@@ -124,7 +219,7 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action,privat
                     val inline=data.optInt("selected")==0 && !menu.optBoolean("themePage")
                     val message=NativeMenuFeedback.take(epoch,statusId,menu.optString("status"),
                         monitorId,NativeLanguage.text(activity,menu.optString("monitorStatus")),inline)
-                    if(message.isNotEmpty())android.widget.Toast.makeText(activity,message,android.widget.Toast.LENGTH_SHORT).show()
+                    if(message.isNotEmpty())NativeToastBus.show(activity,message)
                 }
             }
             LaunchedEffect(menuHandoff,data?.optString("epoch"),data?.optLong("handoffDeadline")) {
@@ -314,9 +409,13 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action,privat
                     val controlForeground=Color(data.optLong("controlForeground",data.optLong("foreground")).toInt())
                     NativeAppTheme(data) {
                     CompositionLocalProvider(LocalWallpaperVisible provides (customWallpaper!=null),LocalConsoleHoliday provides holiday,LocalHolidayChoice provides holidayChoice,LocalChooseHoliday provides chooseHoliday,LocalNativeBackdrop provides backdrop,LocalNativeUiScale provides data.optDouble("scale",1.0).toFloat().coerceIn(.7f,1.5f),com.kyant.backdrop.catalog.components.LocalGlassBackgroundKey provides ("${customWallpaper?.hashCode()}:${NativeUserWallpaper.transparency}:${NativeUserWallpaper.dim}:${data.optLong("foreground")}:${data.optString("theme")}:${data.optLong("background")}:${data.optDouble("scale")}"),com.kyant.backdrop.catalog.components.LocalGlassInitialLuminance provides initialLuminance,com.kyant.backdrop.catalog.components.LocalGlassDynamicBackground provides dynamicGlassBackground,GlassMaterial.LocalActive provides (resumed&&!moving),GlassMaterial.LocalReducedMotion provides data.optBoolean("reducedMotion"),GlassMaterial.LocalControls provides glassControls,GlassMaterial.LocalBlurEnabled provides data.optBoolean("glassBlur",true)) {
+                    // Keep navigation metadata paired with the displayed snapshot while
+                    // the controller hands off. An overlay must still veto a page pop.
+                    val navData=if(menuHandoff && !prompt && !data.has("overlay") &&
+                        data.optJSONObject("screen")?.has("dialog")!=true)base?.data ?: data else data
                     key(navigationGeneration){NativeNavHost(nativeDocumentRoute(baseData),base?:currentPrepared!!,data.optBoolean("reducedMotion"),
                         modifier=Modifier.fillMaxSize().then(if(android.os.Build.VERSION.SDK_INT>=30)Modifier.imePadding() else Modifier),
-                        onBack={dispatch.invoke("back",state?.optString("epoch").orEmpty())},root=data.optBoolean("navigationRoot"),previewBack=!prompt,boundaryBack=!prompt,backRoute=data.optString("backRoute").ifEmpty{if(data.optBoolean("returnToMenu"))restoredParent?.let{nativeDocumentRoute(it.data)}?:menuReturnRoute else ""},restoredParent=restoredParent,liveMenuInput=data.has("menu")&&!prompt&&!menuHandoff&&!readingBeforeHandoff&&!data.has("overlay"),onMotion={navMoving=it}) { prepared ->
+                        onBack={dispatch.invoke("back",state?.optString("epoch").orEmpty())},root=navData.optBoolean("navigationRoot"),previewBack=!prompt,boundaryBack=!prompt,backRoute=navData.optString("backRoute").ifEmpty{if(navData.optBoolean("returnToMenu"))restoredParent?.let{nativeDocumentRoute(it.data)}?:menuReturnRoute else ""},restoredParent=restoredParent,liveMenuInput=data.has("menu")&&!prompt&&!menuHandoff&&!readingBeforeHandoff&&!data.has("overlay"),onMotion={navMoving=it}) { prepared ->
                         val page=prepared.data
                         val interactive=LocalNativeNavigationActive.current&&!prompt&&!menuHandoff&&!readingBeforeHandoff&&!data.has("overlay")
                         val pageDispatch=if(interactive)dispatch else Action{_,_->}
@@ -368,7 +467,9 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action,privat
                         }
                     }}}
                     val overlay=if(prompt)data.optJSONObject("screen") else data.optJSONObject("overlay")
-                    overlay?.let{screen->key(data.getString("epoch"),screen.getString("key")){NativeDocument(screen,data,emptyList(),backdrop,resumed,dispatch){uiMoving=it}}}
+                    key(navigationGeneration) {
+                        NativePromptOverlay(overlay,data,backdrop,resumed,dispatch){uiMoving=it}
+                    }
                     val wantLoadingPill=(menuHandoff || readingBeforeHandoff || showReturnStatus) && (showReturnStatus || data.optBoolean("openingChoice"))
                     var showLoadingPill by remember { mutableStateOf(false) }
                     LaunchedEffect(wantLoadingPill) {
@@ -415,6 +516,11 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action,privat
                             }
                         }
                     }
+                    DisposableEffect(resumed) {
+                        NativeToastBus.attached = resumed
+                        onDispose { NativeToastBus.attached = false }
+                    }
+                    NativeToastHost(data, NativeToastBus.current, resumed && !showLoadingPill, NativeToastBus::dismiss)
                     }
                     }
                 }
@@ -422,7 +528,7 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action,privat
         }
     }
     val view=android.widget.FrameLayout(activity).apply{addView(composeView,android.widget.FrameLayout.LayoutParams(-1,-1))}
-    fun clear(){restoredParent=null;menuReturnRoute="";navigationGeneration++;navMoving=false;uiMoving=false;menuHandoff=false;handoffTerminal=null;state=null;currentPrepared=null;contentSignature="";promptBackground=null}
+    fun clear(){restoredParent=null;menuReturnRoute="";navigationGeneration++;navMoving=false;uiMoving=false;menuHandoff=false;handoffTerminal=null;state=null;currentPrepared=null;contentSignature="";promptBackground=null;lastMenuBackground=null}
     data class Prepared(val data:JSONObject,val signature:String,val logs:List<NativeLogChunk>,val sequence:Long)
     companion object {
         /** Called only on the bounded model worker. Invalid models are rejected before rendering. */
@@ -461,8 +567,7 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action,privat
                 }
                 screen.put("nodes",controls)
             }
-            cache.retain(logs.map{it.id}.toSet())
-            return Prepared(next,next.toString(),chunkNativeLogs(logs,(4*density).toInt()),sequence)
+            return Prepared(next,next.toString(),cache.finish(logs,(4*density).toInt()),sequence)
         }
     }
     private var currentPrepared by mutableStateOf<Prepared?>(null)
@@ -482,10 +587,16 @@ class NativeChrome(activity:ComponentActivity,private val dispatch:Action,privat
         menuHandoff=holdMenu
         handoffTerminal=if(holdMenu)prepared else null
         if(incoming.optBoolean("prompt")){
-            if(state?.optBoolean("prompt")!=true)promptBackground=currentPrepared
+            if(state?.optBoolean("prompt")!=true){
+                promptBackground=previous?.takeIf{it.canBackPrompt()}
+                    ?: parent?.takeIf{it.canBackPrompt()}
+                    ?: lastMenuBackground
+            }
         }else promptBackground=null
-        if(incoming.optJSONObject("menu")!=null)
+        if(incoming.optJSONObject("menu")!=null){
             menuReturnRoute=nativeDocumentRoute(incoming)
+            if(prepared.canBackPrompt())lastMenuBackground=prepared
+        }
         // Log rows are extracted before the JSON signature is computed. Compare
         // the cached immutable chunks too, or log-only updates are discarded.
         if(prepared.signature!=contentSignature||prepared.logs!=currentPrepared?.logs){

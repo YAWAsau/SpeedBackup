@@ -193,24 +193,23 @@ fn direct(root: &str, target: &str) -> i32 {
     rc
 }
 pub(crate) fn flush_archive() {
-    use crate::native_ui::env;
-    if env("_SPEEDBACKUP_UI_RELAY_READY") != "1" {
+    if crate::session_config::options().opt_speedbackup_ui_relay_ready() != "1" {
         return;
     }
-    let root = env("SPEEDBACKUP_RUN_TMPDIR");
+    let root = crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default();
     let Some(dir) = location(&root) else { return };
-    let Ok(pid @ 2..) = env("_SPEEDBACKUP_UI_RELAY_PID").parse::<i32>() else {
+    let Ok(pid @ 2..) = crate::session_config::options().opt_speedbackup_ui_relay_pid().parse::<i32>() else {
         return;
     };
     if let Err(code) = control(
         &dir,
         "flush",
         pid,
-        &env("_SPEEDBACKUP_UI_RELAY_START"),
-        &env("SPEED_DEBUG_RUN_DIR"),
+        crate::session_config::options().opt_speedbackup_ui_relay_start(),
+        &crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default(),
     ) {
         let _ =
-            crate::speedscan::session_log(&format!("TTY_RELAY_END op=flush pid={pid} rc={code}"));
+            crate::speedscan::session_log(crate::sblog::outcome(code == 0), &format!("TTY_RELAY_END op=flush pid={pid} rc={code}"));
     }
 }
 pub(super) fn run(args: &[String]) -> i32 {
@@ -248,16 +247,15 @@ fn receipt_rejects_stale_or_partial_status() {
 }
 
 fn relay(root: &str, terminal: &fs::File, required: bool) -> Option<PathBuf> {
-    use crate::native_ui::env;
-    if env("_SPEEDBACKUP_UI_RELAY_READY") != "1" {
+    if crate::session_config::options().opt_speedbackup_ui_relay_ready() != "1" {
         return None;
     }
     let dir = location(root)?;
-    let pid = env("_SPEEDBACKUP_UI_RELAY_PID")
+    let pid = crate::session_config::options().opt_speedbackup_ui_relay_pid().to_owned()
         .parse::<i32>()
         .ok()
         .filter(|p| *p > 1)?;
-    let stamp = env("_SPEEDBACKUP_UI_RELAY_START").parse::<u64>().ok()?;
+    let stamp = crate::session_config::options().opt_speedbackup_ui_relay_start().parse::<u64>().ok()?;
     let stats = fs::read_to_string(dir.join("stats")).ok()?;
     let state = status(&stats, pid, stamp)?;
     if !matches!(state, "paused" | "ready" | "breaker") || fifo_process_snapshot(pid)?.0 != stamp {
@@ -275,7 +273,7 @@ fn relay(root: &str, terminal: &fs::File, required: bool) -> Option<PathBuf> {
             action,
             pid,
             &stamp.to_string(),
-            &env("SPEED_DEBUG_RUN_DIR"),
+            &crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default(),
         )
         .ok()?;
     }
@@ -306,8 +304,8 @@ pub(crate) fn output(
     use crate::native_ui::env;
     use std::io::{IsTerminal, Write};
     use std::os::fd::AsRawFd;
-    let root = env("SPEEDBACKUP_RUN_TMPDIR");
-    let web = env("SPEEDBACKUP_WEB_PROGRESS_FIFO");
+    let root = crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default();
+    let web = crate::session_config::options().opt_speedbackup_web_progress_fifo().to_owned();
     let target = if progress && !web.is_empty() && !env("SPEEDBACKUP_CONSOLE_DIR").is_empty() {
         pipe(Path::new(&web))?
     } else {

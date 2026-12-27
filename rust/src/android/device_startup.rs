@@ -173,7 +173,10 @@ fn run(args: &[String]) -> Option<String> {
                 .1,
         )
         .map(str::to_owned),
-        ("xposed-scan", []) => xposed_scan::scan(),
+        ("xposed-scan", []) => {
+            crate::cpu_affinity::worker(crate::cpu_affinity::Job::Guard);
+            xposed_scan::scan()
+        }
         ("resolve" | "raw", []) => {
             use std::io::Read;
             let mut data = Vec::new();

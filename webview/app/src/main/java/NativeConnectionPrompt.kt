@@ -3,7 +3,7 @@ package io.github.yawasau.speedbackup.webview
 import org.json.JSONObject
 
 /** A discovery offer never starts a backup. Only the explicitly selected host gets credentials. */
-internal class NativeConnectionPrompt(private val session:NativeSession,private val eligible:()->Boolean,private val automatic:()->Boolean,private val reverify:()->Boolean,private val protocolFilter:()->String?={null}):AutoCloseable {
+internal class NativeConnectionPrompt(private val session:NativeSession,private val eligible:()->Boolean,private val automatic:()->Boolean,private val reverify:()->Boolean,private val identityChanged:()->Boolean,private val protocolFilter:()->String?={null}):AutoCloseable {
     private val c get()=session.controls
     private var scan:NativeDiscovery?=null
     private var offered=false
@@ -123,7 +123,8 @@ internal class NativeConnectionPrompt(private val session:NativeSession,private 
             selected=verified;saving=true;message="連線可用，正在儲存…";session.emit()
             val body=obj("reuseSaved" to reuseSaved,"confirmedFixed" to verified.confirmedFixed,"activateRemote" to (setupType!=null),"protocol" to NativeDiscovery.protocolKey(verified.type),"url" to verified.url,"identity" to verified.identity,"user" to enteredUser,"password" to enteredPassword,"revision" to revision).toString()
             Thread({
-                val ok=try{session.api.fork().use{it.post("discovery-save",body)};true}catch(_:Exception){false}
+                val reply=try{session.api.fork().use{it.post("discovery-save",body)}}catch(_:Exception){null}
+                val ok=reply!=null
                 session.execute{if(!closed){
                     session.diagnostic(if(ok)"discovery-save:ok" else "discovery-save:failed")
                     saving=false;if(ok){session.status=if(verified.confirmedFixed||verified.identity.isEmpty())"已儲存固定地址與帳密，保留原有追蹤偏好。" else "連線驗證成功，地址與帳密已儲存。";val done=afterSave;back(false);if(done!=null)done() else session.emit()}else{message="連線可用，但儲存失敗或設定已變更。請取消後從設定頁確認，未自動覆蓋。";session.emit()}}}
@@ -138,7 +139,7 @@ internal class NativeConnectionPrompt(private val session:NativeSession,private 
         val nodes=mutableListOf(c.node("connection:title","text",if(endpoint==null)discovery.dialogTitle else "${endpoint.type} 連線設定"))
         if(endpoint==null){
             if(discovery.running)nodes+=c.node("connection:scan","loading",discovery.message)
-            nodes+=c.node("connection:hint","text",if(setupType==null&&reverify())"請為目前帳號重新選擇並驗證設備。" else "選擇設備後會先核對已儲存的連線，驗證成功才儲存。")
+            nodes+=c.node("connection:hint","text",if(setupType==null&&identityChanged())"SMB 伺服器識別碼已變更，請確認是原設備後重新驗證。" else if(setupType==null&&reverify())"請為目前帳號重新選擇並驗證設備。" else "選擇設備後會先核對已儲存的連線，驗證成功才儲存。")
             val matches=discovery.matchedEndpoints()
             if(!discovery.running && matches.isEmpty()){
                 nodes+=c.node("connection:empty","text",if(discovery.failed)discovery.message else "沒有找到服務，請確認手機與伺服器連到同一個區域網路。")

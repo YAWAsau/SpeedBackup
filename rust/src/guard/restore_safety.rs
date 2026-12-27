@@ -219,7 +219,7 @@ fn manager_label(frame: &str, appid: u32) -> Option<String> {
 }
 
 fn active_manager_label(appid: u32) -> Option<String> {
-    let path = std::env::var("SB_ROOT_SOCKET").ok()?;
+    let path = crate::session_config::inputs().text_sb_root_socket().ok()?;
     let stream =
         crate::unixsock::connect_unix_socket_timeout(&path, Some(Duration::from_millis(150)))
             .ok()?;
@@ -697,7 +697,8 @@ pub fn lock_legacy_snapshot(args: &[String]) -> i32 {
 
 /// Stop only the lease snapshot selected by the user, never a replacement owner.
 pub fn lock_stop(args: &[String]) -> i32 {
-    lock_stop_impl(args, None)
+    let [path,owner]=args else{return 2;};
+    stop_lease(StopRequest{path,owner},None).err().unwrap_or(0)
 }
 fn wait_all(processes: &[StopProcess], timeout: std::time::Duration) -> io::Result<bool> {
     let start = Instant::now();
@@ -729,14 +730,12 @@ fn wait_all(processes: &[StopProcess], timeout: std::time::Duration) -> io::Resu
     }
 }
 
-fn lock_stop_impl(args: &[String], pinned_owner: Option<&StopProcess>) -> i32 {
-    if args.len() != 2 {
-        return 2;
-    }
+struct StopRequest<'a>{path:&'a String,owner:&'a String}
+fn stop_lease(request:StopRequest<'_>,pinned_owner:Option<&StopProcess>)->Result<(),i32>{
     let mut stage = "guard";
     let result = (|| -> io::Result<usize> {
-        let path = Path::new(&args[0]);
-        let legacy = args[1].strip_prefix("legacy:");
+        let path = Path::new(request.path);
+        let legacy = request.owner.strip_prefix("legacy:");
         let mut legacy_stamp = None;
         let legacy_token;
         let expected = if let Some(raw) = legacy {
@@ -755,7 +754,7 @@ fn lock_stop_impl(args: &[String], pinned_owner: Option<&StopProcess>) -> i32 {
             ));
             &legacy_token
         } else {
-            &args[1]
+            request.owner
         };
         let _guard = guard(path)?;
         stage = "lease_directory";
@@ -901,16 +900,15 @@ fn lock_stop_impl(args: &[String], pinned_owner: Option<&StopProcess>) -> i32 {
     match result {
         Ok(count) => {
             println!("LOCK_STOP_OK processes={count}");
-            0
+            Ok(())
         }
         Err(e) if e.raw_os_error() == Some(38) => {
             if stage == "freeze_owner"
                 && pinned_owner.is_none()
-                && args.len() == 2
-                && args[0] == speedbackup_native_rs::host_path!("/.backup_lock")
+                && request.path == speedbackup_native_rs::host_path!("/.backup_lock")
             {
-                let path = Path::new(&args[0]);
-                let expected = &args[1];
+                let path = Path::new(request.path);
+                let expected = request.owner;
                 let stopped = super::applist_web::stop_supervised(|parent| {
                     let _lease = guard(path)?;
                     let pid: u32 = expected
@@ -933,15 +931,15 @@ fn lock_stop_impl(args: &[String], pinned_owner: Option<&StopProcess>) -> i32 {
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
                 {
                     println!("LOCK_STOP_OK mode=owned-session");
-                    return 0;
+                    return Ok(());
                 }
             }
             eprintln!("LOCK_STOP_UNSUPPORTED reason=pidfd_unavailable owner_preserved=true");
-            3
+            Err(3)
         }
         Err(e) => {
             eprintln!("LOCK_STOP_REFUSED_OR_INCOMPLETE stage={stage} error={e}");
-            1
+            Err(1)
         }
     }
 }
@@ -1043,17 +1041,23 @@ pub(super) fn cancel_unreaped_session(
     }
     Ok(if done { 0 } else { 10 })
 }
+#[cfg(test)]
 pub fn cancel_owned(
     args: &[String],
     grace: std::time::Duration,
     interrupt: impl FnOnce(u32) -> io::Result<i32>,
 ) -> i32 {
+    let [path, expected] = args else {
+        eprintln!("LOCK_CANCEL_REFUSED_OR_INCOMPLETE {}", io::Error::from(io::ErrorKind::InvalidInput));
+        return 1;
+    };
+    cancel_session(Path::new(path), expected, grace, interrupt)
+}
+pub fn cancel_session(
+    path: &Path, expected: &str, grace: std::time::Duration,
+    interrupt: impl FnOnce(u32) -> io::Result<i32>,
+) -> i32 {
     let result = (|| -> io::Result<i32> {
-        if args.len() != 2 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let path = Path::new(&args[0]);
-        let expected = &args[1];
         let lease = guard(path)?;
         let meta = fs::symlink_metadata(path)?;
         if !meta.is_dir()
@@ -1068,7 +1072,7 @@ pub fn cancel_owned(
             .unwrap_or("")
             .parse()
             .map_err(|_| io::ErrorKind::InvalidData)?;
-        if pid <= 1 || identity(pid)? != *expected {
+        if pid <= 1 || identity(pid)? != expected {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         fn group(pid: u32) -> io::Result<u32> {
@@ -1222,10 +1226,13 @@ pub fn cancel_owned(
         if !processes[0].exited()? {
             // Revalidate the lease and rescan descendants, including helpers
             // created by cleanup or running in a different process group.
-            if lock_stop(args) != 0 {
+            let name = path.to_str().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
+            let owner = expected.to_owned();
+            let lease = || StopRequest { path: &name, owner: &owner };
+            if stop_lease(lease(), None).is_err() {
                 eprintln!("LOCK_CANCEL_ESCALATE_PINNED lease released or changed; rescan original pinned owner only");
                 if !processes[0].exited()? {
-                    let _ = lock_stop_impl(args, Some(&processes[0]));
+                    let _ = stop_lease(lease(), Some(&processes[0]));
                 }
             }
         }

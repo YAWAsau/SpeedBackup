@@ -222,9 +222,28 @@ fn guard_call(socket: &str, op: &str, args: &[String]) -> Result<Reply, i32> {
     })
 }
 
+// NativeFileClient gives a clear 600 s of work and 2 s for the reply.
+// A conditional clear can return live after the first mutation, settle
+// (2.2 s), stop and await exit (0.7 s), then run a second guarded clear.
+// Allow service setup and identity checks without replaying any mutation.
+fn clear_timeout(ns: &str, cmd: &str, args: &[String]) -> Duration {
+    let calls = match (ns, cmd, args) {
+        ("hiddenapi", "restoreInternalClearQuiet", [_, _, kind, _, flag])
+            if flag == "if-gone" => if kind == "user" { 2 } else { 1 },
+        ("hiddenapi", "restoreInternalClearQuiet" | "restoreInternalClear" |
+            "restoreInternalClearFrozen", [_, _, _, _]) => 1,
+        ("hiddenapi", "restoreInternalClearFrozen", a) if a.len() == 11 => 1,
+        _ => return Duration::from_secs(300),
+    };
+    Duration::from_secs(calls * 602 + 3 + 30)
+}
+
 impl Client<'_> {
     fn exchange(&self, header: &[u8], body: &[u8]) -> Result<Reply, i32> {
-        let timeout = Duration::from_secs(300);
+        self.exchange_with_timeout(header, body, Duration::from_secs(300))
+    }
+
+    fn exchange_with_timeout(&self, header: &[u8], body: &[u8], timeout: Duration) -> Result<Reply, i32> {
         let deadline = Instant::now() + timeout;
         let conn = connect_unix_socket_timeout(self.socket, Some(Duration::from_secs(6)))
             .trace("ipc.connect", "RootDaemon")
@@ -348,7 +367,7 @@ impl Client<'_> {
         if ns == "hiddenapi" && cmd.starts_with("cgroupFreeze") {
             return self.scope_args(cmd, args);
         }
-        self.exchange(&root_args_request(ns, cmd, args)?, &[])
+        self.exchange_with_timeout(&root_args_request(ns, cmd, args)?, &[], clear_timeout(ns, cmd, args))
     }
     pub(crate) fn file(
         &self,
@@ -363,12 +382,12 @@ impl Client<'_> {
 }
 
 pub(crate) fn current_user() -> String {
-    std::env::var("SB_ROOT_USER").unwrap_or_else(|_| "0".into())
+    crate::session_config::inputs().text_sb_root_user().unwrap_or_else(|_| "0".into())
 }
 
 pub(crate) fn power_key_hint(task: &str) -> bool {
     use std::os::fd::AsRawFd;
-    let Ok(socket) = std::env::var("SB_ROOT_SOCKET") else {
+    let Ok(socket) = crate::session_config::inputs().text_sb_root_socket() else {
         return false;
     };
     let Ok(header) = root_args_request(
@@ -393,7 +412,7 @@ fn power_hint_daemon_delivery() {
 }
 
 pub(crate) fn display_power(mode: &str) -> io::Result<u8> {
-    let Ok(socket) = std::env::var("SB_ROOT_SOCKET") else {
+    let Ok(socket) = crate::session_config::inputs().text_sb_root_socket() else {
         return Ok(125);
     };
     display_power_at(&socket, mode)
@@ -405,7 +424,7 @@ pub(crate) fn display_power_at(socket: &str, mode: &str) -> io::Result<u8> {
 
 // Only the watcher forwards input independently while a display reply is pending.
 pub(crate) fn display_toggle(mode: &str) -> io::Result<u8> {
-    let socket = std::env::var("SB_ROOT_SOCKET").map_err(io::Error::other)?;
+    let socket = crate::session_config::inputs().text_sb_root_socket().map_err(io::Error::other)?;
     display_exchange(&socket, mode, Duration::from_millis(3500))
 }
 
@@ -427,7 +446,7 @@ fn display_exchange(socket: &str, mode: &str, budget: Duration) -> io::Result<u8
 }
 
 pub(crate) fn hidden(command: &str, params: &[&str], out: &Path) -> io::Result<u8> {
-    let socket = std::env::var("SB_ROOT_SOCKET").map_err(io::Error::other)?;
+    let socket = crate::session_config::inputs().text_sb_root_socket().map_err(io::Error::other)?;
     let args: Vec<_> = params.iter().map(|v| v.to_string()).collect();
     let mut log = destination(out.to_str().ok_or(io::ErrorKind::InvalidData)?)?;
     let result = Client { socket: &socket }.args("hiddenapi", command, &args);
@@ -446,7 +465,7 @@ pub(crate) fn application(
     output: &str,
     extra: &str,
 ) -> io::Result<(u8, String)> {
-    let socket = std::env::var("SB_ROOT_SOCKET").map_err(io::Error::other)?;
+    let socket = crate::session_config::inputs().text_sb_root_socket().map_err(io::Error::other)?;
     let user = current_user();
     let extra = if matches!(command, "restoreAppStateBatch" | "verifyAppStateBatch") {
         for suffix in [".summary", ".summary.tmp", ".issues", ".ssaid"] {
@@ -839,6 +858,22 @@ pub(crate) fn start(args: &[String], configure: impl FnOnce(&mut Command)) -> Re
     let [socket, lock, pid_file, out, err, app, base, owner, session, pool] = args else {
         return Err(2);
     };
+    start_request(DaemonLaunch { socket, lock, pid_file, out, err, app, base, owner, session, pool }, configure)
+}
+pub(crate) struct DaemonLaunch<'a> {
+    pub(crate) socket: &'a str,
+    pub(crate) lock: &'a str,
+    pub(crate) pid_file: &'a str,
+    pub(crate) out: &'a str,
+    pub(crate) err: &'a str,
+    pub(crate) app: &'a str,
+    pub(crate) base: &'a str,
+    pub(crate) owner: &'a str,
+    pub(crate) session: &'a str,
+    pub(crate) pool: &'a str,
+}
+pub(crate) fn start_request(input: DaemonLaunch<'_>, configure: impl FnOnce(&mut Command)) -> Result<Startup, i32> {
+    let DaemonLaunch { socket, lock, pid_file, out, err, app, base, owner, session, pool } = input;
     if active(socket) {
         return Ok(Startup::Ready("probe-reuse"));
     }
@@ -902,13 +937,13 @@ pub(crate) fn start(args: &[String], configure: impl FnOnce(&mut Command)) -> Re
     let stdout = destination(out).map_err(|_| 1)?;
     let stderr = speedbackup_native_rs::open_diagnostic_log(err)
         .or_else(|error| {
-            eprintln!("ROOT_LOG_UNAVAILABLE error={error}");
+            log::warn!("ROOT_LOG_UNAVAILABLE error={error}");
             OpenOptions::new().write(true).open("/dev/null")
         })
         .map_err(|_| 1)?;
     let mut command = Command::new(app);
     command
-        .args([base.as_str(), CLASS, "daemonunix", socket, "1800", owner])
+        .args([base, CLASS, "daemonunix", socket, "1800", owner])
         .stdin(speedbackup_native_rs::daemon_owner_input(owner))
         .stdout(stdout)
         .stderr(stderr);
@@ -1015,11 +1050,7 @@ fn retire(socket: &str, file: &str, out: &str, owner: &str) -> Result<i32, i32> 
                 .any(|v| v.iter().zip(cmd).all(|(s, e)| *s == e.as_bytes()));
             if matched {
                 let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| 1)?;
-                if crate::eventwait::stream_wait::run(&[
-                    "terminate-job".into(),
-                    pid.to_string(),
-                    format!("{}:{start}", boot.trim()),
-                ]) != 0
+                if crate::eventwait::stream_wait::terminate(&pid.to_string(), &format!("{}:{start}", boot.trim())).err().unwrap_or(0) != 0
                 {
                     return Err(1);
                 }
@@ -1174,6 +1205,17 @@ mod tests {
         ] {
             assert!(parse(&mut s.as_bytes()).is_err())
         }
+    }
+    #[test]
+    fn conditional_clear_covers_two_workers_without_changing_unrelated_calls() {
+        let cmd = "restoreInternalClearQuiet";
+        let args = ["0", "com.example", "user", "/data/user/0/com.example", "if-gone"].map(String::from);
+        assert!(clear_timeout("hiddenapi", cmd, &args) >= Duration::from_millis(2 * 602000 + 2200 + 700));
+        assert!(clear_timeout("hiddenapi", cmd, &args[..4]) > Duration::from_secs(602));
+        assert_eq!(clear_timeout("other", cmd, &args), Duration::from_secs(300));
+        assert_eq!(clear_timeout("hiddenapi", "verifyPkgGone", &args), Duration::from_secs(300));
+        assert!(!replay_allowed(cmd, &args));
+        assert!(!replay_allowed("restoreInternalClearFrozen", &args[..4]));
     }
     #[test]
     fn no_replay_for_mutations() {

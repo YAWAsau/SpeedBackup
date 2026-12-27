@@ -154,11 +154,11 @@ fn report(args: &[String]) -> io::Result<i32> {
         } else if stage == "1" {
             return Ok(1);
         } else {
-            let bin = crate::native_ui::env("DEX_APP_PROCESS_BIN");
-            let base = crate::native_ui::env("DEX_APP_PROCESS_BASE");
+            let bin = crate::session_config::current().dex_app_process_bin.clone();
+            let base = crate::session_config::current().dex_app_process_base.clone();
             line = if !bin.is_empty()
                 && !base.is_empty()
-                && !crate::native_ui::env("CLASSPATH").is_empty()
+                && !crate::session_config::current().classpath.is_empty()
             {
                 head(
                     Path::new(&bin),
@@ -210,16 +210,9 @@ fn report(args: &[String]) -> io::Result<i32> {
     }
     out.flush()?;
     drop(out);
-    let mut pairs = Vec::new();
     let native = tools.join("speednative");
-    for name in crate::multicall::APPLETS {
-        pairs.push(name.to_owned());
-        pairs.push(native.to_string_lossy().into_owned());
-    }
-    let rc = run(&pairs);
-    if rc != 0 {
-        return Ok(rc);
-    }
+    let path = native.to_string_lossy();
+    inspect_tools(crate::multicall::APPLETS.iter().map(|name| Tool { name, path: &path }))?;
     let mut out = io::stdout().lock();
     writeln!(out, "[volume-watch] native eventwait")?;
     if dex.is_file() {
@@ -278,11 +271,17 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("tool-diagnostics: invalid applet/path pairs");
         return 2;
     }
+    match inspect_tools(args.chunks_exact(2).map(|p| Tool { name: &p[0], path: &p[1] })) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+struct Tool<'a> { name: &'a str, path: &'a str }
+fn inspect_tools<'a>(tools: impl Iterator<Item = Tool<'a>>) -> io::Result<()> {
     let own = fs::metadata("/proc/self/exe").ok().map(|m| identity(&m));
     let mut hashes: HashMap<String, String> = HashMap::new();
-    for pair in args.chunks(2) {
-        let name = &pair[0];
-        let path = &pair[1];
+    for Tool { name, path } in tools {
         println!("[{name}]");
         let opened = OpenOptions::new().read(true).custom_flags(2048).open(path);
         let same = opened
@@ -345,5 +344,12 @@ pub fn run(args: &[String]) -> i32 {
         }
         println!();
     }
-    0
+    Ok(())
+}
+
+#[test]
+fn diagnostic_pairs_reject_unknown_names() {
+    assert_eq!(run(&["bogus".into(), "/unused".into()]), 2);
+    assert_eq!(run(&["cgfreezer".into()]), 2);
+    assert_eq!(run(&[]), 0);
 }

@@ -50,13 +50,31 @@ fn timeout(name: &str, default: u32) -> Result<u32> {
     let n = config(name).parse::<u32>().unwrap_or(default);
     Ok(n.min(60_000))
 }
+#[derive(Clone, Copy)]
+pub(super) struct Scope<'a> {
+    pub mode: &'a str,
+    pub pkg: &'a str,
+    pub observer: &'a str,
+    pub cgroup: &'a str,
+    pub net: &'a str,
+    pub paused: &'a str,
+    pub batch: &'a str,
+    pub packages: &'a str,
+    pub marker: &'a str,
+}
+fn parse_scope(args: &[String]) -> Result<Scope<'_>> {
+    let [mode, pkg, observer, cgroup, net, paused, batch, packages, marker] = args else { return Err(invalid()) };
+    Ok(Scope { mode, pkg, observer, cgroup, net, paused, batch, packages, marker })
+}
+#[cfg(test)]
 fn request(user: &str, args: &[String]) -> Result<String> {
-    let [mode, pkg, observer, cgroup, net, paused, batch, packages, marker] = args else {
-        return Err(invalid());
-    };
+    encode(user, parse_scope(args)?)
+}
+fn encode(user: &str, scope: Scope<'_>) -> Result<String> {
+    let Scope { mode, pkg, observer, cgroup, net, paused, batch, packages, marker } = scope;
     integer(user)?;
     check(matches!(
-        mode.as_str(),
+        mode,
         "app" | "cgroup" | "net" | "observer" | "all"
     ))?;
     check(if mode == "all" {
@@ -116,7 +134,36 @@ fn release(args: &[String]) -> Result<i32> {
     let [dir, socket, user, pidfile, dex, start_lock, watchdog, params @ ..] = args else {
         return Err(invalid());
     };
-    let body = request(user, params)?;
+    release_guard(Release { dir, socket, user, pidfile, dex, start_lock, watchdog, scope: parse_scope(params)? })
+}
+pub(super) struct Release<'a> {
+    pub dir: &'a str,
+    pub socket: &'a str,
+    pub user: &'a str,
+    pub pidfile: &'a str,
+    pub dex: &'a str,
+    pub start_lock: &'a str,
+    pub watchdog: &'a str,
+    pub scope: Scope<'a>,
+}
+// The raw freezer reply contains sensitive fields. Publish only the validated
+// package and the outcome of the transaction, independent of reply redaction.
+pub(super) fn phase(level: log::Level, pkg: &str, phase: &'static str) {
+    if log::log_enabled!(level) {
+        if let Ok(stamp) = crate::speedscan::local_clock::stamp() {
+            if let Some((_, time)) = stamp.split_once(' ') {
+                log::log!(level, "[{time}] GUARD_PHASE package={pkg} phase={phase}");
+            }
+        }
+    }
+}
+
+pub(super) fn release_guard(req: Release<'_>) -> Result<i32> {
+    let Release { dir, socket, user, pidfile, dex, start_lock, watchdog, scope } = req;
+    let body = encode(user, scope)?;
+    if scope.cgroup != "0" && scope.pkg != "-" {
+        phase(log::Level::Info, scope.pkg, "releasing");
+    }
     let (code, raw) = match (root::Client { socket }).guard_release(dir, &body) {
         Ok(reply) => (
             reply.code,
@@ -159,19 +206,21 @@ fn release(args: &[String]) -> Result<i32> {
         }
         _ => return Err(invalid()),
     };
+    // All rows belong to the same reply. Sample the local clock once.
+    let stamp = crate::speedscan::local_clock::stamp().unwrap_or_default();
+    let time = stamp.split_once(' ').map_or("unknown", |(_, t)| t);
+    let mismatch = raw.lines().any(|s| s == "GUARD_RELEASE_WCHAN_MISMATCH_RETAINED");
+    let accepted = !mismatch && confirmed(code, &raw, user, scope.pkg);
     for line in raw.lines() {
-        eprintln!("GUARD_LIFECYCLE {line}");
+        log::log!(crate::sblog::outcome(accepted), "[{time}] GUARD_LIFECYCLE {line}");
     }
-    check(
-        !raw.lines()
-            .any(|s| s == "GUARD_RELEASE_WCHAN_MISMATCH_RETAINED"),
-    )?;
-    if confirmed(code, &raw, user, &params[1]) {
+    check(!mismatch)?;
+    if accepted {
         return Ok(0);
     }
     // Recovery may consume the remaining journal only on a definitive
     // negative acknowledgement for this exact user and scope.
-    if code == 1 && params[0] == "all" && rejected_all(&raw, user) {
+    if code == 1 && scope.mode == "all" && rejected_all(&raw, user) {
         return Ok(75);
     }
     Err(invalid())

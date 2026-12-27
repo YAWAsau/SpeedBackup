@@ -85,7 +85,7 @@ pub fn resolve(body: &str, cancel: Option<&CancelEvent>) -> io::Result<Value> {
                 problem = Some(retry_error);
             }
         }
-        let _ = crate::speedscan::session_log(&format!(
+        let _ = crate::speedscan::session_log(crate::sblog::optional(problem.is_none()), &format!(
             "DISCOVERY_ROUTE protocol={} result={} elapsedMs={} discovered={} routeDev={}{}",
             if protocol == "webdav" {
                 "webdav"

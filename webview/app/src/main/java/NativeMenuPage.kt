@@ -3,270 +3,25 @@ package io.github.yawasau.speedbackup.webview
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Deduplicates committed remote LAN IP changes across page switches, resume and stream reconnects. */
-internal object RemoteAddressChangeTracker {
-    private const val MAX_SEEN = 64
-    private val seen = LinkedHashSet<String>()
-
-    @Synchronized fun consume(health: JSONObject?): JSONObject? {
-        if (health == null || health.optString("status") != "ready") return null
-        val change = health.optJSONObject("addressChange") ?: return null
-        val id = change.optString("id").trim().takeIf { it.isNotEmpty() } ?: return null
-        val protocol = when (change.optString("protocol").trim().lowercase(java.util.Locale.ROOT)) {
-            "webdav" -> "WebDAV"
-            "smb" -> "SMB"
-            else -> return null
-        }
-        val oldIp = change.optString("oldIp").trim().takeIf { it.isNotEmpty() } ?: return null
-        val newIp = change.optString("newIp").trim().takeIf { it.isNotEmpty() } ?: return null
-        if (oldIp == newIp) return null
-        if (!seen.add(id)) return null
-        while (seen.size > MAX_SEEN) {
-            val iter = seen.iterator()
-            if (iter.hasNext()) { iter.next(); iter.remove() }
-        }
-        return obj("id" to id, "protocol" to protocol, "oldIp" to oldIp, "newIp" to newIp)
-    }
-}
-
-/**
- * End-exclusive record ranges. Records remain intact and in original order.
- * String.length is UTF-16 length, matching the native document validator.
- */
-internal fun nativeMenuLogChunks(texts:List<String>):List<IntRange> {
-    val chunks=ArrayList<IntRange>()
-    var start=0
-    while(start<texts.size){
-        var end=start
-        var characters=0L
-        while(end<texts.size&&end-start<16){
-            val length=texts[end].length.toLong()
-            // Always admit the first row, even when it exceeds the budget.
-            if(end>start&&characters+length>8192L)break
-            characters+=length
-            end++
-            if(characters>=8192L)break
-        }
-        chunks.add(start until end)
-        start=end
-    }
-    return chunks
-}
-
-internal fun nativeMenuGroupKey(item:JSONObject):String {
-    val label=item.optString("group")
-    if(label.isEmpty())return ""
-    return item.optString("groupId").takeIf{it.isNotEmpty()}?.let{"id:$it"}?:"label:$label"
-}
-internal fun nativeMenuBackChoice(item:JSONObject):Boolean = item.getString("id")=="0"&&
-    (if(item.has("role"))item.optString("role")=="back" else isBackLabel(item.getString("label")))
-internal fun nativeMenuRestoreGroup(choices:List<JSONObject>,saved:String):String? =
-    choices.firstOrNull{nativeMenuGroupKey(it)==saved||it.optString("group")==saved}?.let(::nativeMenuGroupKey)
-internal class NativeMenuOptionGroup(val key:String,val label:String,val rank:Int) {
-    val items=ArrayList<JSONObject>()
-}
-internal class NativeMenuOptionIndex(choices:List<JSONObject>,hidden:(JSONObject)->Boolean,legacyRank:(String)->Int) {
-    val options=ArrayList<JSONObject>()
-    val ungrouped=ArrayList<JSONObject>()
-    val byKey=LinkedHashMap<String,NativeMenuOptionGroup>()
-    val groups:List<NativeMenuOptionGroup>
-    init {
-        for(item in choices){
-            if(item.optBoolean("setting")||hidden(item))continue
-            options.add(item)
-            val key=nativeMenuGroupKey(item)
-            if(key.isEmpty()){ungrouped.add(item);continue}
-            byKey.getOrPut(key){
-                val label=item.optString("group")
-                NativeMenuOptionGroup(key,label,when(item.optString("groupId")){"backup"->0;"restore"->1;"network","tools"->2;else->legacyRank(label)})
-            }.items.add(item)
-        }
-        groups=byKey.values.sortedBy{it.rank}
-    }
-}
-// Choices are immutable for this page. Only local/remote mode changes visibility;
-// disabled state is evaluated from live health on every render, never cached here.
-internal class NativeMenuOptionCache(private val choices:List<JSONObject>,private val legacyRank:(String)->Int) {
-    private var localMode:Boolean?=null
-    private var index:NativeMenuOptionIndex?=null
-    fun get(local:Boolean,hidden:(JSONObject)->Boolean):NativeMenuOptionIndex {
-        if(index==null||localMode!=local){index=NativeMenuOptionIndex(choices,hidden,legacyRank);localMode=local}
-        return index!!
-    }
-}
-
-/**
- * Pure state machine for the menu backup-stats card.
- * Retains last good stats across same-target foreground re-verification and
- * transient offline states, while immediately clearing on target changes and
- * rejecting stale responses from superseded epochs or targets.
- */
-internal class NativeBackupStatsState {
-    companion object {
-        @Volatile private var lastGood:Triple<String,String,String>?=null
-    }
-    private val seeded=lastGood
-    private var verificationId=seeded?.third.orEmpty()
-    fun syncVerification(id:String):Boolean {
-        if(verificationId==id)return false
-        verificationId=id
-        clearAll()
-        return true
-    }
-    var stats:JSONObject?=seeded?.second?.let{runCatching{JSONObject(it)}.getOrNull()}
+// Display-only history. Never grants access or starts network work.
+internal class RemoteFailureHint {
+    private var protocol=""
+    private var target=""
+    private var revision=""
+    var reason=""
         private set
-    var statusNotice:JSONObject?=null
-        private set
-    var targetKey:String=if(stats!=null) seeded?.first.orEmpty() else ""
-        private set
-    var loading:Boolean=false
-        private set
-    var epoch:Long=0L
-        private set
-    var requestTargetKey:String=""
-        private set
-    var needsRefresh:Boolean=false
 
-    fun resolveTargetKey(health:JSONObject,localMode:Boolean):String {
-        val explicit=health.optString("targetKey")
-        if(explicit.isNotEmpty())return explicit
-        return if(localMode)"local" else "remote:${health.optString("protocol")}"
-    }
-
-    fun hasValidStatsFor(currentTargetKey:String):Boolean {
-        val s=stats?:return false
-        return s.optBoolean("ok") && targetKey.isNotEmpty() && targetKey==currentTargetKey
-    }
-
-    fun hasTerminalNoticeFor(currentTargetKey:String):Boolean {
-        return statusNotice!=null && targetKey.isNotEmpty() && targetKey==currentTargetKey
-    }
-
-    /** Clears stats and bumps epoch so any in-flight fetch is ignored. */
-    fun clearAll():Long {
-        stats=null
-        statusNotice=null
-        targetKey=""
-        loading=false
-        requestTargetKey=""
-        needsRefresh=false
-        return ++epoch
-    }
-
-    /** Cancels in-flight loading without discarding cached stats for the same target. */
-    fun cancelInFlight():Long {
-        loading=false
-        requestTargetKey=""
-        return ++epoch
-    }
-
-    /**
-     * Reconciles a health update against the cached target.
-     * Returns true if the backup target changed (old stats were cleared).
-     */
-    fun syncTarget(newTargetKey:String):Boolean {
-        val hadOtherTarget=(targetKey.isNotEmpty()&&targetKey!=newTargetKey)||
-            (requestTargetKey.isNotEmpty()&&requestTargetKey!=newTargetKey)
-        if(hadOtherTarget){
-            clearAll()
-            return true
+    fun update(nextProtocol:String,nextTarget:String,status:String,cause:String,nextRevision:String){
+        if(protocol!=nextProtocol || revision!=nextRevision || target!=nextTarget || nextTarget.isBlank() ||
+            status=="ready" || status=="local" || cause=="config_changed"){
+            reason=""
         }
-        return false
-    }
-
-    /** Begins a stats fetch for [currentTargetKey]; returns the assigned epoch. */
-    fun beginLoad(currentTargetKey:String):Long {
-        syncTarget(currentTargetKey)
-        val assigned=++epoch
-        loading=true
-        requestTargetKey=currentTargetKey
-        needsRefresh=false
-        return assigned
-    }
-
-    /**
-     * Applies a completed stats response only if it matches both [responseEpoch]
-     * and [currentTargetKey]. Accepts either ok=true stats or explicit terminal
-     * status notices (needsSelection / errorKind), while ignoring waitingHealth
-     * and late/mismatched responses.
-     */
-    fun finishLoad(responseEpoch:Long,reqTargetKey:String,parsed:JSONObject?,currentTargetKey:String):Boolean {
-        if(responseEpoch!=epoch)return false
-        loading=false
-        requestTargetKey=""
-        if(parsed==null)return false
-        if(reqTargetKey!=currentTargetKey)return false
-        val parsedTarget=parsed.optString("targetKey")
-        if(parsedTarget.isNotEmpty()&&parsedTarget!=currentTargetKey)return false
-        if(parsed.optBoolean("ok")){
-            stats=parsed
-            statusNotice=null
-            targetKey=currentTargetKey
-            lastGood=Triple(currentTargetKey,parsed.toString(),verificationId)
-            return true
+        protocol=nextProtocol
+        target=nextTarget
+        revision=nextRevision
+        if(status=="offline" && cause.isNotBlank() && cause!="cancelled" && cause!="monitor_stopped" && cause!="config_changed"){
+            reason=cause
         }
-        if(parsed.optBoolean("waitingHealth"))return false
-        val isTerminalNotice=parsed.optBoolean("needsSelection")||parsed.optString("errorKind").isNotEmpty()
-        if(!isTerminalNotice)return false
-        stats=null
-        statusNotice=parsed
-        targetKey=currentTargetKey
-        return true
-    }
-
-    /** Builds the rendered backupStats JSON object for the UI card. */
-    fun renderCard(health:JSONObject,localMode:Boolean,allowed:Boolean,refreshId:String,selectId:String=""):JSONObject {
-        val currentTarget=resolveTargetKey(health,localMode)
-        val hasCached=hasValidStatsFor(currentTarget)
-        val hasNotice=hasTerminalNoticeFor(currentTarget)
-        val base=when{
-            hasCached->JSONObject(stats!!.toString())
-            hasNotice->JSONObject(statusNotice!!.toString())
-            else->JSONObject()
-        }
-        // A single target label contains the on-disk directory name. Keep its spelling in either locale.
-        if(hasCached && base.optInt("setCount")<=1)base.put("literalLabel",true)
-        if(!hasCached && !hasNotice){
-            base.put("location",if(localMode)"local" else "remote")
-            val source=if(localMode)"本地備份" else when(health.optString("protocol")){
-                "webdav"->"WebDAV"; "smb"->"SMB"; else->"遠端備份"
-            }
-            base.put("label",source)
-        }
-        if(!allowed){
-            val hStatus=health.optString("status","offline")
-            val hReason=health.optString("reason")
-            if(hasCached){
-                // Preserve last good numbers & card height on same target.
-                base.put("ok",true)
-                base.put("loading",hStatus=="checking")
-                base.put("statsState",if(hStatus=="checking")"updating" else "stale")
-                base.put("refreshId","")
-            }else{
-                base.put("ok",false)
-                base.put("loading",false)
-                base.put("blockedHint",when{
-                    hStatus=="checking"->"等待遠端連線驗證完成…"
-                    hReason in setOf("no_lan","no_lan_cellular")->"未連接區域網路，暫停遠端統計"
-                    else->"遠端未連線，暫停目錄統計"
-                })
-                base.put("refreshId","")
-            }
-            base.put("selectId","")
-        }else if(hasNotice){
-            val needsSelection=base.optBoolean("needsSelection")
-            base.put("ok",false)
-            base.put("loading",loading)
-            base.put("statsState","fresh")
-            base.put("selectId",if(needsSelection)selectId else "")
-            base.put("refreshId",if(needsSelection&&selectId.isNotEmpty())"" else refreshId)
-        }else{
-            base.put("loading",loading)
-            base.put("statsState",if(loading&&hasCached)"updating" else "fresh")
-            base.put("refreshId",refreshId)
-            base.put("selectId","")
-        }
-        return base
     }
 }
 
@@ -276,7 +31,20 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
     private lateinit var menu:JSONObject
     override val awaitHostNavigationAfterFinish:Boolean
         get()=menu.optBoolean("managed")||menu.optBoolean("preparing")
+    private val otg=NativeOtg(session,::switchOtg)
+    private fun switchOtg(key:String){
+        if(session.finished||submissionBlocked||!visible)return
+        val result=session.api.post("otg",key)
+        clearBackupStats()
+        stopHealth()
+        session.finish(result)
+    }
     private var health=JSONObject()
+    private val failureHint=RemoteFailureHint()
+    private fun rememberFailure(){
+        failureHint.update(health.optString("protocol"),health.optString("targetKey"),
+            health.optString("status"),health.optString("reason"),health.optString("verificationId"))
+    }
     private var healthTransport:NativeApi?=null
     private var healthEpoch=0L
     private var healthConfirmedForOffer=false
@@ -285,14 +53,23 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         RemoteAddressChangeTracker.consume(update)?.let { addressChangeNotice=it }
     }
     private var retriedDiscovery=false
-    private fun needsDeviceVerification()=health.optString("status")=="offline"&&health.optBoolean("trackingActive")&&health.optString("reason")=="account_unverified"
+    private fun needsDeviceVerification()=health.optString("status")=="offline"&&health.optBoolean("trackingActive")&&health.optString("reason") in setOf("account_unverified","smb_identity_changed")
     private val connectionPrompt=NativeConnectionPrompt(session,
-        eligible={visible&&locationChoice==null&&panel==1&&legal.isEmpty()&&!wallpaper&&!session.finished&&menu.optBoolean("healthEnabled")&&!localMode()&&health.optString("protocol") in setOf("smb","webdav")&&health.optBoolean("lanAvailable")},
-        reverify={needsDeviceVerification()},
-        automatic={needsDeviceVerification()||health.optString("status")=="offline"&&health.optBoolean("autoDiscovery")&&healthConfirmedForOffer&&health.optString("reason") in setOf("account_missing","password_missing","discovery_unconfigured","discovery_failed","auth_failed","share_required")},
+        eligible={visible&&!otg.showing&&locationChoice==null&&panel==1&&legal.isEmpty()&&!wallpaper&&!session.finished&&menu.optBoolean("healthEnabled")&&!localMode()&&health.optString("protocol") in setOf("smb","webdav")&&health.optBoolean("lanAvailable")},
+        reverify={needsDeviceVerification()},identityChanged={health.optString("reason")=="smb_identity_changed"},
+        automatic={needsDeviceVerification()||health.optString("status")=="offline"&&health.optBoolean("autoDiscovery")&&healthConfirmedForOffer&&health.optString("reason") in setOf("account_missing","password_missing","discovery_unconfigured","discovery_failed","smb_identity_changed","auth_failed","share_required")},
         protocolFilter={NativeDiscovery.normalizeProtocol(health.optString("protocol"))})
     private fun localMode()=menu.optBoolean("healthLocal")||health.optString("protocol")=="local"
-    private fun hidden(item:JSONObject)= (localRestoreParent() && item.optString("groupId")=="tools" && !item.optBoolean("setting")) || menu.optBoolean("healthEnabled") && (if(localMode()) item.optString("remote") in setOf("only","setup") else item.optString("remote")=="local")
+    private fun isStatsChoice(item:JSONObject)=item.optString("label") in setOf("目前備份統計","目前备份统计","当前备份统计","Current backup stats")
+    // Stats lives on the Functions card. Its legacy Tools group is not the return page.
+    private fun resumeFromStats(item:JSONObject?)=menu.optBoolean("idleMain") && item!=null && isStatsChoice(item)
+    private fun statsEntry()=choices.firstOrNull{isStatsChoice(it) && !hidden(it)}
+    private fun isSpeedtestChoice(item:JSONObject)=item.optString("label") in setOf("速度測試","速度测试","Speed test")
+    private fun hidden(item:JSONObject)= (localRestoreParent() && item.optString("groupId")=="tools" && !item.optBoolean("setting")) ||
+        menu.optBoolean("healthEnabled") && (if(localMode()) item.optString("remote") in setOf("only","setup") else item.optString("remote")=="local")
+    // The card still dispatches this choice. Hide only its duplicate in Tools.
+    private fun hiddenInList(item:JSONObject)=hidden(item) ||
+        (menu.optBoolean("idleMain") && item.optString("groupId")=="tools" && (isStatsChoice(item) || (!localMode() && isSpeedtestChoice(item))))
     private fun blocked(item:JSONObject)=session.finished||(menu.optBoolean("healthEnabled")&&when(item.optString("remote")){
         "local"->!localMode()
         "connected"->localMode()||health.optString("status")!="ready"
@@ -304,27 +81,31 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
     private var locationError=""
     private var chooseProtocol=false
     private var destinationPicker:NativePickerController?=null
+    private var pickerContext=JSONObject()
     private var missingSource=""
     private var emptyRestore=false
     private fun canSwitchLocation()=menu.getJSONArray("info").length()>0 && (!menu.optBoolean("healthLocal") || localRestoreParent())
     private fun openLocation(){
         if(session.finished||submissionBlocked||!canSwitchLocation())return
+        otg.refresh()
+        if(session.finished)return
         connectionPrompt.pause()
         locationError=""
         chooseProtocol=false
         locationChoice=JSONObject(session.api.get("backup-location"))
         val choice=locationChoice!!
-        if(choice.optString("value")=="local" && choice.optString("destination").isNotBlank()){
+        if(!otg.selected && choice.optString("value")=="local" && choice.optString("destination").isNotBlank()){
             try { choice.put("sets",JSONObject(session.api.get("local-backup-sets"))) }
             catch(e:java.io.IOException){ locationError="無法讀取本地備份目錄："+e.localizedMessage.orEmpty() }
         }
         session.emit()
     }
-    private fun pickDestination(choice:JSONObject, actionId:String?=null, mode:String=choice.getString("value")){
+    private fun pickDestination(choice:JSONObject, actionId:String?=null, mode:String=choice.getString("value"),resume:JSONObject?=null){
+        pickerContext=obj("action" to actionId.orEmpty(),"mode" to mode,"revision" to choice.optString("revision"))
         locationChoice=choice
         val previous=choice.optString("destination")
         val field=obj("key" to "Output_path","value" to if(emptyRestore)"" else previous)
-        destinationPicker=NativePickerController(session,if(emptyRestore)"source:catalog" else "backup",field,if(emptyRestore)obj("path" to previous) else null){
+        destinationPicker=NativePickerController(session,if(emptyRestore)"source:catalog" else "backup",field,resume ?: if(emptyRestore)obj("path" to previous) else null){
             destinationPicker=null
             val selected=field.optString("value")
             if(selected.isEmpty()||(selected==previous&&!emptyRestore)){
@@ -344,9 +125,13 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             chooseProtocol=true;locationError="";session.emit();return
         }
         if(value=="local" && destination==null && choice.has("destination") && choice.optString("destination").isEmpty()){pickDestination(choice,mode=value);return}
-        if(!localRestoreParent() && destination==null && value==choice.optString("value")){locationChoice=null;session.emit();return}
+        if(!localRestoreParent() && destination==null && value==choice.optString("value")){
+            if(otg.selected)switchOtg("off") else {locationChoice=null;session.emit()}
+            return
+        }
         try{
             val request=obj("value" to value,"revision" to choice.getString("revision"))
+            if(otg.selected)request.put("leaveOtg",otg.activeKey)
             if(destination!=null)request.put("destination",destination)
             if(actionId!=null){
                 val action=choices.firstOrNull{it.optString("id")==actionId}
@@ -372,8 +157,14 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         val dialect=health.optString("smbDialect").takeIf{it in setOf("2.0.2","2.1","3.0","3.0.2","3.1.1")}.orEmpty()
         val protocol=when(health.optString("protocol")){"smb"->if(state=="ready"&&dialect.isNotEmpty())"SMB $dialect" else "SMB";"webdav"->"WebDAV";else->"遠端"}
         val uiLanguage=NativeLanguage.normalize(session.appearance.values["language"])
+        val fullWidth=NativeLanguage.fullWidth(uiLanguage)
         fun translated(text:String)=session.catalog.text(text,uiLanguage)
-        val reason=when(health.optString("reason")){
+        val retained=state=="checking" && failureHint.reason.isNotEmpty()
+        val code=if(retained)failureHint.reason else health.optString("reason")
+        val reason=when(code){
+            "wrong_lan"->"目前網路無法連到已設定的設備"
+            "connection_failed"->"無法連線至伺服器，請檢查位址與連接埠"
+            "smb_identity_changed"->"SMB 伺服器識別碼已變更，請確認是原設備後重新驗證。"
             "account_missing"->"未設定帳號，伺服器要求驗證"
             "password_missing"->"未設定密碼，伺服器要求驗證"
             "discovery_unconfigured"->"尚未設定連線設備，請選擇設備並設定帳密"
@@ -401,9 +192,14 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             "config_changed"->"設定已變更，等待重新驗證"
             else->"無法連線，請檢查位址、網路或日誌"
         }
+        val failure=when {
+            retained -> translated("上次失敗原因") + (if(fullWidth) "：" else ": ") + translated(reason)
+            state!="local" && health.optString("status")=="offline" && code.isNotBlank() && code!="cancelled" -> translated(reason)
+            else -> ""
+        }
         val label=when(state){"local"->if(menu.optBoolean("healthLocal"))"本地恢復" else "本地備份";"ready"->"$protocol 已連線";"discovering"->"$protocol：掃描中";"setup"->"已發現服務，請選擇設備以確認連線";"checking"->"$protocol：驗證連線中";else->if(needsDeviceVerification())translated(reason) else if(health.optBoolean("lanAvailable")&&connectionPrompt.error.isNotEmpty())connectionPrompt.error else if(health.optBoolean("lanAvailable")&&connectionPrompt.searched&&!connectionPrompt.found)"未發現 SMB／WebDAV 服務，請檢查網路或手動設定" else "$protocol 未連線：${translated(reason)}"}
-        val button=controls.node("health:refresh","button",label){kind,_,_->
-            if(kind=="long" || (kind=="click" && localMode()))openLocation()
+        val button=controls.node("health:refresh","button",if(otg.selected)"選擇備份位置" else label){kind,_,_->
+            if(kind=="long" || (kind=="click" && (otg.selected||localMode())))openLocation()
             else if(kind=="click"&&!localMode()){
                 if(panel==1&&health.optBoolean("lanAvailable")&&health.optString("protocol") in setOf("smb","webdav"))connectionPrompt.reopen()
                 else if(healthTransport==null)startHealth() else refreshHealth()
@@ -428,14 +224,15 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
                     "monitor_stopped" -> "狀態監測已中斷"
                     else -> "握手失敗"
                 }
-                if(uiLanguage=="en"||uiLanguage=="ru")"$component (${translated(cause)})" else "${component}（$cause）"
-            }.joinToString(if(uiLanguage=="en"||uiLanguage=="ru")", " else "、")
+                if(fullWidth)"${component}（${translated(cause)}）" else "$component (${translated(cause)})"
+            }.joinToString(if(fullWidth)"、" else ", ")
             val detail=when(daemon.optString("reason")){"process_exited"->"程序已結束";"timeout"->"握手逾時";"monitor_stopped"->"狀態監測已中斷";else->"握手失敗"}
             val label=when(status){"ready"->"$name 已連線";"idle"->"$name 尚未啟動";"checking"->"$name 驗證中";else->"$name 異常：${if(failedNames.isNotBlank())failedNames else translated(detail)}"}
             daemons.put(obj("state" to status,"title" to name,"caption" to when(status){"ready"->"已連線";"idle"->"尚未啟動";"checking"->"驗證中";else->"異常"},"label" to label))
         }
-        val caption=when(state){"local"->label;"ready"->"已連線";"checking"->"驗證中";"discovering"->"掃描中";"setup"->"待設定";else->"未連線"}
-        return button.put("title",if(state=="local")"備份與恢復位置" else protocol).put("caption",caption).put("daemons",daemons).put("state",state).put("protocol",health.optString("protocol")).put("rows",rows).put("detail",warning).put("translateDetail",true)
+        val caption=if(retained)translated("重試中") else when(state){"local"->label;"ready"->"已連線";"checking"->"驗證中";"discovering"->"掃描中";"setup"->"待設定";else->"未連線"}
+        if(otg.selected)return button.put("otg",true).put("title","OTG").put("caption",translated("已連線")).put("daemons",daemons).put("state","ready").put("protocol","local").put("rows",rows).put("detail","")
+        return button.put("failure",failure).put("title",if(state=="local")"備份與恢復位置" else protocol).put("caption",caption).put("daemons",daemons).put("state",state).put("protocol",health.optString("protocol")).put("rows",rows).put("detail",warning).put("translateDetail",true)
     }
     private var streamFailures=0
     private var healthRetry:java.util.concurrent.ScheduledFuture<*>?=null
@@ -453,6 +250,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         if(health.optString("status")!="local"){
             if(health.optString("status")!="offline"||health.optString("reason") !in setOf("no_lan","no_lan_cellular","timeout"))health.put("reason","monitor_stopped")
             health.put("status","offline")
+            rememberFailure()
         }
     }
 
@@ -478,6 +276,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
                 }
             }
             health=update
+            rememberFailure()
             trackAddressChange(health)
             val nextKey="${health.optString("protocol")}:${health.optString("status")}"
             val nextTarget=backupStatsState.resolveTargetKey(health,localMode())
@@ -495,8 +294,8 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             }else if((prevKey!=nextKey||targetChanged)&&health.optString("status") in setOf("ready","local")){
                 if(panel==1)loadBackupStats(true) else backupStatsState.needsRefresh=true
             }
-            if(health.optString("status")=="ready"||!health.optBoolean("lanAvailable")||healthConfirmedForOffer&&health.optString("reason") !in setOf("discovery_failed","cancelled","config_changed"))retriedDiscovery=false
-            if(!retriedDiscovery&&healthConfirmedForOffer&&health.optBoolean("trackingActive")&&health.optBoolean("lanAvailable")&&health.optString("reason")=="discovery_failed"){
+            if(health.optString("status")=="ready"||!health.optBoolean("lanAvailable")||healthConfirmedForOffer&&health.optString("reason") !in setOf("discovery_failed","smb_identity_changed","cancelled","config_changed"))retriedDiscovery=false
+            if(!retriedDiscovery&&healthConfirmedForOffer&&health.optBoolean("trackingActive")&&health.optBoolean("lanAvailable")&&health.optString("reason") in setOf("discovery_failed","smb_identity_changed")){
                 retriedDiscovery=true
                 refreshHealth()
             }else connectionPrompt.start()
@@ -565,7 +364,8 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
                     if(backupStatsTransport===api)backupStatsTransport=null
                     val latestTarget=backupStatsState.resolveTargetKey(health,localMode())
                     if(epoch==backupStatsState.epoch){
-                        val transient = parsed?.optString("errorKind")=="stats_failed" &&
+                        val transient = parsed!=null &&
+                            (parsed.optString("errorKind")=="stats_failed" || parsed.optBoolean("waitingHealth")) &&
                             !parsed.optBoolean("needsSelection") &&
                             parsed.optString("targetKey",currentTarget)==currentTarget
                         if(retry && transient && latestTarget==currentTarget && !localMode()){
@@ -598,6 +398,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             logTransport?.close();logTransport=null
             logWorker.shutdownNow()
         }
+        otg.listen(false)
         connectionPrompt.close();stopHealth();stopBackupStats()
     }
     private var choices=emptyList<JSONObject>()
@@ -607,6 +408,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
     private var group=""
     private var text=""
     private val picked=linkedSetOf<String>()
+    private var daemonHelp=false
     private var legal=""
     private var wallpaper=false
     private var theme=false
@@ -620,7 +422,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             val patch=request.optJSONObject("patch")
             if(request.has("language")){
                 val language=request.getString("language")
-                require(patch==null && language in setOf("auto","zh-Hant","zh-Hans","en","ru"))
+                require(patch==null && nativeLanguageOptions.any { it.first==language })
                 session.api.post("language",language)
                 session.appearance.values["language"]=language
                 reply.put("language",language)
@@ -675,13 +477,20 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
     private var logCategory="own"
     private var allLogFiles=emptyList<String>()
     private fun systemLog(name:String)=name.substringAfterLast("/").removePrefix("console-crash-").let{it.startsWith("logcat-")||it.startsWith("native-tombstone-")||it.startsWith("anr-")}
+    private fun logOptions(page: List<String>): List<Pair<String,String>> {
+        val common = page.reduceOrNull { prefix, path -> prefix.commonPrefixWith(path) }.orEmpty()
+        val cut = common.lastIndexOf('/') + 1
+        return page.map { path -> path to path.drop(cut).ifEmpty { path } }
+    }
     private fun selectLogFiles(){logFiles=allLogFiles.filter{systemLog(it)==(logCategory=="system")};logFilePage=0;if(logFile !in logFiles)logFile=logFiles.firstOrNull().orEmpty()}
     private var logSource=""
     private var logSources=emptyList<JSONObject>()
     private var logFile=""
     private var logFilePage=0
     private var logFileEmpty=false
+    private var logGraded=false
     private var logLevel="ALL"
+    private var logSearchQuery=""
     private var logRecords=emptyList<JSONObject>()
     private var logRecordChunks=emptyList<IntRange>()
     private var logEmpty=true
@@ -697,19 +506,25 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
     private var logGeneration=0L
     private var logLoading=false
     private var logError=""
-    private fun readLog(preferMain:Boolean=false){
+    private var pendingLogLevel:String?=null
+    private fun readLog(preferMain:Boolean=false, requestedLevel:String?=null){
         if(logClosed.get()||session.finished)return
         val generation=++logGeneration
-        logRecordChunks=emptyList()
+        // Keep the last complete view until the corresponding level and rows
+        // can be published together. Never show old rows under a new chip.
+        pendingLogLevel=requestedLevel
         // Snapshot every filter on the session executor. Never read mutable
         // page/session selection state from the worker.
         val source=logSource
         val category=logCategory
-        val level=logLevel
+        val level=requestedLevel ?: logLevel
         val requestedFile=logFile
         val oldFiles=logFiles
-        logLoading=true;logError=""
-        logRecords=emptyList();logEmpty=false;logFileEmpty=false;logLimited=false
+        if(requestedLevel==null){
+            logLoading=true;logError=""
+            logRecordChunks=emptyList()
+            logRecords=emptyList();logEmpty=false;logFileEmpty=false;logLimited=false
+        }
         synchronized(logIoLock){
             if(logClosed.get())return
             logTransport?.close()
@@ -735,9 +550,13 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
                         sources.forEach{it.getString("id")}
                         session.execute{
                             if(!logClosed.get()&&!session.finished&&generation==logGeneration&&
-                                source==logSource&&category==logCategory&&level==logLevel){
+                                source==logSource&&category==logCategory){
+                                pendingLogLevel=null
+                                logLevel=level
                                 logSources=sources;allLogFiles=files;logFiles=filtered;logFile=file
                                 if(oldFiles!=filtered)logFilePage=0
+                                logGraded = result?.optBoolean("graded") == true
+                                if (!logGraded && !systemLog(file)) logLevel="ALL"
                                 logRecords=records
                                 logRecordChunks=recordChunks
                                 logEmpty=result==null||records.isEmpty()
@@ -751,6 +570,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
                 }catch(_:Exception){
                     session.execute{
                         if(!logClosed.get()&&!session.finished&&generation==logGeneration){
+                            pendingLogLevel=null
                             logLoading=false;logEmpty=false
                             logError="日誌預覽載入失敗，可重新整理或匯出除錯包。"
                             // Do not overwrite export/share status or expose exception bodies.
@@ -764,7 +584,8 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             }
         }
     }
-    private fun pickOperationSource(id:String,kind:String,start:String="",targetKey:String=""){
+    private fun pickOperationSource(id:String,kind:String,start:String="",targetKey:String="",resume:JSONObject?=null){
+        pickerContext=obj("action" to id,"source" to kind,"target" to targetKey)
         missingSource=when(kind){
             "wifi"->"此目錄沒有 Wi-Fi 備份"
             "media"->"此目錄沒有自定義資料夾備份"
@@ -778,10 +599,11 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         }
         val field=obj("key" to "Output_path","value" to "")
         val initial=if(start.isEmpty())null else obj("path" to start)
-        destinationPicker=NativePickerController(session,"source:$kind",field,initial){
+        destinationPicker=NativePickerController(session,"source:$kind",field,resume ?: initial){
             val selected=field.getString("value")
             destinationPicker=null;missingSource=""
-            if(selected.isEmpty())session.emit() else submit("choose-source",id+"\n"+selected,targetKey)
+            val choice=choices.firstOrNull{it.optString("id")==id && it.optString("source")==kind}
+            if(selected.isEmpty() || choice==null || hidden(choice) || blocked(choice))session.emit() else submit("choose-source",id+"\n"+selected,targetKey)
         }
         destinationPicker!!.loadInitial()
     }
@@ -824,8 +646,13 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
     }
     override fun load(){
         menu=JSONObject(session.api.get("menu"))
+        otg.load(menu)
+        infoRows=null
         health=menu.optJSONObject("health")?:JSONObject()
+        rememberFailure()
         backupStatsState.syncVerification(if(localMode()) "" else health.optString("verificationId"))
+        // A completed backup can modify the same target without a key change.
+        if(menu.optBoolean("idleMain") && localMode())backupStatsState.needsRefresh=true
         trackAddressChange(health)
         require(menu.getJSONArray("info").length()<=256)
         choices=menu.getJSONArray("choices").modelObjects()
@@ -845,7 +672,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         optionCache=NativeMenuOptionCache(choices,session.catalog::groupOrder)
         val resume=choices.find{it.getString("id")==menu.optString("resume")}
         panel=if(menu.optString("page")=="settings"||resume?.optBoolean("setting")==true)2 else if(menu.optString("page")=="home")0 else 1
-        group=if(panel==2)"" else resume?.let(::nativeMenuGroupKey)?:""
+        group=if(panel==2 || resumeFromStats(resume))"" else resume?.let(::nativeMenuGroupKey)?:""
         val saved=session.readState()
         panel=saved.optInt("panel",panel).coerceIn(0,2)
         // Missing/non-string state must not erase the shell's resume category.
@@ -853,9 +680,16 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             // Migrate old label-based state once; new state survives translation changes.
             nativeMenuRestoreGroup(choices,savedGroup)?.let{group=it}
         }
+        // The preview and the live settings tab must have the same document key.
+        // A newly opened controller no longer has the old menu's persisted state.
+        if(panel==2 && group.isEmpty() && !saved.has("group") && menu.optBoolean("idleMain")){
+            val fromEditor=session.settingsReturnGroup
+            if(fromEditor.isNotEmpty())group=choices.firstOrNull{nativeMenuGroupKey(it)==fromEditor}
+                ?.let(::nativeMenuGroupKey).orEmpty()
+        }
         theme=saved.optBoolean("theme")&&panel==2
         wallpaper=saved.optBoolean("wallpaper")&&panel==2
-        legal=saved.optString("legal").takeIf{panel==2&&it in setOf("about","licenses","thanks","daemons","event-drivers")}.orEmpty()
+        legal=saved.optString("legal").takeIf{panel==2&&it in setOf("about","licenses","thanks","daemons","event-drivers","components")}.orEmpty()
         // These controller menus have exactly two flat choices, even if an
         // older saved document supplied a group or a settings subpage.
         if(menu.optString("navBranch") in setOf("diagnostics","manage")){
@@ -871,6 +705,9 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         scheduleChoiceId=choices.firstOrNull{isScheduleLabel(it.getString("label"))}?.getString("id").orEmpty()
         if(returningFromSchedulePick){panel=1;group=""}
         scheduleOpen=(saved.optBoolean("schedule")||returningFromSchedulePick)&&panel==1&&scheduleChoiceId.isNotEmpty()&&menu.optBoolean("idleMain")
+        if(scheduleOpen && !returningFromSchedulePick){
+            scheduleHistory=saved.optString("history").takeIf{it=="list" || it.matches(Regex("[0-9]{13}-[a-fA-F0-9-]{36}"))}.orEmpty()
+        }
         if(scheduleOpen && scheduleEditId.isNotEmpty()){
             try{scheduleData=JSONObject(session.api.post("schedule-pick",scheduleEditId));scheduleRev++}
             catch(e:Exception){scheduleError=e.message.orEmpty()}
@@ -879,10 +716,34 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         text=saved.optString("text").take(2048)
         picked.addAll((saved.optJSONArray("picked")?:JSONArray()).strings().filter{id->id!="0"&&choices.any{it.getString("id")==id}})
         if(menu.optBoolean("confirm")&&picked.size>1)picked.clear()
-        if(menu.optBoolean("restorePicker") && localMode()){
+        val context=saved.optJSONObject("pickerContext")
+        val draft=saved.optJSONObject("picker")
+        if(menu.optBoolean("restorePicker") && otg.selected){
+            session.status="此目錄尚無備份"
+        }else if(menu.optBoolean("restorePicker") && localMode()){
             choices.firstOrNull{it.optString("remote")=="local"}?.let{item->
                 panel=1;group="";emptyRestore=true
-                pickDestination(JSONObject(session.api.get("backup-location")),item.getString("id"))
+                val choice=JSONObject(session.api.get("backup-location"))
+                pickDestination(choice,item.getString("id"),resume=draft?.takeIf{
+                    it.optString("mode")=="source:catalog" && context?.optString("revision")==choice.optString("revision")
+                })
+            }
+        }
+        else if(!otg.selected && context!=null && draft!=null && !scheduleOpen && !submissionBlocked){
+            val id=context.optString("action")
+            val source=context.optString("source")
+            val item=choices.firstOrNull{it.optString("id")==id && !hidden(it) && !blocked(it)}
+            // Rebuild only the chooser. Never replay submission or a pending confirmation.
+            if(source.isNotEmpty() && item!=null && item.optString("source")==source &&
+                draft.optString("mode")=="source:$source" && localMode()){
+                pickOperationSource(id,source,targetKey=context.optString("target"),resume=draft)
+            }else if(source.isEmpty() && draft.optString("mode")=="backup" && (id.isEmpty() || item!=null)){
+                val choice=try{JSONObject(session.api.get("backup-location"))}catch(_:java.io.IOException){null}
+                val mode=context.optString("mode")
+                if(choice!=null && mode in setOf("local","remote") && choice.has("revision") &&
+                    choice.optString("revision")==context.optString("revision") && choice.optString("destination")==draft.optString("base")){
+                    pickDestination(choice,id.takeIf{it.isNotEmpty()},mode,draft)
+                }
             }
         }
         // start() emits the first loading model before worker results can apply.
@@ -896,7 +757,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         val item=choices.find { it.optString("id")==id }
         val backup=item?.optString("remote")=="backup" && item.optString("groupId")=="backup"
         val download=!localMode() && item?.optString("iconKey")=="download-restore"
-        if(!menu.optBoolean("healthLocal") && (backup || download)){
+        if(!otg.selected&&!menu.optBoolean("healthLocal") && (backup || download)){
             val choice=JSONObject(session.api.get("backup-location"))
             val needsDirectory=localMode() || download || choice.optBoolean("keepLocal")
             if(needsDirectory && choice.has("destination") && choice.optString("destination").isEmpty()){
@@ -918,7 +779,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
     private fun returnButton()=controls.button("menu:return",if(group.isNotEmpty())"返回功能分類" else choices.find{it.getString("id")=="0"}?.getString("label")?:"取消"){back()}.put("backNavigation",true)
     private fun optionNodes(displayGroup:String=group,controls:NativeControls=this.controls):List<JSONObject>{
         if(menu.optBoolean("preparing"))return listOf(controls.node("preparing","loading","正在同步最新清單，保留既有勾選與註釋。").put("indicator","orbit"))
-        val index=optionCache.get(localMode(),::hidden)
+        val index=optionCache.get(localMode(),::hiddenInList)
         val options=index.options
         val groups=index.groups
         val localRestore=if(localMode() && !menu.optBoolean("healthLocal"))
@@ -933,8 +794,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
                 if(isSchedule){
                     scheduleChoiceId=id
                     val s=menu.optJSONObject("schedule")?:scheduleData.takeIf{it.length()>0}
-                    val displayLabel=when(NativeLanguage.get()){"zh-Hans"->"定时备份";"en"->"Scheduled backup";"ru"->"Автобэкап";else->"排程備份"}
-                    return controls.button("choice:$id",displayLabel,blocked(item)){
+                    return controls.button("choice:$id","排程備份",blocked(item)){
                         scheduleForm=null;scheduleEditId="";scheduleOpen=true;scheduleError="";scheduleStatus="";refreshSchedule();session.emit()
                     }.put("navigation",true).put("iconKey","schedule").put("subtitle",scheduleSummaryText(s))
                 }
@@ -967,7 +827,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         }
         if(menu.optBoolean("input"))return listOf(controls.input("menu:input",menu.getString("title"),text){text=it},controls.button("menu:submit","確認",session.finished){require(text.length<=2048&&!text.any{it<' '});submit("input",text)}.put("primary",true))
         val nodes=mutableListOf<JSONObject>()
-        if(displayGroup.isNotEmpty()&&menu.getJSONArray("info").length()==0)nodes+=controls.node("group:heading","heading",index.byKey.getValue(displayGroup).label)
+        if(displayGroup.isNotEmpty()&&menu.getJSONArray("info").length()==0)nodes+=controls.node("group:heading","heading",index.byKey.getValue(displayGroup).label).put("settingCategory",true)
         val selectable=menu.optBoolean("multi")||menu.optBoolean("confirm")
         val duplicateResult=menu.getJSONArray("info").length()==0&&!selectable&&options.size==2&&options[0].getString("label")==options[1].getString("label")
         if(!duplicateResult)for(item in if(displayGroup.isEmpty())options else index.byKey.getValue(displayGroup).items){
@@ -983,139 +843,24 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         if(selectable)nodes+=controls.button("menu:submit","確認所選項目",session.finished){if(picked.isEmpty()){session.status="請先點選項目，再確認。";session.emit()}else choose(picked.joinToString(" "))}.put("primary",true)
         return nodes
     }
-    private fun appearanceNodes():List<JSONObject>{
-        val logChoices=choices.filter{it.optBoolean("setting")&&it.optString("iconKey").ifEmpty{session.catalog.settingIconKey(it.getString("label"))}=="logs"}
-        val nodes=choices.filter{it.optBoolean("setting")&&it !in logChoices}.map{item->controls.button("choice:${item.getString("id")}",item.getString("label"),blocked(item)){choose(item.getString("id"))}.put("navigation",true).put("iconKey",item.optString("iconKey"))}.toMutableList()
-        fun setting(key:String,label:String,options:List<Pair<String,String>>){nodes+=controls.select("appearance:$key",label,session.appearance.values[key]?:"",options){value->
-            if(session.status.isNotEmpty()){session.status="";session.emit()}
-            try {session.api.post(key,if(key=="appearance")value+"\tfull" else value);session.appearance.values[key]=value;session.status=""}
-            catch(e:Exception){session.status="儲存失敗：${e.message}"}
-            session.emit()
-        }.put("iconKey",if(key=="miuix-monet")"monet" else key)}
-        nodes+=controls.button("wallpaper:settings","壁紙"){wallpaper=true;session.emit()}.put("navigation",true).put("iconKey","wallpaper")
-        setting("style","介面風格",listOf("miuix" to "Miuix","material" to "Material"))
-        setting("language","介面語言",listOf("auto" to "跟隨系統","zh-Hant" to "繁體中文","zh-Hans" to "简体中文","en" to "English","ru" to "Русский"))
-        setting("appearance","外觀",listOf("system" to "跟隨系統","light" to "淺色","dark" to "深色","space" to "星空","night" to "夜空","crimson" to "Crimson ASCII Eye"))
-        if(session.appearance.values["style"]=="material") {
-            setting("material-palette","調色盤風格",NativeMaterialColors.styles.map{it to it})
-            val palette=session.appearance.values["material-palette"]?:"TonalSpot"
-            val specs=NativeMaterialColors.specs(palette)
-            val effective=NativeMaterialColors.effectiveSpec(palette,session.appearance.values["material-spec"]?:"SPEC_2025")
-            nodes+=controls.select("appearance:material-spec","色彩規格",effective,specs.map{it to it.removePrefix("SPEC_")}){value->
-                if(session.status.isNotEmpty()){session.status="";session.emit()}
-                try{session.api.post("material-spec",value);session.appearance.values["material-spec"]=value;session.status=""}
-                catch(e:Exception){session.status="儲存失敗：${e.message}"}
-                session.emit()
-            }.put("iconKey","material-spec")
+    private fun appearanceNodes()=nativeAppearanceNodes(
+        session,choices,menu.optBoolean("idleMain"),theme,::blocked,{choose(it)}
+    ){destination->
+        when(destination){
+            AppearanceDestination.WALLPAPER->wallpaper=true
+            AppearanceDestination.ABOUT->legal="about"
+            AppearanceDestination.ONBOARDING->onboardingOpen=true
+            AppearanceDestination.THEME->{theme=true;panel=2}
         }
-        setting("scale","顯示大小",listOf(80,90,100,110,120,130).map{it.toString() to "$it%"})
-        setting("font-adaptive","字體自適應",listOf("on" to "開啟","off" to "關閉"))
-        nodes+=controls.select("foreground-keep-screen-on","前景不息屏",if(session.foregroundKeepScreenOnEnabled())"on" else "off",listOf("on" to "開啟","off" to "關閉")){
-            session.setForegroundKeepScreenOn(it=="on")
-        }.put("iconKey","setDisplayPowerMode").put("description","備份或恢復執行時，若 SpeedBackup 在前景，防止螢幕自動關閉。可與亮屏偽裝同時開啟。")
-        nodes+=controls.select("process-monitor","懸浮監控",if(session.processMonitorEnabled())"on" else "off",listOf("on" to "開啟","off" to "關閉")){
-            session.setProcessMonitor(it=="on")
-        }.put("iconKey","processor")
-        nodes+=controls.select("task-overlay","任務懸浮藥丸",if(session.taskOverlayEnabled())"on" else "off",listOf("on" to "開啟","off" to "關閉")){
-            session.setTaskOverlay(it=="on")
-        }.put("iconKey","task-overlay").put("description","備份或恢復切到背景時，以靈動藥丸懸浮顯示即時進度與速率。")
-        if(session.liveUpdatesSupported()){
-            nodes+=controls.select("live-updates","系統即時進度 (Live Updates)",if(session.liveUpdatesEnabled())"on" else "off",listOf("on" to "開啟","off" to "關閉")){
-                session.setLiveUpdates(it=="on")
-            }.put("iconKey","live-updates").put("description","Android 16+ 原生狀態列與鎖屏即時進度膠囊，無需懸浮窗權限。")
-        }
-        nodes+=controls.node("monitor-transparency","range","懸浮監控卡片背景透明度"){kind,value,_->
-            if(kind=="value")session.setProcessMonitorTransparency(value.toInt())
-        }.put("iconKey","monitor-transparency").put("key","monitor-transparency")
-            .put("value",session.processMonitorTransparency().toString())
-            .put("min",0).put("max",100).put("step",1)
-            .put("description","僅調整懸浮監控卡片背景：0% 不透明，100% 透明；文字保持清晰。關閉監控時也可儲存。")
-        for((key,label) in listOf("glass-blur" to "高斯模糊","monet" to "莫奈動態配色","glass-adaptive" to "自適應玻璃亮度","glass-content" to "玻璃透視內容")) {
-            if(key!="monet"||session.appearance.values["style"]=="material"||(session.appearance.values["appearance"]!="night"&&session.appearance.values["appearance"]!="space"&&session.appearance.values["appearance"]!="crimson")) {
-                val preferenceKey=if(key=="monet"&&session.appearance.values["style"]!="material")"miuix-monet" else key
-                setting(preferenceKey,label,listOf("on" to "開啟","off" to "關閉"))
-            }
-        }
-        for((key,label) in listOf("glass-blur-strength" to "模糊程度","glass-transparency" to "透明度","glass-refraction" to "折射強度"))nodes+=controls.node("appearance:$key","range",label){kind,value,_->
-            if(kind=="value"&&(key!="glass-blur-strength"||session.appearance.values["glass-blur"]!="off")){require(value.toInt() in 0..100);session.api.post(key,if(key=="appearance")value+"\tfull" else value);session.appearance.values[key]=value;session.emit()}
-        }.put("iconKey",key).put("disabled",key=="glass-blur-strength"&&session.appearance.values["glass-blur"]=="off").put("key",key).put("value",session.appearance.values[key]).put("min",0).put("max",100).put("step",1)
-        nodes+=controls.button("appearance:reset","恢復玻璃預設"){
-            val changes=mapOf("glass-blur" to "on","glass-blur-strength" to "100","glass-light" to "100","glass-transparency" to "100","glass-refraction" to "100","glass-adaptive" to "off","glass-content" to "off")
-            session.api.post("preferences",JSONObject(changes).toString())
-            session.appearance.values.putAll(changes)
-            session.emit()
-        }.put("navigation",true).put("iconKey","reset")
-        nodes+=controls.button("about","關於"){legal="about";session.emit()}.put("navigation",true).put("iconKey","about")
-        if(menu.optBoolean("idleMain")){
-            nodes+=controls.button("onboarding:open","新手引導"){onboardingOpen=true;session.emit()}.put("navigation",true).put("iconKey","onboarding").put("description","檢視備份位置、偽裝息屏電源鍵切換與預設建議。")
-        }
-        if(menu.optBoolean("idleMain")){
-            nodes+=controls.select("settings:transfer","匯出／匯入設定","export",listOf("export" to "匯出 JSON 設定","import" to "匯入設定（支援 JSON／舊版 conf）")){action->
-                if(action=="export")session.exportSettings() else session.importSettings()
-            }.put("value","").put("iconKey","log-export")
-        }
-        nodes+=logChoices.map{item->controls.button("choice:${item.getString("id")}",item.getString("label"),blocked(item)){choose(item.getString("id"))}.put("navigation",true).put("iconKey",item.optString("iconKey"))}
-        val descriptions=mapOf(
-            "style" to "選擇 Miuix 或 Material 介面風格。",
-            "glass-content" to "讓內容延伸至底部導覽列背後；關閉可減少文字與玻璃重疊。",
-            "backup-settings" to "調整備份範圍、恢復方式、儲存位置與遠端連線。",
-            "restore-settings" to "調整備份範圍、恢復方式、儲存位置與遠端連線。",
-            "logs" to "查看日誌等級，匯出完整工作階段的除錯包。",
-            "log-export" to "匯出目前 JSON 設定，或從檔案管理器匯入 JSON／舊版 .conf 並自動轉換。",
-            "wallpaper" to "選擇程式背景，調整透明度、模糊與壓暗。",
-            "language" to "切換繁體中文、簡體中文或英文（預設跟隨系統語言），儲存後立即更新介面。",
-            "appearance" to "選擇淺色、深色、跟隨系統或動態背景。",
-            "scale" to "調整文字與介面控制項的顯示比例。",
-            "font-adaptive" to "依壁紙明暗調整壁紙上的文字；卡片、彈窗與按鈕維持所選外觀的字色。",
-            "glass-blur" to "讓介面卡片與玻璃元件後方的背景柔化。",
-            "monet" to "使用系統壁紙衍生的主題配色。",
-            "glass-adaptive" to "依背景亮度調整玻璃顏色與文字對比。",
-            "glass-blur-strength" to "調整背景柔化強度，需先開啟高斯模糊。",
-            "glass-light" to "調整背景光線穿透玻璃的程度。",
-            "glass-transparency" to "調整玻璃元件的透明程度。",
-            "glass-refraction" to "調整液態玻璃對背景的折射效果。",
-            "reset" to "將模糊、透明與折射還原為預設值。",
-            "about" to "查看鳴謝、開源許可與專案資訊。")
-        for(node in nodes){
-            val key=node.optString("iconKey").ifEmpty{session.catalog.settingIconKey(node.getString("label"))}
-            if(!node.has("description"))descriptions[key]?.let{node.put("description",it)}
-            if(key.isNotEmpty())node.put("iconKey",key)
-        }
-        fun category(node:JSONObject):String {
-            val key=node.optString("iconKey")
-            return when {
-                key=="style"->"style"
-                key=="language"->"language"
-                node.optString("id")==controls.id("foreground-keep-screen-on")->"screen"
-                key=="processor" || node.optString("id")==controls.id("task-overlay") || node.optString("id")==controls.id("live-updates") -> "monitor"
-                key in setOf("about","onboarding","logs")->"about"
-                key=="log-export"->"backup"
-                node.optString("id") in choices.filter{it.optBoolean("setting")}.map{controls.id("choice:${it.getString("id")}")}->"backup"
-                else->"theme"
-            }
-        }
-        val selected=nodes.filter{(category(it)=="theme")==theme}.toMutableList()
-        if(!theme){
-            val entry=controls.button("theme:open","主題"){theme=true;panel=2;session.emit()}
-                .put("navigation",true).put("iconKey","appearance").put("cardGroup","style")
-                .put("description","調整外觀、配色與液態玻璃效果。")
-            val index=selected.indexOfFirst{it.optString("iconKey")=="style"}
-            selected.add(if(index<0)0 else index+1,entry)
-        }
-        for(node in selected)if(!node.has("cardGroup")){
-            val category=category(node)
-            val key=node.optString("iconKey")
-            node.put("cardGroup",if(category!="theme")category else when {
-                key=="wallpaper"->"wallpaper"
-                key.startsWith("glass")||key=="reset"->"glass"
-                key in setOf("scale","font-adaptive")->"scale"
-                else->"colors"
-            })
-        }
-        return selected
+        session.emit()
     }
-    private fun info():JSONArray {
-        val hardware=setOf("brand","model","processor","memory","storage","system","android")
+
+    // menu.info is fixed for one menu response. Control handlers and health
+    // are intentionally rebuilt every frame. The published model is detached.
+    private var infoRows:JSONArray?=null
+    private fun info():JSONArray=infoRows?:buildInfo().also{infoRows=it}
+    private fun buildInfo():JSONArray {
+        val hardware=setOf("brand","model","processor","cpu-affinity","memory","storage","system","android")
         val versions=setOf("script-version","manager","busybox-version","busybox-path","script-path","author","support")
         val rows=menu.getJSONArray("info").modelObjects()
         fun identity(row:JSONObject):String {
@@ -1136,6 +881,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         if(openingChoice)model.put("openingChoice",true)
         if(readingSsaid)model.put("readingSsaid",true)
         destinationPicker?.let {
+            remember()
             val menuBackRoute=if(it.returnsToEditor()){
                 if(menu.getJSONArray("info").length()==0) if(setPicker()) "local-restore:sets" else "submenu:${session.epoch}:$group"
                 else menuRoute(if(wallpaper)"wallpaper" else if(theme)"theme" else "$legal:${routeGroup()}")
@@ -1147,7 +893,8 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             return
         }
         if(scheduleOpen && menu.optBoolean("idleMain")){
-            val schedPayload=JSONObject(if(scheduleData.length()>0) scheduleData.toString() else "{}")
+            remember()
+            val schedPayload=scheduleData.copyForRender()
                 .put("rev",scheduleRev)
                 .put("saving",scheduleSaving)
                 .put("error",scheduleError)
@@ -1175,11 +922,25 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
                 return@let obj("id" to controls.bind("location:protocol-dialog"){_,_,_->chooseProtocol=false;session.emit()},"nodes" to arr(nodes))
             }
             val nodes=mutableListOf(controls.node("location:title","heading","備份與恢復位置"))
-            for((value,label) in listOf("local" to "本地備份","remote" to "遠端備份"))nodes+=controls.button("location:$value",if(!localRestoreParent() && choice.optString("value")==value)"✓ $label" else label){saveLocation(value)}.put("primary",choice.optString("value")==value)
+            for((value,label) in listOf("local" to "本地備份","remote" to "遠端備份")){
+                val checked=!otg.selected && !localRestoreParent() && choice.optString("value")==value
+                nodes+=controls.button("location:$value",if(checked)"✓ $label" else label){saveLocation(value)}.put("primary",checked)
+            }
+            val locale=NativeLanguage.normalize(session.appearance.values["language"])
+            for(drive in otg.destinations){
+                val key=drive.getString("key")
+                val checked=key==otg.activeKey
+                val text=session.catalog.text("OTG 隨身碟（{0} · 可用 {1}）",locale)
+                    .replace("{1}",formatBytesShort(drive.getLong("free")).replace(' ','\u00a0')).replace("{0}",drive.getString("name"))
+                nodes+=controls.button("location:otg:$key",if(checked)"✓ $text" else text){
+                    if(checked){locationChoice=null;session.emit()}
+                    else if(otg.destinations.any{it.optString("key")==key})switchOtg(key)
+                }.put("literalLabel",true).put("primary",checked)
+            }
             val destination=choice.optString("destination")
             if(choice.has("destination")){
-                if(destination.isNotEmpty()) nodes+=controls.node("location:destination","text",destination).put("literalLabel",true)
                 nodes+=controls.button("location:change-directory","更改本地目錄"){pickDestination(choice)}
+                    .put("description",destination).put("literalDescription",true).put("navigation",true)
             }
             choice.optJSONObject("sets")?.let{sets->
                 val names=sets.getJSONArray("names").strings()
@@ -1192,7 +953,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             nodes+=controls.button("location:cancel","取消"){locationChoice=null;session.emit()}
             obj("id" to controls.bind("location:dialog"){kind,_,_->if(kind in setOf("dismiss","cancel")){locationChoice=null;session.emit()}},"nodes" to arr(nodes))
         }
-        (locationDialog?:connectionPrompt.model())?.let{dialog->
+        (otg.dialog(controls)?:locationDialog?:connectionPrompt.model())?.let{dialog->
             val screen=model.optJSONObject("screen")
             if(screen!=null)screen.put("dialog",dialog)
             else model.put("overlay",controls.screen("connection-prompt","",emptyList(),emptyList()).put("dialogOnly",true).put("dialog",dialog))
@@ -1210,8 +971,9 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         // Resolve a resumed category before publishing route/backRoute. Otherwise
         // returning from restore can animate through an obsolete restore submenu.
         if(group.isNotEmpty()){
-            val current=optionCache.get(localMode(),::hidden).byKey[group]
-            if(current==null || (!localMode() && (group=="id:backup" || group=="id:restore") && groupBlocked(current)) ||
+            val current=optionCache.get(localMode(),::hiddenInList).byKey[group]
+            // Readiness gates actions, never the location of an existing page.
+            if(current==null ||
                 (group=="id:restore" && (localRestoreParent() ||
                 (localMode() && !menu.optBoolean("healthLocal") && current.items.singleOrNull()?.optString("remote")=="local"))))group=""
         }
@@ -1221,7 +983,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             submissionBlocked->""
             wallpaper->if(theme)menuRoute("theme") else menuRoute(":${routeGroup()}")
             theme->menuRoute(":${routeGroup()}")
-            legal in setOf("licenses","thanks","daemons","event-drivers")->menuRoute("about:${routeGroup()}")
+            legal in setOf("licenses","thanks","daemons","event-drivers","components")->menuRoute("about:${routeGroup()}")
             legal.isNotEmpty()->menuRoute(":${routeGroup()}")
             group.isNotEmpty()&&(menu.getJSONArray("info").length()==0||panel==1)->if(menu.getJSONArray("info").length()==0)"submenu:${session.epoch}:" else menuRoute(":")
             setPicker()->"menu::"
@@ -1238,28 +1000,43 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         if(menu.optString("title") in setOf("日誌","日志")){
             val nodes=mutableListOf<JSONObject>()
             val filters=mutableListOf<JSONObject>()
-            filters+=controls.group("logs:category:row","setting",listOf(controls.select("logs:category","日誌來源",logCategory,listOf("own" to "運行日誌","system" to "系統日誌")){logCategory=it;logLevel="ALL";selectLogFiles();readLog();session.emit()}),"日誌來源").put("iconKey","log-source").put("detail","工作輸出與系統診斷分開查看；系統只收集與 SpeedBackup 相關的紀錄。").put("translateDetail",true)
+            filters+=controls.group("logs:category:row","setting",listOf(controls.select("logs:category","日誌來源",logCategory,listOf("own" to "運行日誌","system" to "系統日誌")){logCategory=it;logGraded=false;logLevel="ALL";logSearchQuery="";selectLogFiles();readLog();session.emit()}),"日誌來源").put("iconKey","log-source").put("detail","工作輸出與系統診斷分開查看；系統只收集與 SpeedBackup 相關的紀錄。").put("translateDetail",true)
             filters+=controls.group("logs:source:row","setting",listOf(controls.select("logs:source","工作階段",logSource,listOf("" to "目前工作階段")+logSources.map{it.getString("id") to (java.text.SimpleDateFormat("MM-dd HH:mm:ss",java.util.Locale.getDefault()).format(java.util.Date(it.optLong("modified")*1000))+" · "+(it.optLong("bytes")/1024)+" KB")}){
-                logSource=it;logFilePage=0;allLogFiles=emptyList();logFiles=emptyList();logFile="";readLog(preferMain=true);session.emit()
+                logSource=it;logGraded=false;logLevel="ALL";logFilePage=0;allLogFiles=emptyList();logFiles=emptyList();logFile="";readLog(preferMain=true);session.emit()
             }),"工作階段").put("iconKey","log-session").put("detail","查看目前日誌或保留的歷史除錯包").put("translateDetail",true)
-            if(logFiles.isNotEmpty())filters+=controls.group("logs:file:row","setting",listOf(controls.select("logs:file","日誌檔案",logFile,logFiles.drop(logFilePage*256).take(256).map{it to it}){logFile=it;readLog();session.emit()}.apply{getJSONArray("options").modelObjects().forEach{it.put("literalLabel",true)}}),"日誌檔案").put("iconKey","logs").put("detail",if(logCategory=="system")"查看開啟頁面時收集的相關系統快照；ANR 與崩潰報告不套用等級篩選。" else "選擇這個工作階段的記錄檔").put("translateDetail",true)
-            if(logCategory=="system"&&!logFile.contains("anr-")&&!logFile.contains("tombstone-"))filters+=controls.group("logs:level:row","setting",listOf(controls.select("logs:level","日誌等級",logLevel,listOf("ALL" to "全部","ERROR" to "ERROR","WARN" to "WARN","INFO" to "INFO","DEBUG" to "DEBUG","OTHER" to "未分類")+(if(logCategory=="system")listOf("VERBOSE" to "VERBOSE","FATAL" to "FATAL")else emptyList())){logLevel=it;readLog();session.emit()}),"日誌等級").put("iconKey","log-level").put("detail","只篩選畫面顯示，不影響匯出內容").put("translateDetail",true)
+            if(logFiles.isNotEmpty())filters+=controls.group("logs:file:row","setting",listOf(controls.select("logs:file","日誌檔案",logFile,logOptions(logFiles.drop(logFilePage*256).take(256))){logGraded=false;logLevel="ALL";logFile=it;readLog();session.emit()}.apply{getJSONArray("options").modelObjects().forEach{it.put("literalLabel",true)}}),"日誌檔案").put("iconKey","logs").put("detail",if(logCategory=="system")"查看開啟頁面時收集的相關系統快照；ANR 與崩潰報告不套用等級篩選。" else "選擇這個工作階段的記錄檔").put("translateDetail",true)
+            nodes.add(0,controls.group("logs:filters","settings-section",filters))
+            nodes+=controls.group("logs:export-actions","log-actions",listOf(
+                controls.button("logs:export-btn","匯出整包日誌",session.sharingDiagnostics){session.exportDiagnostics(logSource)}.put("primary",true),
+                controls.button("logs:share-btn","傳送整包日誌",session.sharingDiagnostics){session.shareDiagnostics(logSource)}
+            ))
             if(logFiles.size>256)nodes+=controls.group("logs:file-pages","log-actions",listOf(
                 controls.button("logs:file-prev","上一頁檔案",logFilePage==0){logFilePage--;session.emit()},
                 controls.button("logs:file-next","下一頁檔案",(logFilePage+1)*256>=logFiles.size){logFilePage++;session.emit()}))
+            val queryTrim=logSearchQuery.trim()
+            val visibleRecords=if(queryTrim.isEmpty()) logRecords else logRecords.filter{it.getString("text").contains(queryTrim,ignoreCase=true)}
+            val visibleChunks=if(queryTrim.isEmpty()) logRecordChunks else nativeMenuLogChunks(visibleRecords.map{it.getString("text")})
+            val showLevels=logFile.substringAfterLast("/").contains("logcat-") || logGraded
+            if(showLevels){
+                val levelItems=listOf("ALL" to "全部","ERROR" to "錯誤","WARN" to "警告","INFO" to "資訊","DEBUG" to "DEBUG","OTHER" to "未分類")+(if(logCategory=="system")listOf("VERBOSE" to "VERBOSE","FATAL" to "FATAL")else listOf("TRACE" to "TRACE"))
+                nodes+=controls.group("logs:level-chips","quick-chips",levelItems.map{(code,label)->
+                    controls.button("logs:lv:$code",label){if((pendingLogLevel ?: logLevel)!=code){readLog(requestedLevel=code);session.emit()}}.put("selected",logLevel==code)
+                })
+            }
+            nodes+=controls.group("logs:search-bar","controls",listOf(
+                controls.input("logs:search",if(logLimited) "僅搜尋已載入的近期記錄" else "搜尋包名或關鍵字…",logSearchQuery){v->logSearchQuery=v;session.emit()},
+                controls.node("logs:count","text",if(pendingLogLevel!=null)"…" else "${visibleRecords.size}").put("muted",true)
+            ))
             val refresh=controls.button("logs:refresh","重新整理"){readLog();session.emit()}
-            val export=controls.select("logs:export-menu","匯出／傳送日誌","export",listOf("export" to "匯出整包日誌","share" to "傳送整包日誌")){action->if(action=="share")session.shareDiagnostics(logSource) else session.exportDiagnostics(logSource)}.put("value","").put("disabled",session.sharingDiagnostics)
-            filters+=controls.group("logs:export:row","setting",listOf(export),"匯出／傳送日誌").put("iconKey","log-export").put("detail","保存整包日誌，或選擇應用程式傳送。").put("translateDetail",true)
-            nodes.add(0,controls.group("logs:filters","settings-section",filters))
             val logInfoNodes=mutableListOf<JSONObject>()
             logInfoNodes+=controls.node("logs:scope","text",if(logLimited)"畫面顯示近期記錄；匯出包含完整工作階段，不受等級篩選影響。" else "篩選僅影響畫面；匯出包含完整工作階段。").put("muted",true)
             if(logLoading)logInfoNodes+=controls.node("logs:loading","loading","正在載入日誌…")
             if(logError.isNotEmpty())logInfoNodes+=controls.node("logs:error","text",logError)
-            if(logEmpty)logInfoNodes+=controls.node("logs:empty","text",if(logCategory=="system"&&(logFiles.isEmpty()||logFileEmpty))"此範圍未收集到 SpeedBackup 相關的系統紀錄" else if(logFiles.isEmpty())"目前沒有可讀取的日誌檔案。" else if(logFileEmpty)"這個日誌檔案目前為空。" else "此等級沒有記錄，可切換「全部」查看。沒有明確等級的舊日誌列在「未分類」。")
+            if(logEmpty||(!logLoading&&queryTrim.isNotEmpty()&&visibleRecords.isEmpty()))logInfoNodes+=controls.node("logs:empty","text",if(queryTrim.isNotEmpty()&&logRecords.isNotEmpty())"找不到符合條件的日誌紀錄。" else if(logCategory=="system"&&(logFiles.isEmpty()||logFileEmpty))"此範圍未收集到 SpeedBackup 相關的系統紀錄" else if(logFiles.isEmpty())"目前沒有可讀取的日誌檔案。" else if(logFileEmpty)"這個日誌檔案目前為空。" else "此等級沒有記錄，可切換「全部」查看。沒有明確等級的舊日誌列在「未分類」。")
             if(logInfoNodes.isNotEmpty())nodes+=controls.group("logs:status:card","log-content",logInfoNodes)
-            for(range in logRecordChunks){
+            for(range in visibleChunks){
                 nodes+=controls.group("logs:content:${range.first}","log-content",
-                    range.map{i->val row=logRecords[i];controls.node("logs:line:$i","log",row.getString("text"))})
+                    range.map{i->val row=visibleRecords[i];controls.node("logs:line:$i","log",row.getString("text")).put("logLevel",row.optString("level","OTHER"))})
             }
             model.put("sectionRoute","menu:logs").put("screen",controls.screen("menu:logs","日誌",nodes,listOf(refresh,returnButton()),session.status))
             return
@@ -1303,6 +1080,22 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         }
         if(menu.optBoolean("prompt")){
             val nodes=mutableListOf(controls.node("prompt:title","heading",menu.getString("title")))
+            // The execution log can lag behind the prompt. Render the actual
+            // snapshot here too, without translating labels or creating choices.
+            val deletion=menu.has("deletePreview")
+            if(deletion){
+                val preview=menu.getJSONArray("deletePreview")
+                require(preview.length()>0)
+                val rows=List(preview.length()){i->
+                    val item=preview.getString(i)
+                    require(item.isNotBlank())
+                    "${i+1}. $item"
+                }
+                for(range in nativeMenuLogChunks(rows)){
+                    val text=range.joinToString("\n"){rows[it]}
+                    nodes+=controls.node("prompt:items:${range.first}","text",text).put("literalLabel",true)
+                }
+            }
             menu.optString("description").takeIf{it.isNotBlank()}?.let{description->
                 nodes+=controls.node("prompt:description","text",description).put("literalLabel",description.startsWith('/'))
             }
@@ -1327,15 +1120,18 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             }
             model.put("backRoute","").put("returnToMenu",false).put("prompt",true)
                 .put("screen",controls.screen("prompt","",emptyList(),emptyList()).put("dialogOnly",true)
-                    .put("dialog",obj("id" to controls.id("prompt:dialog"),"buttonOnly" to true,"nodes" to arr(nodes))))
+                    .put("dialog",obj("id" to controls.id("prompt:dialog"),"buttonOnly" to true,"deletePreview" to deletion,"nodes" to arr(nodes))))
             return
         }
         val nodes=optionNodes()
         if(menu.getJSONArray("info").length()>0&&!menu.optBoolean("input")&&!menu.optBoolean("multi")&&!menu.optBoolean("confirm")){
+            val statsChoice=if(menu.optBoolean("idleMain")&&!theme&&!localRestoreParent())statsEntry() else null
+            val detailAllowed=statsChoice!=null && !blocked(statsChoice) && backupStatsAllowed()
             val statsObj=if(menu.optBoolean("idleMain")&&!theme&&group.isEmpty()&&!localRestoreParent()){
+                val detailId=if(statsChoice!=null && detailAllowed) controls.button("backup-stats:detail","目前備份統計"){choose(statsChoice.getString("id"))}.getString("id") else ""
                 val refreshId=if(backupStatsAllowed())controls.button("backup-stats:refresh","重新整理"){loadBackupStats(true)}.getString("id") else ""
                 val selectId=if(canSwitchLocation())controls.button("backup-stats:select","選擇備份位置"){openLocation()}.getString("id") else ""
-                backupStatsState.renderCard(health,localMode(),backupStatsAllowed(),refreshId,selectId)
+                backupStatsState.renderCard(health,localMode(),backupStatsAllowed(),refreshId,selectId).put("detailId",detailId).put("hasDetail",statsChoice!=null).put("detailAllowed",detailAllowed)
             } else JSONObject()
             model.put("menu",obj("title" to "SpeedBackup","eyebrow" to "","subtitle" to "快速安全的資料管理","status" to session.status,"cancel" to "離開","info" to info(),"choices" to arr(if(group.isNotEmpty()||localRestoreParent())listOf(returnButton())+nodes else nodes),"appearance" to arr(appearanceNodes()),"themePage" to theme,"themeBack" to (if(theme)controls.button("theme:return","返回設定"){back()} else JSONObject()),"revision" to revision,"connection" to if(menu.optBoolean("healthEnabled"))healthModel() else JSONObject(),"backupStats" to statsObj,"idleMain" to menu.optBoolean("idleMain"),"onboardingOpen" to onboardingOpen,"guideState" to guideState))
             // A resumed category may be the first document in this Activity.
@@ -1345,10 +1141,10 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
                 model.put("functionsPreview",obj(
                     "choices" to arr(optionNodes("",previewControls)),
                     "backupStats" to if(menu.optBoolean("idleMain"))
-                        backupStatsState.renderCard(health,localMode(),backupStatsAllowed(),"")
+                        backupStatsState.renderCard(health,localMode(),backupStatsAllowed(),"").put("hasDetail",statsChoice!=null).put("detailAllowed",detailAllowed)
                         else JSONObject()))
             }
-            if(group.isNotEmpty())model.getJSONObject("menu").put("actionGroup",obj("label" to optionCache.get(localMode(),::hidden).byKey.getValue(group).label))
+            if(group.isNotEmpty())model.getJSONObject("menu").put("actionGroup",obj("label" to optionCache.get(localMode(),::hiddenInList).byKey.getValue(group).label))
             if(group.isEmpty() && localRestoreParent())model.getJSONObject("menu").put("actionGroup",obj("label" to "恢復"))
             if(theme){
                 model.getJSONObject("menu").put("title","主題").put("subtitle","").put("connection",JSONObject())
@@ -1358,12 +1154,34 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             // The document stack and the tab pager have different parents.
             // Settings shares the pager route. Back still selects Functions (panel 1)
             // with its remembered group, even when that group was the first page.
+            if(panel==2 && !theme && menu.optBoolean("idleMain"))model.put("settingsParentGroup",routeGroup())
             val documentRoot=routeGroup().isEmpty()&&!theme&&!localRestoreParent()
             model.put("navigationRoot",documentRoot).put("backPanel",backPanel()?:-1)
             model.put("tabs",!theme).put("selected",panel).put("buttons",arr((if(theme)emptyList() else listOf("nav-home" to "首頁","nav-actions" to "功能","nav-style" to "設定","cancel" to "離開")).map{obj("id" to it.first,"label" to it.second,"disabled" to session.finished)}))
         }else{
-            val hint=if(menu.optBoolean("powerCountdown")&&!session.finished)"剩餘 ${(remaining+999)/1000} 秒；熄屏或切到背景仍會繼續倒數。" else session.status
-            model.put("screen",controls.screen("menu:$group",menu.getString("title"),if(!menu.optBoolean("input")&&!menu.optBoolean("multi")&&!menu.optBoolean("confirm")&&!menu.optBoolean("powerCountdown"))actionRows(nodes,"menu:$group") else nodes,listOf(returnButton()),hint,menu.optString("description")))
+            val lightweightBranch=!menu.optBoolean("input")&&!menu.optBoolean("multi")&&!menu.optBoolean("confirm")&&
+                !menu.optBoolean("powerCountdown")&&!menu.optBoolean("preparing")&&!setPicker()&&!localRestoreParent()&&
+                nodes.size in 2..3&&nodes.all{it.optString("kind")=="button"}
+            if(lightweightBranch){
+                val sheetNodes=mutableListOf<JSONObject>(controls.node("sheet:title","heading",menu.getString("title")))
+                menu.optString("description").takeIf{it.isNotBlank()}?.let{desc->
+                    sheetNodes+=controls.node("sheet:desc","text",desc).put("literalLabel",desc.startsWith('/'))
+                }
+                if(session.status.isNotBlank())sheetNodes+=controls.node("sheet:status","text",session.status)
+                sheetNodes+=actionRows(nodes,"menu:$group")
+                val zero=choices.find{it.getString("id")=="0"}
+                val cancelSheet={if(zero!=null)choose("0") else cancel()}
+                sheetNodes+=controls.group("sheet:actions","row",listOf(
+                    controls.button("sheet:cancel",zero?.getString("label")?:"取消",session.finished){cancelSheet()}
+                )).put("dialogAction",true)
+                val sheetId=controls.bind("sheet:dialog"){kind,_,_->if(kind in setOf("dismiss","cancel"))cancelSheet()}
+                model.put("backRoute","").put("returnToMenu",false).put("prompt",true)
+                    .put("screen",controls.screen("prompt","",emptyList(),emptyList()).put("dialogOnly",true)
+                        .put("dialog",obj("id" to sheetId,"bottomSheet" to true,"nodes" to arr(sheetNodes))))
+            }else{
+                val hint=if(menu.optBoolean("powerCountdown")&&!session.finished)"剩餘 ${(remaining+999)/1000} 秒；熄屏或切到背景仍會繼續倒數。" else session.status
+                model.put("screen",controls.screen("menu:$group",menu.getString("title"),if(!menu.optBoolean("input")&&!menu.optBoolean("multi")&&!menu.optBoolean("confirm")&&!menu.optBoolean("powerCountdown"))actionRows(nodes,"menu:$group") else nodes,listOf(returnButton()),hint,menu.optString("description")))
+            }
         }
     }
     /** Group ordinary menu actions without changing callbacks or selection screens. */
@@ -1389,17 +1207,23 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             nodes+=controls.node("thanks:skkk","contributor","skkk-10p").put("detail","提供早期 native static 支持").put("translateDetail",true).put("avatar","skkk")
             nodes+=controls.node("thanks:rainy","contributor","雨季少年").put("detail","提供早期 Samba 構建與伺服器支持，遠端備份思路發起者").put("translateDetail",true).put("avatar","rainy")
         }else if(legal=="about"){
-            nodes+=controls.button("daemon-status","Daemon 狀態"){legal="daemons";if(menu.optBoolean("healthEnabled")){if(healthTransport==null)startHealth() else refreshHealth()};if(menu.optBoolean("idleMain"))refreshSchedule();session.emit()}.put("navigation",true).put("iconKey","daemon")
+            nodes+=controls.button("daemon-status","背景服務狀態"){legal="daemons";daemonHelp=false;if(menu.optBoolean("healthEnabled")){if(healthTransport==null)startHealth() else refreshHealth()};if(menu.optBoolean("idleMain"))refreshSchedule();session.emit()}.put("navigation",true).put("iconKey","daemon")
             nodes+=controls.button("event-driver-status","事件驅動狀態"){legal="event-drivers";if(menu.optBoolean("healthEnabled")){if(healthTransport==null)startHealth() else refreshHealth()};session.emit()}.put("navigation",true).put("iconKey","tools")
+            nodes+=controls.button("binary-components","內建組件版本"){legal="components";session.emit()}.put("navigation",true).put("iconKey","components")
             nodes+=controls.button("thanks","鳴謝"){legal="thanks";session.emit()}.put("navigation",true).put("iconKey","credits")
             nodes+=controls.button("licenses","開源許可"){loadLicenses();legal="licenses";session.emit()}.put("navigation",true).put("iconKey","licenses")
             nodes+=controls.button("source","檢視原始碼"){session.openLink(projectUrl)}.put("navigation",true).put("iconKey","source")
             nodes+=controls.button("community","QQ 群組 976613477"){session.openLink(session.catalog.communityUrl)}.put("navigation",true).put("iconKey","community")
         }else if(legal=="daemons"){
             val schedStatus=menu.optJSONObject("schedule")?:scheduleData.takeIf{it.length()>0}
-            nodes+=nativeDaemonStatusNodes(controls,health,menu.optBoolean("healthEnabled"),schedStatus){if(healthTransport==null)startHealth() else refreshHealth();if(menu.optBoolean("idleMain")){refreshSchedule();session.emit()}}
+            nodes+=nativeDaemonStatusNodes(controls,health,menu.optBoolean("healthEnabled"),schedStatus,daemonHelp,{daemonHelp=!daemonHelp;session.emit()}){if(healthTransport==null)startHealth() else refreshHealth();if(menu.optBoolean("idleMain")){refreshSchedule();session.emit()}}
         }else if(legal=="event-drivers"){
             nodes+=nativeEventDriverStatusNodes(controls,health,menu.optBoolean("healthEnabled")){if(healthTransport==null)startHealth() else refreshHealth();session.emit()}
+        }else if(legal=="components"){
+            nodes+=nativeBinaryComponentsNodes(session.context,controls){
+                session.status="已複製組件版本摘要"
+                session.emit()
+            }
         }else{
             nodes+=controls.input("license:search","搜尋開源許可",search){search=it.take(200);session.emit()}
             for((i,item) in (licenses?.optJSONArray("entries")?:JSONArray()).modelObjects().withIndex()){
@@ -1407,7 +1231,13 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
                 nodes+=controls.node("license:$i","license",item.getString("name")).put("url",item.getString("url")).put("detail",listOf(item.optString("author"),item.optString("version"),item.optString("license"),item.optString("description"),item.optString("id")).filter{it.isNotBlank()}.joinToString(" · "))
             }
         }
-        model.put("screen",controls.screen("menu:$legal",when(legal){"about"->"關於";"daemons"->"Daemon 狀態";"event-drivers"->"事件驅動狀態";"thanks"->"鳴謝";else->"開源許可"},if(legal=="about")listOf(controls.node("about:brand","brand","SpeedBackup").put("literalLabel",true).put("detail",menu.optJSONArray("info")?.modelObjects()?.firstOrNull{it.optString("id")=="script-version"||session.catalog.homeIconKey(it.optString("key"))=="script-version"}?.optString("value").orEmpty()))+actionRows(nodes,"about") else nodes,listOf(controls.button("legal:return","返回"){back()}),session.status))
+        val pageSummary=when(legal){
+            "daemons"->"查看背景服務的執行狀態與回應時間"
+            "event-drivers"->"查看系統支援的事件監聽方式與備援方案"
+            "components"->"查看內建組件的版本、大小與校驗碼"
+            else->""
+        }
+        model.put("screen",controls.screen("menu:$legal",when(legal){"about"->"關於";"daemons"->"背景服務狀態";"event-drivers"->"事件驅動狀態";"components"->"內建組件版本";"thanks"->"鳴謝";else->"開源許可"},if(legal=="about")listOf(controls.node("about:brand","brand","SpeedBackup").put("literalLabel",true).put("detail",menu.optJSONArray("info")?.modelObjects()?.firstOrNull{it.optString("id")=="script-version"||session.catalog.homeIconKey(it.optString("key"))=="script-version"}?.optString("value").orEmpty()))+actionRows(nodes,"about") else nodes,listOf(controls.button("legal:return","返回"){back()}),session.status,pageSummary))
     }
     override fun action(value:String){
         if(scheduleOpen && value.startsWith("schedule:history:")){
@@ -1511,6 +1341,7 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
         }
     }
     override fun back(){
+        if(otg.showing&&!scheduleOpen&&destinationPicker==null){otg.keep();return}
         if(scheduleOpen && scheduleHistory.isNotEmpty()){
             scheduleHistory=if(scheduleHistory=="list")"" else "list"
             session.emit();return
@@ -1525,9 +1356,15 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
             scheduleOpen->{scheduleOpen=false;scheduleError="";scheduleStatus="";remember();session.emit()}
             wallpaper->{wallpaper=false;panel=2;session.emit()}
             theme->{theme=false;panel=2;session.emit()}
-            legal in setOf("licenses","thanks","daemons","event-drivers")->{legal="about";session.emit()}
+            legal in setOf("licenses","thanks","daemons","event-drivers","components")->{legal="about";session.emit()}
             legal.isNotEmpty()->{legal="";panel=2;session.emit()}
-            backPanel()!=null->{panel=backPanel()!!;session.emit()}
+            backPanel()!=null->{
+                panel=backPanel()!!
+                // A gesture from Settings bypasses the tab action. The ready
+                // event may already have arrived while this card was hidden.
+                if(panel==1)loadBackupStats()
+                session.emit()
+            }
             (!hasHome||panel==1)&&group.isNotEmpty()->{group="";session.emit()}
             localRestoreParent()->choose("0")
             footerReturn()->choose("0")
@@ -1543,12 +1380,26 @@ internal class NativeMenuPage(private val session:NativeSession):NativePage {
     }
     // A countdown is time-driven; ordinary menus only need the server lease heartbeat.
     override val tickIntervalMillis:Long get()=if(menu.optBoolean("powerCountdown"))1000 else 30000
-    private fun remember(){if(!session.finished)session.writeState(obj("panel" to panel,"theme" to theme,"wallpaper" to wallpaper,"schedule" to scheduleOpen,"legal" to legal,"group" to group,"text" to text,"picked" to arr(picked)))}
+    private fun remember(){
+        if(session.finished)return
+        val state=obj("panel" to panel,"theme" to theme,"wallpaper" to wallpaper,"schedule" to scheduleOpen,"history" to if(scheduleOpen)scheduleHistory else "","legal" to legal,"group" to group,"text" to text,"picked" to arr(picked))
+        destinationPicker?.let{
+            val candidate=it.draft()
+            if(candidate.toString().toByteArray().size<65536)state.put("picker",candidate).put("pickerContext",pickerContext)
+        }
+        if(state.toString().toByteArray().size>262144){
+            state.remove("picker");state.remove("pickerContext");state.remove("picked")
+        }
+        session.writeState(state)
+    }
     override fun lifecycle(visible:Boolean){
         val wasVisible=this.visible
         this.visible=visible
+        otg.listen(visible)
+        if(session.finished)return
         if(visible){
             startHealth();connectionPrompt.start()
+            if(!wasVisible&&panel==1&&!submissionBlocked&&backupStatsAllowed())loadBackupStats()
             if(!wasVisible&&menu.optBoolean("powerCountdown")&&!session.finished&&!submissionBlocked)
                 remaining=JSONObject(session.api.post("countdown","")).getLong("remainingMs")
         }else{if(wasVisible)addressChangeNotice=null;connectionPrompt.pause();stopHealth()}

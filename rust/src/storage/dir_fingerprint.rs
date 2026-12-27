@@ -281,7 +281,8 @@ impl Frame {
     }
 }
 
-pub fn snapshot_directory_state(path: &Path) -> io::Result<DirFingerprint> {
+#[cfg(test)]
+fn snapshot_directory_state(path: &Path) -> io::Result<DirFingerprint> {
     snapshot_filtered(path, |_, _| true)
 }
 /// The predicate sees whether this is a direct child and the raw basename.

@@ -92,7 +92,7 @@ pub(super) fn offers(flow: &str) -> Offers {
     if !matches!(flow, "media" | "remote") {
         return Offers::new();
     }
-    std::env::var_os("SPEEDBACKUP_SELECTION_REPORT")
+    crate::session_config::inputs().os_speedbackup_selection_report()
         .and_then(|d| super::open(&PathBuf::from(d).join("rescue-offers")).ok())
         .and_then(|f| serde_json::from_reader(f).ok())
         .unwrap_or_default()

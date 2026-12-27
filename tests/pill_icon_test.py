@@ -1,4 +1,4 @@
-"""Run the guardian's production artwork reducer without an Android window."""
+"""Test the production pill transport and artwork reducer without an Android window."""
 from pathlib import Path
 import unittest
 import subprocess
@@ -8,6 +8,88 @@ from kotlin_fixture import run_kotlin_fixture
 
 
 class PillIconTests(unittest.TestCase):
+    def test_inline_argb_and_legacy_bitmap(self):
+        root = Path(__file__).resolve().parents[1]
+        tile = root / 'shared/notifications/io/github/yawasau/speedbackup/notifications/PillTile.java'
+        with tempfile.TemporaryDirectory() as tmp:
+            # Expose only an inline writer. Sending a Parcelable or an fd must fail compilation.
+            bundle = Path(tmp) / 'Bundle.java'
+            bundle.write_text("""
+package android.os;
+public final class Bundle {
+    public final java.util.Map<String,Object> values = new java.util.HashMap<>();
+    public void putIntArray(String key, int[] pixels) { values.put(key, pixels); }
+    public int[] getIntArray(String key) { return (int[]) values.get(key); }
+    public Object getParcelable(String key) { return values.get(key); }
+}
+""", encoding="utf8")
+            bitmap = Path(tmp) / 'Bitmap.java'
+            bitmap.write_text("""
+package android.graphics;
+public final class Bitmap {
+    public enum Config { ARGB_8888 }
+    private final int width, height;
+    public final int[] pixels;
+    public Bitmap(int w, int h) { width = w; height = h; pixels = new int[w * h]; }
+    public int getWidth() { return width; }
+    public int getHeight() { return height; }
+    public void getPixels(int[] out, int offset, int stride, int x, int y, int w, int h) {
+        if (offset != 0 || stride != width || x != 0 || y != 0 || w != width || h != height)
+            throw new AssertionError("expected the whole tile");
+        System.arraycopy(pixels, 0, out, 0, pixels.length);
+    }
+    public static Bitmap createBitmap(int[] pixels, int w, int h, Config config) {
+        if (config != Config.ARGB_8888) throw new AssertionError("wrong pixel format");
+        Bitmap out = new Bitmap(w, h);
+        System.arraycopy(pixels, 0, out.pixels, 0, pixels.length);
+        return out;
+    }
+}
+""", encoding="utf8")
+            probe = Path(tmp) / 'TileProbe.java'
+            probe.write_text("""
+import android.graphics.Bitmap;
+import android.os.Bundle;
+import io.github.yawasau.speedbackup.notifications.PillTile;
+import java.util.Arrays;
+class TileProbe {
+    public static void main(String[] args) {
+        Bundle frame = new Bundle();
+        assert PillTile.read(frame) == null;
+        for (Bitmap bad : new Bitmap[] {null, new Bitmap(95,96), new Bitmap(96,97), new Bitmap(48,192)}) {
+            assert !PillTile.put(frame, bad);
+            assert frame.values.isEmpty();
+            frame.values.put("pillIcon", bad);
+            assert PillTile.read(frame) == null;
+            frame.values.clear();
+        }
+        Bitmap tile = new Bitmap(96,96);
+        for (int i = 0; i < tile.pixels.length; ++i) tile.pixels[i] = i * 0x10203041;
+        assert PillTile.put(frame, tile);
+        assert frame.values.size() == 1;
+        int[] wire = frame.getIntArray("pillArgb");
+        assert wire.length == 9216 && Arrays.equals(wire, tile.pixels);
+        Bitmap legacy = new Bitmap(96,96);
+        frame.values.put("pillIcon", legacy);
+        Bitmap decoded = PillTile.read(frame);
+        assert decoded.getWidth() == 96 && decoded.getHeight() == 96;
+        assert Arrays.equals(decoded.pixels, tile.pixels);
+        for (int n : new int[] {0, 9215, 9217}) {
+            frame.putIntArray("pillArgb", new int[n]);
+            assert PillTile.read(frame) == null;
+        }
+        frame.values.remove("pillArgb");
+        assert PillTile.read(frame) == legacy;
+        frame.values.put("pillIcon", "invalid");
+        assert PillTile.read(frame) == null;
+        frame.values.put("pillArgb", "invalid");
+        assert PillTile.read(frame) == null;
+    }
+}
+""", encoding="utf8")
+            subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp, bundle, bitmap, tile, probe], check=True)
+            subprocess.run(["java", "-ea", "-cp", tmp, "TileProbe"], check=True)
+
     def test_delta_scope(self):
         src = (Path(__file__).resolve().parents[1] /
                'webview/app/src/main/java/TaskOverlayService.kt').read_text('utf8')

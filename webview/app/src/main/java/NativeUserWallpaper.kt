@@ -208,7 +208,7 @@ internal object NativeUserWallpaper {
 @Composable internal fun rememberWallpaperImport():()->Unit {
     val context=LocalContext.current
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.GetContent()){uri->if(uri!=null)NativeUserWallpaper.import(context,uri)}
-    return {try{picker.launch("image/*")}catch(_:android.content.ActivityNotFoundException){android.widget.Toast.makeText(context,NativeLanguage.text(context,"找不到圖片選擇器"),android.widget.Toast.LENGTH_SHORT).show()}}
+    return {try{picker.launch("image/*")}catch(_:android.content.ActivityNotFoundException){NativeToastBus.show(context,NativeLanguage.text(context,"找不到圖片選擇器"))}}
 }
 
 /** Reuses the background's cached bitmap; no second decode or blur job. */

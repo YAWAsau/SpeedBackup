@@ -204,6 +204,10 @@ fn commit(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 fn publish(path: &Path, raw: &str) -> io::Result<()> {
+    publish_timed(path, raw, &mut [0; 4])
+}
+fn publish_timed(path: &Path, raw: &str, times: &mut [u128; 4]) -> io::Result<()> {
+    let start = std::time::Instant::now();
     if raw.len() > MAX {
         return Err(invalid());
     }
@@ -241,10 +245,16 @@ fn publish(path: &Path, raw: &str) -> io::Result<()> {
         if old_len > raw.len() as u64 {
             f.set_len(raw.len() as u64)?;
         }
+        times[0] = start.elapsed().as_micros();
         f.sync_all()?;
+        times[1] = start.elapsed().as_micros() - times[0];
         commit(&tmp, path)?;
+        times[2] = start.elapsed().as_micros() - times[0] - times[1];
     }
-    dir.sync_all()
+    let dir_at = std::time::Instant::now();
+    let result = dir.sync_all();
+    times[3] = dir_at.elapsed().as_micros();
+    result
 }
 fn journal_lock(path: &Path) -> io::Result<File> {
     let root = path.parent().ok_or_else(invalid)?;
@@ -328,7 +338,13 @@ pub(super) fn transaction(path: &Path, frame: &str) -> io::Result<String> {
     }
     let op = words.next().ok_or_else(invalid)?;
     if matches!(op, "V1" | "V2" | "CORRECT" | "INHERITED") {
-        return check_leaf(op, input).map(|ok| ok.to_string());
+        return match check_leaf(op, input) {
+            // An unlinked kernfs control may fail with ENODEV. A negative
+            // witness requires confirmed departure and a fresh full scan.
+            Err(e) if op == "INHERITED" && matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH | libc::ENODEV)) =>
+                Ok("false".to_string()),
+            result => result.map(|ok| ok.to_string()),
+        };
     }
     if op == "CHECK_PIDS" {
         let mut count = 0;
@@ -358,7 +374,7 @@ pub(super) fn transaction(path: &Path, frame: &str) -> io::Result<String> {
         }
         return Ok(count.to_string());
     }
-    if matches!(op, "CMDLINE" | "DEPARTED" | "PACKAGE") {
+    if matches!(op, "CMDLINE" | "PACKAGE") {
         let pid = words
             .next()
             .and_then(|v| v.parse::<i32>().ok())
@@ -369,11 +385,6 @@ pub(super) fn transaction(path: &Path, frame: &str) -> io::Result<String> {
                 .try_exists()
                 .map(|present| !present)
         };
-        if op == "DEPARTED" {
-            return Ok(
-                (matches!(super::proc_state_char_rs(pid), 'Z' | 'X' | 'x') || gone()?).to_string(),
-            );
-        }
         if op == "PACKAGE" {
             let uid = words
                 .next()
@@ -599,7 +610,7 @@ pub(super) fn transaction(path: &Path, frame: &str) -> io::Result<String> {
     Ok(result)
 }
 fn state(socket: &str) -> io::Result<PathBuf> {
-    let path = std::env::var_os("SPEEDBACKUP_CGROUP_FREEZER_STATE_FILE")
+    let path = crate::session_config::inputs().os_speedbackup_cgroup_freezer_state_file()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or(Path::new(socket).parent().ok_or_else(invalid)?.join(NAME));
@@ -867,6 +878,10 @@ fn identity(pid: i32) -> Option<(i32, u64)> {
         .then_some((uid, birth))
 }
 fn restore(row: &Row<'_>, timeout: i64) -> io::Result<&'static str> {
+    // Startup rollback never waits on the session STOP budget.
+    restore_before(row, timeout, Instant::now(), false)
+}
+fn restore_before(row: &Row<'_>, timeout: i64, removal_deadline: Instant, final_owner: bool) -> io::Result<&'static str> {
     let path = decode(row.path);
     let file = Path::new(&path);
     let target = match row.original {
@@ -899,6 +914,24 @@ fn restore(row: &Row<'_>, timeout: i64) -> io::Result<&'static str> {
         }
     } else if !file.try_exists()? || file.ends_with("cgroup.freeze") {
         // A leaf which survived process death may now be owned by a different task.
+        if Instant::now() < removal_deadline && row.birth > 0 && row.owner == "restore_app_scope"
+            && file.ends_with(format!("uid_{}/pid_{}/cgroup.freeze", row.uid, row.pid))
+            && super::valid_thaw_control(&path, true)
+        {
+            super::cgroup_lease::wait_for_unlink(file, removal_deadline);
+            if pid.try_exists()? { return Err(invalid()); }
+        }
+        if final_owner && row.primary() && target == "0" && row.birth > 0
+            && file.ends_with("cgroup.freeze") && file.try_exists()?
+        {
+            match super::backup_scope::release_empty_owned_leaf(
+                row.pkg, row.pid, row.uid, row.birth, file, row.token,
+            ) {
+                Ok(true) => return Ok("restored"),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
         return if !file.try_exists()? {
             Ok("missing")
         } else {
@@ -933,7 +966,7 @@ fn restore(row: &Row<'_>, timeout: i64) -> io::Result<&'static str> {
     } else if !file.ends_with("cgroup.procs") {
         return Err(invalid());
     }
-    if super::cmd_thaw_pid(row.pid, &path, target, timeout) == 0 {
+    if super::cmd_thaw_path_internal(row.pid, &path, target.as_bytes()[0] as char, timeout, true) == 0 {
         Ok("restored")
     } else {
         Err(invalid())
@@ -943,17 +976,70 @@ pub(super) fn thaw(frame: &str) -> i32 {
     let Ok((timeout, rows)) = frame_rows(frame) else {
         return 64;
     };
-    restore_rows(timeout, &rows, &vec![false; rows.len()])
+    restore_rows(timeout, &rows, &vec![false; rows.len()], false)
 }
-fn restore_rows(timeout: i64, rows: &[Row<'_>], held: &[bool]) -> i32 {
+// A resumed client can synchronously call a sibling provider immediately.
+// Reopen receiving Binder endpoints before scheduling the first live leaf.
+// Only a final, journal-backed primary release may prepare a leaf. Original
+// freezes, shared rows and uncertain identities retain normal recovery.
+fn prepare_binder(row: &Row<'_>, held: bool, rollback: bool) -> Option<super::BinderStatus> {
+    if held || !row.primary() || row.original != "0" || row.pid <= 1 || row.birth == 0
+        || row.uid < 10000 || row.uid / 100000 != row.user { return None; }
+    let path = decode(row.path);
+    let file = Path::new(&path);
+    if !file.ends_with(format!("uid_{}/pid_{}/cgroup.freeze", row.uid, row.pid))
+        || !super::valid_thaw_control(&path, true)
+        || super::cg_v2_dir_for_pid(row.pid)?.join("cgroup.freeze") != file
+        || fs::read_to_string(file).ok()?.trim() != "1" { return None; }
+    let t = super::snapshot_package_target(row.pid, row.pkg, row.user)?;
+    if t.uid != row.uid || t.start_time != row.birth { return None; }
+    // Opening or cloning the device can take the cache mutex. Do it
+    // before journal admission, then revalidate under lock through ioctl.
+    let mut device = Some(super::LeafBinder::open()?);
+    let start = std::time::Instant::now();
+    let (journal, acquired) = super::cgroup_lease::binder_release_lease(&t, file).ok()??;
+    if fs::read_to_string(file).ok()?.trim() != "1"
+        || super::cg_v2_dir_for_pid(row.pid)?.join("cgroup.freeze") != file
+        || identity(row.pid) != Some((row.uid, row.birth))
+        || !super::snapshot_package_target(row.pid, row.pkg, row.user)?.same_as(&t) { return None; }
+    let at = std::time::Instant::now();
+    let st = super::binder_barrier(row.pid, rollback, 0, &mut None, None, &mut device);
+    drop(journal);
+    let done = std::time::Instant::now();
+    if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+        super::guard_profile(format_args!(
+            "CGFREEZER_RELEASE_LOCK rollback={rollback} acquireUs={} verifyUs={} ioctlDropUs={} heldUs={}",
+            (acquired - start).as_micros(), (at - acquired).as_micros(),
+            (done - at).as_micros(), (done - acquired).as_micros()));
+    }
+    st.ok.then_some(st)
+}
+
+fn restore_rows(timeout: i64, rows: &[Row<'_>], held: &[bool], final_stop: bool) -> i32 {
     let mut order = (0..rows.len()).collect::<Vec<_>>();
     order.sort_by_key(|i| rows[*i].pid >= 0);
+    // Share one bounded deletion wait across all rows, even for a long session.
+    let removal_deadline = Instant::now() + Duration::from_millis(timeout.clamp(0, 40) as u64);
     let mut results = vec!["failed"; rows.len()];
+    let prepared: Vec<_> = rows.iter().zip(held).map(|(row, &shared)| {
+        if final_stop { prepare_binder(row, shared, false) } else { None }
+    }).collect();
+    if final_stop {
+        super::cgfreezer_println(format_args!("CGFREEZER_THAW_BINDER_READY count={}",
+            prepared.iter().flatten().count()));
+    }
     for i in order {
         results[i] = if held[i] {
             "shared"
         } else {
-            restore(&rows[i], timeout).unwrap_or("failed")
+            let undo = prepared[i].is_some();
+            let result = restore_before(&rows[i], timeout, removal_deadline, final_stop).unwrap_or("failed");
+            // Never refreeze a replacement or an already released leaf.
+            if undo && result == "failed" {
+                let rolled_back = prepare_binder(&rows[i], false, true).is_some();
+                super::cgfreezer_println(format_args!("CGFREEZER_BINDER_UNDO ok={rolled_back}"));
+            }
+            result
         };
     }
     let mut failed = 0;
@@ -1045,8 +1131,13 @@ fn check_leaf(op: &str, fields: &str) -> io::Result<bool> {
     if pid <= 1 || uid < 10000 || birth == 0 || !super::is_valid_pkg_name(pkg) {
         return Err(invalid());
     }
-    let target =
-        super::snapshot_for_uid(pid, pkg, uid / 100000, Some(uid)).map_err(|_| invalid())?;
+    let target = match super::snapshot_for_uid(pid, pkg, uid / 100000, Some(uid)) {
+        Ok(target) => target,
+        // A failed observation is a negative answer, never a receipt.
+        // Only a later independent proof of departure may retire this birth.
+        Err(-2 | -4 | -5) if op == "INHERITED" => return Ok(false),
+        Err(_) => return Err(invalid()),
+    };
     if target.start_time != birth || (!name.is_empty() && name != target.process) {
         return Ok(false);
     }
@@ -1220,7 +1311,7 @@ pub(super) fn finish(socket: &str, frame: &str) -> i32 {
         let _guard = journal_lock(&path)?;
         let raw = read(&path)?;
         let (rows, held, next) = release_plan(&raw, &requested)?;
-        let rc = restore_rows(timeout, &rows, &held);
+        let rc = restore_rows(timeout, &rows, &held, true);
         if rc != 0 {
             return Ok(rc);
         }

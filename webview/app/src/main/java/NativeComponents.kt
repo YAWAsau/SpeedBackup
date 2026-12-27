@@ -1,5 +1,7 @@
 package io.github.yawasau.speedbackup.webview
 
+import androidx.compose.foundation.background
+
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.basic.ArrowUpDown
 import top.yukonga.miuix.kmp.icon.basic.ArrowRight
@@ -20,6 +22,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.graphics.Color
@@ -241,9 +244,13 @@ internal fun isBackLabel(text:String) = text.startsWith("返回") || text=="Back
 }
 
 /** A single renderer choice shared by editors, menus and confirmation dialogs. */
-@Composable internal fun NativeComponentDialog(show:Boolean,style:String,background:Color,text:Color,onDismissRequest:()->Unit,onDismissFinished:()->Unit,dismissible:Boolean=true,content:@Composable ()->Unit) {
+@Composable internal fun NativeComponentDialog(show:Boolean,style:String,background:Color,text:Color,onDismissRequest:()->Unit,onDismissFinished:()->Unit,dismissible:Boolean=true,bottomSheet:Boolean=false,content:@Composable ()->Unit) {
     // A navigation snapshot must never create a separate interactive window.
     if(!LocalNativeNavigationActive.current)return
+    if(bottomSheet){
+        NativeMenuSheet(show,text,dismissible,onDismissRequest,onDismissFinished,content)
+        return
+    }
     if(LocalNativeMaterial.current){MaterialComponentDialog(show,onDismissRequest,onDismissFinished,dismissible,content);return}
 
     var requested by remember { mutableStateOf(false) }
@@ -257,7 +264,9 @@ internal fun isBackLabel(text:String) = text.startsWith("返回") || text=="Back
         insideMargin=DpSize(0.dp,0.dp),largeScreen=true){
         // Consume Back in this window before the library's dismiss animation.
         NavigationBackHandler(state=rememberNavigationEventState(currentInfo=NavigationEventInfo.None),isBackEnabled=show&&!dismissible,onBackCompleted={})
-        CompositionLocalProvider(LocalNativeBackdrop provides null,LocalNativeSurfaceBacked provides false){content()}
+        CompositionLocalProvider(LocalNativeBackdrop provides null,LocalNativeSurfaceBacked provides false){
+            content()
+        }
     }
 }
 
@@ -422,4 +431,54 @@ internal fun isBackLabel(text:String) = text.startsWith("返回") || text=="Back
 @Composable internal fun NativeSettingsCard(style:String,color:Color,text:Color,backdrop:Backdrop?=LocalNativeBackdrop.current,content:@Composable ColumnScope.()->Unit){
     if(LocalNativeMaterial.current)Column(Modifier.fillMaxWidth(),content=content)
     else NativeComponentCard(style,color,text,backdrop=backdrop,content=content)
+}
+
+// The caller owns navigation, insets and scrolling. Both styles use nativeTextStyle.
+@Composable internal fun NativePageHeading(
+    title:String, ink:Color, scale:Float, modifier:Modifier=Modifier,
+    subtitle:String="", trailing:(@Composable ()->Unit)?=null
+) {
+    val spec=nativeUiStyle()
+    Column(modifier) {
+        val titleStyle=nativeTextStyle(ink,spec.titleSize.sp,spec.titleWeight,scale)
+        if(trailing==null) BasicText(title,Modifier.semantics{heading()},style=titleStyle)
+        else Row(verticalAlignment=Alignment.CenterVertically) {
+            BasicText(title,Modifier.weight(1f).semantics{heading()},style=titleStyle)
+            trailing()
+        }
+        NativePageSubtitle(subtitle,ink,scale)
+    }
+}
+
+@Composable internal fun NativePageSubtitle(value:String,ink:Color,scale:Float) {
+    if(value.isNotBlank()) BasicText(value,style=nativeTextStyle(ink,16.sp,FontWeight.Normal,scale))
+}
+
+@Composable internal fun NativeSectionHeading(label:String,ink:Color,scale:Float) {
+    val inset=nativeSectionInset(LocalNativeMaterial.current)
+    BasicText(label,Modifier.padding(start=inset,end=inset,top=4.dp).semantics{heading()},
+        style=nativeTextStyle(ink.copy(alpha=.78f),13.sp,FontWeight.Medium,scale).copy(
+            shadow=if(ink.luminance()>.5f) androidx.compose.ui.graphics.Shadow(Color.Black.copy(alpha=.45f),blurRadius=3f) else null))
+}
+
+// A short badge consumes only its measured width. Bound long translations so
+// that the title and summary always have room. These rows have no click action.
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class,androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
+@Composable internal fun NativeStatusPreference(title:String,summary:String,badge:@Composable ()->Unit) {
+    // Miuix measures endActions at its intrinsic width and caps it against the
+    // row. A second fraction here would shrink the text itself, not the row.
+    if(LocalNativeMaterial.current) {
+        val colors=androidx.compose.material3.MaterialTheme.colorScheme
+        val (index,count)=LocalMaterialSegment.current
+        androidx.compose.material3.ListItem(
+            content={androidx.compose.material3.Text(title,style=materialScaled(androidx.compose.material3.MaterialTheme.typography.bodyLarge))},
+            supportingContent=if(summary.isBlank()) null else {{androidx.compose.material3.Text(summary,style=materialScaled(androidx.compose.material3.MaterialTheme.typography.bodyMedium))}},
+            leadingContent={NativeSettingIcon()}, trailingContent={Box(Modifier.widthIn(max=160.dp)){badge()}},
+            verticalAlignment=Alignment.CenterVertically,
+            shapes=androidx.compose.material3.ListItemDefaults.segmentedShapes(index,count),
+            colors=androidx.compose.material3.ListItemDefaults.colors(containerColor=if(LocalNativeSurfaceBacked.current)Color.Transparent else colors.surfaceBright,contentColor=colors.onSurface,supportingContentColor=colors.onSurfaceVariant))
+    } else NativePreferenceScale {
+        top.yukonga.miuix.kmp.basic.BasicComponent(title=title,summary=summary.ifBlank{null},
+            insideMargin=PaddingValues(16.dp),startAction=nativeSettingIconSlot(true),endActions={badge()})
+    }
 }

@@ -69,7 +69,7 @@ fn sequence(root: &Path, name: &str) -> io::Result<String> {
                         .map_err(io::Error::other)?
                         .as_nanos();
                     let n = u64::try_from(stamp).map_err(io::Error::other)?;
-                    eprintln!("DEBUG_SEQUENCE_RECOVERED name={name} next={n}");
+                    log::warn!("DEBUG_SEQUENCE_RECOVERED name={name} next={n}");
                     n
                 }
             }

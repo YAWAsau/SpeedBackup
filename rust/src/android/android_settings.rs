@@ -484,6 +484,115 @@ fn component(s: &str) -> bool {
                 .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '$'))
     })
 }
+// Some IMMS implementations publish the replacement after the stop receipt.
+// Only a transition from the saved value during this stop is evidence. Never
+// start a new observation window during extraction, release or a batch retry.
+fn settle_stopped_ime(
+    saved: &str, mut current: String, mut sample: impl FnMut(u64) -> Option<String>,
+) -> String {
+    for delay in [4, 8, 16, 32] {
+        if current != saved { break; }
+        let Some(next) = sample(delay) else { break };
+        current = next;
+    }
+    current
+}
+pub(crate) fn stopped_ime(socket: &str, user: &str, saved: &str) -> Result<String> {
+    let first = default_ime(socket, user)?;
+    let until = Instant::now() + Duration::from_millis(100);
+    Ok(settle_stopped_ime(saved, first, |delay| {
+        let delay = Duration::from_millis(delay);
+        if Instant::now() + delay >= until { return None; }
+        std::thread::sleep(delay);
+        let left = until.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if left == 0 { return None; }
+        let next = Provider { socket, get_ms: left, put_ms: 4000 }
+            .call("settingsGet", user, "secure", "default_input_method", None).ok()?;
+        (Instant::now() < until).then_some(next)
+    }))
+}
+#[test]
+fn ime_stop_observes_only_the_first_bounded_transition() {
+    let saved = "com.keys/.Main";
+    let fallback = "com.vendor/.Other";
+    let mut delays = Vec::new();
+    assert_eq!(settle_stopped_ime(saved, fallback.into(), |_| panic!("already switched")), fallback);
+    assert_eq!(settle_stopped_ime(saved, saved.into(), |delay| {
+        delays.push(delay);
+        Some(if delay < 16 { saved } else { fallback }.into())
+    }), fallback);
+    assert_eq!(delays, [4, 8, 16]);
+    delays.clear();
+    assert_eq!(settle_stopped_ime(saved, saved.into(), |delay| {
+        delays.push(delay);
+        Some(saved.into())
+    }), saved);
+    assert_eq!(delays, [4, 8, 16, 32]);
+    assert_eq!(settle_stopped_ime(saved, saved.into(), |delay| {
+        assert_eq!(delay, 4);
+        None
+    }), saved);
+}
+// The observed replacement is the only value a retry may overwrite. A
+// different IME selected while the restore was running belongs to the user.
+fn ime_needs_set(saved: &str, fallback: Option<&str>, current: &str) -> Result<bool> {
+    if !component(saved) { return Err(74); }
+    if current == saved { return Ok(false); }
+    if !component(current) || fallback != Some(current) { return Err(74); }
+    Ok(true)
+}
+fn check_ime_selection(saved: &str, fallback: &mut Option<String>, current: &str) -> Result<bool> {
+    // A different, valid user selection revokes the old replacement even
+    // if a later retry happens to see that replacement again.
+    if component(current) && fallback.as_deref() != Some(current) { *fallback = None; }
+    ime_needs_set(saved, fallback.as_deref(), current)
+}
+pub(crate) fn reselect_ime(socket: &str, user: &str, saved: &str, fallback: &mut Option<String>) -> Result<bool> {
+    decimal(user)?;
+    let mut needs_set = || check_ime_selection(saved, fallback, &default_ime(socket, user)?);
+    if !needs_set()? { return Ok(false); }
+    let provider = Provider { socket, get_ms: 2000, put_ms: 4000 };
+    let legacy = matches!(crate::session_config::inputs().text_sdk().as_deref(), Ok("26" | "27" | "28"));
+    let run = |verb, arg| {
+        if legacy {
+            if provider.current()? != user { return Err(74); }
+            command(&["input_method", "ime", verb, arg], 4000).map_err(|_| 74)
+        } else {
+            command(&["input_method", "ime", verb, "--user", user, arg], 4000).map_err(|_| 74)
+        }
+    };
+    // Do not enable a removed/disabled IME, and do not trust cmd's exit
+    // status alone. Some ROMs report success without selecting the IME.
+    let enabled = if legacy {
+        if provider.current()? != user { return Err(74); }
+        command(&["input_method", "ime", "list", "-s"], 4000)
+    } else {
+        command(&["input_method", "ime", "list", "-s", "--user", user], 4000)
+    }.map_err(|_| 74)?;
+    if !enabled.lines().any(|id| id.trim() == saved) { return Err(74); }
+    // Listing services is a separate, potentially slow Binder operation.
+    if !needs_set()? { return Ok(false); }
+    let _ = run("set", saved);
+    if needs_set()? { return Err(74); }
+    Ok(true)
+}
+#[test]
+fn ime_retry_never_overwrites_an_unobserved_selection() {
+    let saved = "com.keys/.Main";
+    let fallback = "com.vendor/.Fallback";
+    assert_eq!(ime_needs_set(saved, None, saved), Ok(false));
+    assert_eq!(ime_needs_set(saved, Some(fallback), saved), Ok(false));
+    assert_eq!(ime_needs_set(saved, Some(fallback), fallback), Ok(true));
+    assert!(ime_needs_set(saved, None, fallback).is_err());
+    assert!(ime_needs_set(saved, Some(fallback), "com.keys/.Other").is_err());
+    assert!(ime_needs_set(saved, Some(fallback), "com.other/.Keyboard").is_err());
+    assert!(ime_needs_set("invalid", Some(fallback), fallback).is_err());
+    assert!(ime_needs_set(saved, Some("null"), "null").is_err());
+    let mut observed = Some(fallback.to_owned());
+    assert!(check_ime_selection(saved, &mut observed, "com.other/.Keyboard").is_err());
+    assert!(check_ime_selection(saved, &mut observed, fallback).is_err());
+    assert_eq!(check_ime_selection(saved, &mut observed, saved), Ok(false));
+}
 impl InputServices {
     pub(crate) fn capture(socket: String, selected: impl FnOnce(&str) -> bool) -> Result<Self> {
         let provider = Provider {
@@ -527,16 +636,16 @@ impl InputServices {
                 .and_then(|_| put("accessibility_enabled", "1"))
                 .is_err()
             {
-                eprintln!("INPUT_RESTORE_FAILED accessibility");
+                log::warn!("INPUT_RESTORE_FAILED accessibility");
             }
         }
         if let Some(ime) = self.ime.take() {
             for action in ["enable", "set"] {
                 // Android 9 has no --user option. Never issue an implicit-user
                 // command after a switch away from the captured user.
-                let result = if matches!(std::env::var("sdk").as_deref(), Ok("26" | "27" | "28")) {
+                let result = if matches!(crate::session_config::inputs().text_sdk().as_deref(), Ok("26" | "27" | "28")) {
                     if p.current().as_ref() != Ok(&self.user) {
-                        eprintln!("INPUT_RESTORE_SKIPPED user_changed");
+                        log::warn!("INPUT_RESTORE_SKIPPED user_changed");
                         break;
                     }
                     command(&["input_method", "ime", action, &ime], 4000)
@@ -547,11 +656,11 @@ impl InputServices {
                     )
                 };
                 if result.is_err() {
-                    eprintln!("INPUT_RESTORE_FAILED ime {action}");
+                    log::warn!("INPUT_RESTORE_FAILED ime {action}");
                 }
             }
             if put("default_input_method", &ime).is_err() {
-                eprintln!("INPUT_RESTORE_FAILED default ime");
+                log::warn!("INPUT_RESTORE_FAILED default ime");
             }
         }
     }

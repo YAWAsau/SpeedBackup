@@ -1,8 +1,6 @@
 //! Diagnostics are side effects only. Never serialize argv, URLs, IPC bodies or Error::Display.
 use std::{
-    fs::OpenOptions,
-    io::{self, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io,
     path::Path,
 };
 
@@ -70,18 +68,6 @@ fn line(op: &str, target: &str, e: &io::Error) -> String {
         e.kind()
     )
 }
-fn append(path: &Path, record: &str) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .append(true)
-        .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
-        .open(path)?;
-    let m = file.metadata()?;
-    if !m.is_file() || m.uid() != 0 || m.nlink() != 1 || m.mode() & 0o022 != 0 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    file.write_all(record.as_bytes())
-}
-#[cold]
 pub(crate) fn report(op: &'static str, target: &str, e: &io::Error) {
     let record = line(op, target, e);
     #[cfg(test)]
@@ -95,7 +81,7 @@ pub(crate) fn report(op: &'static str, target: &str, e: &io::Error) {
     }) {
         return;
     }
-    if let Some(path) = std::env::var_os("SPEED_DEBUG_ERR_LOG") {
+    if let Some(path) = crate::session_config::inputs().os_speed_debug_err_log() {
         let p = Path::new(&path);
         if p.is_absolute()
             && p.ends_with("stderr.log")
@@ -106,26 +92,11 @@ pub(crate) fn report(op: &'static str, target: &str, e: &io::Error) {
                         .parent()
                         .is_some_and(|base| base.ends_with(".speedbackup/debug"))
             })
-            && append(p, &record).is_ok()
         {
-            return;
+            return crate::sblog::at(p,false,||log::warn!("{record}"));
         }
     }
-    // Deployment and the controller can run before a session stderr log exists.
-    #[cfg(target_os = "android")]
-    if let Ok(msg) = std::ffi::CString::new(record) {
-        #[link(name = "log")]
-        extern "C" {
-            fn __android_log_write(
-                prio: i32,
-                tag: *const std::ffi::c_char,
-                text: *const std::ffi::c_char,
-            ) -> i32;
-        }
-        unsafe {
-            __android_log_write(3, c"SpeedBackupIO".as_ptr(), msg.as_ptr());
-        }
-    }
+    log::warn!("{record}");
 }
 #[cfg(test)]
 thread_local! {static RECORDS:std::cell::RefCell<Option<Vec<String>>>=const{std::cell::RefCell::new(None)};}
@@ -155,13 +126,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("io-trace-{}", std::process::id()));
         std::fs::create_dir(&dir)?;
         let p = dir.join("stderr.log");
-        assert!(append(&p, "missing").is_err());
+        assert!(crate::sblog::open(&p, false).is_err());
         let link = dir.join("link");
         std::fs::File::create_new(&p)?;
         std::os::unix::fs::symlink(&p, &link)?;
-        assert!(append(&link, "bad").is_err());
+        assert!(crate::sblog::open(&link, false).is_err());
         std::fs::hard_link(&p, dir.join("alias"))?;
-        assert!(append(&p, "bad").is_err());
+        assert!(crate::sblog::open(&p, false).is_err());
         assert!(std::fs::read(&p)?.is_empty());
         std::fs::remove_dir_all(dir)
     }

@@ -40,6 +40,17 @@ final class AudioPlaybackGuard {
     // Never cache the user, playback state or permission to freeze.
     private static volatile String lastValidPackage;
 
+    static Set<String> pickerPlaying(int user) throws Exception {
+        if (SsaidUtil.playbackSkipDisabled()) return Collections.emptySet();
+        Snapshot snapshot = watch(user).snapshot;
+        return new HashSet<>(snapshot.playing);
+    }
+
+    // Start the existing callback-backed watch. No package decision is cached.
+    static void warm(int user) throws Exception {
+        watch(user);
+    }
+
     static State state(int user,String pkg) {
         if (pkg == null) return State.UNKNOWN;
         if (!pkg.equals(lastValidPackage)) {
@@ -49,7 +60,13 @@ final class AudioPlaybackGuard {
         try { Snapshot s=watch(user).snapshot; return !s.ready?State.UNKNOWN:s.playing.contains(pkg)?State.PLAYING:State.IDLE; }
         catch(Throwable e) { return State.UNKNOWN; }
     }
-    static boolean blocks(int user,String pkg) { return state(user,pkg)!=State.IDLE; }
+    static boolean blocks(int user,String pkg) {
+        State current=state(user,pkg);
+        // Never cache permission to stop a package across jobs. Unknown
+        // identity or playback state still blocks destructive actions.
+        if(current!=State.PLAYING) return current!=State.IDLE;
+        return !SsaidUtil.playbackSkipDisabled();
+    }
     static String status(int user,String pkg) { return "AUDIO_PLAYBACK "+state(user,pkg).name().toLowerCase(Locale.ROOT)+"\n"; }
     static String start(int user,String path) {
         try {

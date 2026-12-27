@@ -31,7 +31,6 @@ final class AppWakeBlockUtil {
     private static final String PROCESS_SESSION_ID = android.os.Process.myPid() + "-" + PROCESS_START_MS;
     private static final String OP_RUN_IN_BACKGROUND = "RUN_IN_BACKGROUND";
     private static final String OP_RUN_ANY_IN_BACKGROUND = "RUN_ANY_IN_BACKGROUND";
-    private static final String STATE_DIR = RunStateCleanup.Resource.WAKE.statePath();
     private static final long STATE_TTL_MS = 24L * 60L * 60L * 1000L;
 
 
@@ -63,7 +62,7 @@ final class AppWakeBlockUtil {
     }
 
     static synchronized String restorePersistedObserverToken(int observerToken, String reason, int expectedUserId, String expectedPackageName) {
-        File[] files = stateDir().listFiles();
+        File[] files = RunStateCleanup.Resource.WAKE.entries();
         StringBuilder out = new StringBuilder();
         int matched = 0, restored = 0, invalid = 0;
         if (files != null) for (File file : files) {
@@ -106,8 +105,7 @@ final class AppWakeBlockUtil {
 
     static synchronized String restorePersistedAll(String reason) {
         StringBuilder out = new StringBuilder();
-        File dir = stateDir();
-        File[] files = dir.listFiles();
+        File[] files = RunStateCleanup.Resource.WAKE.entries();
         int total = 0;
         int restored = 0;
         if (files != null) {
@@ -135,7 +133,7 @@ final class AppWakeBlockUtil {
         long ttl = ttlMs < 0L ? STATE_TTL_MS : ttlMs;
         long now = System.currentTimeMillis();
         StringBuilder out = new StringBuilder();
-        File[] files = stateDir().listFiles();
+        File[] files = RunStateCleanup.Resource.WAKE.entries();
         int total = 0;
         int stale = 0;
         int restored = 0;
@@ -710,7 +708,7 @@ final class AppWakeBlockUtil {
     }
 
     private static File stateDir() {
-        File dir = new File(STATE_DIR);
+        File dir = new File(RunStateCleanup.Resource.WAKE.statePath());
         try { if (!dir.isDirectory()) dir.mkdirs(); } catch (Throwable ignored) {}
         return dir;
     }
@@ -721,7 +719,7 @@ final class AppWakeBlockUtil {
     }
 
     private static File findStateByWakeToken(int token, int expectedUserId, String expectedPackageName) {
-        File[] files = stateDir().listFiles();
+        File[] files = RunStateCleanup.Resource.WAKE.entries();
         if (files == null) return null;
         File best = null;
         long bestTime = Long.MIN_VALUE;
@@ -741,7 +739,7 @@ final class AppWakeBlockUtil {
 
 
     private static File findStateByPackage(int userId, String packageName) {
-        File[] files = stateDir().listFiles();
+        File[] files = RunStateCleanup.Resource.WAKE.entries();
         if (files == null) return null;
         File best = null;
         long bestTime = Long.MIN_VALUE;
@@ -784,7 +782,7 @@ final class AppWakeBlockUtil {
     }
 
     private static int countPersistentStates() {
-        File[] files = stateDir().listFiles();
+        File[] files = RunStateCleanup.Resource.WAKE.entries();
         if (files == null) return 0;
         int n = 0;
         for (File f : files) {

@@ -84,6 +84,7 @@ public final class InstallAutoRestoreGuard {
         },"install-auto-restore-exit"));
     }
     interface Backend {
+        boolean inactiveClone() throws Exception;
         String read() throws Exception;
         void live(boolean enabled) throws Exception;
         void persist(String value) throws Exception;
@@ -101,7 +102,10 @@ public final class InstallAutoRestoreGuard {
             original=value.equals("null")?null:value;dirty=true;close();
         }
         synchronized void begin() throws Exception {
-            recover();original=backend.read();
+            recover();
+            // A pending journal must be restored even when the profile is inactive.
+            if(backend.inactiveClone())return;
+            original=backend.read();
             if(original!=null&&!original.equals("0")&&!original.equals("1"))throw new IOException("setting");
             if("0".equals(original))return;
             // Create private from the first byte, independent of the daemon's
@@ -138,11 +142,22 @@ public final class InstallAutoRestoreGuard {
         AndroidBackend(int user)throws Exception {
             if(!HiddenApiBypassBridge.installExemptionsOnce())throw new IOException("hidden api");
             this.user=user;
-            resolver=new FakeContext(HiddenApiHelper.getContext(),true,user,false).getContentResolver();
+            resolver=new FakeContext(HiddenApiHelper.getContext(),true).getContentResolver();
             IBinder binder=(IBinder)Class.forName("android.os.ServiceManager").getMethod("getService",String.class).invoke(null,"backup");
             if(binder==null)throw new IOException("backup service");
             service=Class.forName("android.app.backup.IBackupManager$Stub").getMethod("asInterface",IBinder.class).invoke(null,binder);
         }
+        static boolean inactiveClone(Object manager,int target)throws Exception {
+            if(target!=999)return false;
+            // Not ready alone may just mean the service is starting. Unknown
+            // APIs retain the normal pause/readback path, never imply success.
+            try {
+                Class<?> type=manager.getClass();
+                return Boolean.FALSE.equals(type.getMethod("isUserReadyForBackup",int.class).invoke(manager,target))
+                    && Boolean.FALSE.equals(type.getMethod("isBackupServiceActive",int.class).invoke(manager,target));
+            } catch(NoSuchMethodException unsupported) { return false; }
+        }
+        public boolean inactiveClone()throws Exception {return inactiveClone(service,user);}
         Bundle extras(){Bundle b=new Bundle();b.putInt("_user",user);return b;}
         public String read(){Bundle b=resolver.call(Uri.parse("content://settings"),"GET_secure","backup_auto_restore",extras());if(b==null)throw new IllegalStateException("settings");return b.getString("value");}
         public void persist(String value){Bundle b=extras();b.putString("value",value);resolver.call(Uri.parse("content://settings"),"PUT_secure","backup_auto_restore",b);}

@@ -9,7 +9,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.MaterialTheme
@@ -33,7 +32,9 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.*
 
-private data class ReplayFrame(val time:Long,val lines:List<AnnotatedString>,val progress:JSONObject?)
+private const val PRODUCER_LEVEL_VERSION=5
+private data class ReplayLine(val text:AnnotatedString,val level:Int)
+private data class ReplayFrame(val time:Long,val lines:List<ReplayLine>,val progress:JSONObject?)
 private data class ReplayPage(val frames:List<ReplayFrame>,val next:Long,val done:Boolean,val status:String)
 
 // Only numeric results survive navigation. The source is an immutable committed recording.
@@ -54,18 +55,20 @@ private class ReplayReader(val api:NativeChrome.HistoryReader,val epoch:String,v
         }while(!part.done)
         return ReplayCounts(warnings,failures)
     }
-    private val batch=ArrayList<AnnotatedString>()
-    private val decoder=NativeLogDecoder({text,runs->
+    private val batch=ArrayList<ReplayLine>()
+    private var recordedLevel:Int?=null
+    private val decoder=NativeLogDecoder({text,runs,severity->
         if(NativeConsolePage.isControl(text))return@NativeLogDecoder
+        val level=recordedLevel ?: severity ?: classifyLogAnomaly(text)
         if(anomaliesOnly){
-            when(classifyLogAnomaly(text)){
+            when(level){
                 0->return@NativeLogDecoder
                 1->warnings++
                 else->failures++
             }
             if(countOnly)return@NativeLogDecoder
         }
-        batch+=buildAnnotatedString {
+        val line=buildAnnotatedString {
             if(runs.isEmpty())append(text)
             for(run in runs){
                 val base=if(run.color==0L)ink else Color(run.color.toInt())
@@ -74,6 +77,7 @@ private class ReplayReader(val api:NativeChrome.HistoryReader,val epoch:String,v
                 withStyle(SpanStyle(color=color,fontWeight=FontWeight(run.weight))){append(run.text)}
             }
         }
+        batch+=ReplayLine(line,level)
     },{})
     fun page(offset:Long):ReplayPage{
         fun read(filter:String)=api.get(epoch,"schedule-history-log?id=$id&filter=$filter&offset=$offset&limit=512")
@@ -93,7 +97,15 @@ private class ReplayReader(val api:NativeChrome.HistoryReader,val epoch:String,v
         for(i in 0 until events.length()){
             val event=events.getJSONObject(i)
             val progress=if(event.getString("type")=="progress")event else null
-            if(progress==null)decoder.bytes(event.getString("text").toByteArray())
+            if(progress==null){
+                recordedLevel=if(body.optInt("levelVersion")==PRODUCER_LEVEL_VERSION)when(event.optString("level")){
+                    "info"->0
+                    "warn"->1
+                    "error"->2
+                    else->null
+                }else null
+                decoder.bytes(event.getString("text").toByteArray())
+            }
             if(done&&i==events.length()-1)decoder.bytes(byteArrayOf(),true)
             if(!countOnly && (!anomaliesOnly || batch.isNotEmpty()))
                 frames+=ReplayFrame(event.getLong("dtMs"),batch.toList(),progress)
@@ -131,30 +143,47 @@ private class ReplayReader(val api:NativeChrome.HistoryReader,val epoch:String,v
     val countState=remember(epoch){mutableStateMapOf<String,ReplayCounts?>()}
     var failure by remember{mutableStateOf(false)}
     var copying by remember{mutableStateOf(false)}
-    var expanded by remember{mutableStateOf(false)}
-    var errors by remember{mutableStateOf(false)}
-    var speed by remember{mutableIntStateOf(1)}
-    var playing by remember{mutableStateOf(true)}
+    val scopeId=data.optString("resumeSession")
+    var replayFlags by rememberResumeInt(scopeId,"schedule:$view:flags")
+    var expanded by remember{mutableStateOf(replayFlags and 1 != 0)}
+    var errors by remember{mutableStateOf(replayFlags and 2 != 0)}
+    var speed by remember{mutableIntStateOf((replayFlags ushr 3).takeIf{it in setOf(1,4,16,64)}?:1)}
+    var playing by remember{mutableStateOf(replayFlags and 4 == 0)}
+    if(!list)LaunchedEffect(expanded,errors,speed,playing){
+        replayFlags=(if(expanded)1 else 0)+(if(errors)2 else 0)+(if(playing)0 else 4)+(speed shl 3)
+    }
+    var frameMark by rememberResumeInt(scopeId,"schedule:$view:frame")
     var outcome by remember(view){mutableStateOf("")}
     var ended by remember{mutableStateOf(false)}
     var restart by remember{mutableIntStateOf(0)}
-    val rows=remember{mutableStateListOf<AnnotatedString>()}
+    val allRows=remember(view){mutableStateListOf<AnnotatedString>()}
+    val flaggedRows=remember(view){mutableStateListOf<AnnotatedString>()}
+    val rows=if(expanded && errors)flaggedRows else allRows
     var progress by remember{mutableStateOf(JSONObject())}
-    val scroll=rememberLazyListState()
-    LaunchedEffect(view,expanded,errors,restart,ink){
+    val fullScroll=rememberResumeList(scopeId,"schedule:$view:full",expanded && ended && !errors)
+    val flaggedScroll=rememberResumeList(scopeId,"schedule:$view:errors",expanded && ended && errors)
+    val scroll=if(expanded && errors)flaggedScroll else fullScroll
+    // A filter changes only the visible rows. Keep the completed frame, weather
+    // and both scroll positions until a different recording or mode is loaded.
+    LaunchedEffect(view,expanded,restart,ink){
         failure=false
         try{
             if(list){
                 records=withContext(Dispatchers.IO){JSONObject(api.get(epoch,"schedule-history")).getJSONArray("records").let{a->List(a.length()){a.getJSONObject(it)}}}
-                // Same classifier as the live console. Persist only counts for the
-                // immutable recordings in this list, never decoded log data.
+                // v5 counts include records omitted from a capped replay. Only
+                // older recordings need a text scan and a local count cache.
                 val cache=withContext(Dispatchers.IO){
                     ctx.getSharedPreferences("schedule_counts_v3",android.content.Context.MODE_PRIVATE).all
                 }
                 val fresh=mutableMapOf<String,Long>()
                 for(row in records.orEmpty()){
                     val id=row.getString("id")
-                    val key="4/$id/${row.optInt("levelVersion",0)}/${row.optLong("bytes")}/${row.optLong("finishedAt")}"
+                    val version=row.optInt("levelVersion",0)
+                    if(version==PRODUCER_LEVEL_VERSION && row.optInt("warnCount",-1)>=0 && row.optInt("errorCount",-1)>=0){
+                        countState[id]=ReplayCounts(row.getInt("warnCount"),row.getInt("errorCount"))
+                        continue
+                    }
+                    val key="5/$id/$version/${row.optLong("bytes")}/${row.optLong("finishedAt")}"
                     val saved=cache[key] as? Long
                     countState[id]=replayCounts.get(key) ?: saved?.let{ReplayCounts((it ushr 32).toInt(),it.toInt())} ?: try{
                         withContext(Dispatchers.IO){
@@ -171,62 +200,88 @@ private class ReplayReader(val api:NativeChrome.HistoryReader,val epoch:String,v
                 }
                 return@LaunchedEffect
             }
-            rows.clear();ended=false
-            outcome=""
-            progress=JSONObject()
-            val reader=ReplayReader(api,epoch,view,ink,anomaliesOnly=errors)
+            ended=false
+            if(!expanded){
+                allRows.clear()
+                flaggedRows.clear()
+                outcome=""
+                progress=JSONObject()
+            }
+            val reader=ReplayReader(api,epoch,view,ink)
+            val flagged=ArrayList<AnnotatedString>()
+            val resumeFrame=if(restart==0 && !expanded)frameMark.coerceAtLeast(0) else 0
+            var frameNo=0
+            var checkpoint=android.os.SystemClock.elapsedRealtime()
             var offset=0L
             var prev=0L
             var lastFlush=0L
             val pending=ArrayList<AnnotatedString>()
             var latest:JSONObject?=null
             fun flush(){
-                if(pending.isNotEmpty()){rows.addAll(pending);pending.clear()}
+                if(pending.isNotEmpty()){allRows.addAll(pending);pending.clear()}
                 latest?.let{progress=it};latest=null
                 lastFlush=android.os.SystemClock.elapsedRealtime()
             }
             do{
-                val page=withContext(Dispatchers.IO){reader.page(offset)}
-                if(expanded)outcome=page.status
+                val page=withContext(Dispatchers.IO){
+                    reader.page(offset).also{part->
+                        if(expanded)for(frame in part.frames){
+                            for(line in frame.lines)if(line.level>0)flagged.add(line.text)
+                        }
+                    }
+                }
                 for(frame in page.frames){
                     if(!expanded){
                         val gap=(frame.time-prev).coerceIn(0,500)
-                        if(gap>0 || !playing || !visible){
+                        if(frameNo>=resumeFrame && (gap>0 || !playing || !visible)){
                             if(!playing || !visible || gap>=16L*speed || android.os.SystemClock.elapsedRealtime()-lastFlush>=16)flush()
                             snapshotFlow{playing&&visible}.first{it}
                             delay(gap/speed)
                             if(!playing || !visible)snapshotFlow{playing&&visible}.first{it}
                         }
                         prev=frame.time
+                        frameNo++
+                        val now=android.os.SystemClock.elapsedRealtime()
+                        if(frameNo>=resumeFrame && now-checkpoint>=1000){frameMark=frameNo;checkpoint=now}
                     }
-                    pending.addAll(frame.lines)
+                    frame.lines.mapTo(pending){it.text}
                     frame.progress?.let{latest=it}
                 }
-                flush()
+                if(expanded && page.done){
+                    allRows.clear()
+                    flaggedRows.clear()
+                    flaggedRows.addAll(flagged)
+                    fullScroll.requestScrollToItem((pending.size-1).coerceAtLeast(0))
+                    flaggedScroll.requestScrollToItem((flagged.size-1).coerceAtLeast(0))
+                }
+                if(page.done || (!expanded && frameNo>=resumeFrame))flush()
                 if(page.done)outcome=page.status
                 offset=page.next
             }while(!page.done)
+            if(!expanded)frameMark=frameNo
             ended=true
         }catch(e:CancellationException){throw e}
         catch(_:Exception){failure=true}
     }
-    LaunchedEffect(expanded,ended,errors){
-        if(!expanded || ended)snapshotFlow{rows.size}.collect{if(it>0)scroll.scrollToItem(it-1)}
+    LaunchedEffect(view,expanded,restart){
+        if(!expanded)snapshotFlow{allRows.size}.collect{if(it>0)scroll.scrollToItem(it-1)}
     }
+    val headerInset=nativeHeaderInset(material)
+    val sectionInset=nativeSectionInset(material)
     Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal=nativeListSideMargin),verticalArrangement=Arrangement.spacedBy(8.dp)){
-        Row(verticalAlignment=Alignment.CenterVertically){
-            NativeBackButton(t("返回"),titleInk,onClick=back)
-            BasicText(t(if(list)"執行紀錄" else "排程終端重播"),style=style(20,true,titleInk))
+        Column(Modifier.fillMaxWidth().padding(horizontal=headerInset,vertical=4.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
+            NativeBackButton(t("返回"),titleInk,Modifier.offset(x=nativeBackButtonOffset(material)),onClick=back)
+            NativePageHeading(t(if(list)"執行紀錄" else "排程終端重播"),titleInk,scale)
         }
-        if(failure)BasicText(t("無法讀取紀錄，請返回後重試。"),style=style(14,false,titleInk))
+        if(failure)BasicText(t("無法讀取紀錄，請返回後重試。"),Modifier.padding(horizontal=sectionInset),style=style(14,false,titleInk))
         if(list){
             val entries=records
-            if(!failure && entries.isNullOrEmpty())BasicText(t(if(entries==null)"讀取中…" else "尚無排程執行紀錄"),style=style(14,false,titleInk))
-            LazyColumn(verticalArrangement=Arrangement.spacedBy(10.dp)){
+            if(!failure && entries.isNullOrEmpty())BasicText(t(if(entries==null)"讀取中…" else "尚無排程執行紀錄"),Modifier.padding(horizontal=sectionInset),style=style(14,false,titleInk))
+            LazyColumn(state=rememberResumeList(scopeId,"schedule:history",entries!=null),verticalArrangement=Arrangement.spacedBy(10.dp)){
                 items(entries?.size?:0){index->
                     val row=entries!![index]
                     val status=row.optString("status")
-                    val label=when(status){"success"->"成功";"failed"->"失敗";"partial"->"部分完成";"cancelled"->"已取消";else->"略過"}
+                    val label=when(status){"deferred"->"已延後";"success"->"成功";"failed"->"失敗";"partial"->"部分完成";"cancelled"->"已取消";else->"略過"}
                     val tone=when(status){"success"->if(dark)Color(0xFF34D399) else Color(0xFF047857);"failed"->if(dark)Color(0xFFF87171) else Color(0xFFB91C1C);else->if(dark)Color(0xFFFBBF24) else Color(0xFF92400E)}
                     val stamp=SimpleDateFormat("yyyy/MM/dd HH:mm",Locale.getDefault()).format(Date(row.getLong("startedAt")))
                     val duration=android.text.format.DateUtils.formatElapsedTime(row.getLong("durationMs")/1000)
@@ -265,10 +320,10 @@ private class ReplayReader(val api:NativeChrome.HistoryReader,val epoch:String,v
                     active&&playing&&!ended&&!expanded&&!data.optBoolean("reducedMotion"),Modifier.matchParentSize())
                 Column(Modifier.fillMaxSize().padding(10.dp)){
                     FlowRow(horizontalArrangement=Arrangement.spacedBy(6.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
-                        chip(if(expanded)"動態重播" else "完整展開",expanded){expanded=!expanded;errors=false;playing=true}
+                        chip(if(expanded)"動態重播" else "完整展開",expanded){frameMark=0;expanded=!expanded;errors=false;playing=true}
                         if(expanded)chip("僅警告／錯誤",errors){errors=!errors}
                         else{
-                            chip(if(ended)"重播" else if(playing)"暫停" else "播放"){if(ended){restart++;playing=true}else playing=!playing}
+                            chip(if(ended)"重播" else if(playing)"暫停" else "播放"){if(ended){frameMark=0;restart++;playing=true}else playing=!playing}
                             chip("$speed×",true){speed=if(speed==64)1 else speed*4}
                         }
                     }
@@ -319,7 +374,7 @@ private class ReplayReader(val api:NativeChrome.HistoryReader,val epoch:String,v
                         if(clip.getItemAt(0).uri==null)"已複製日誌" else "日誌較長，已複製完整文字檔"
                     }
                     copying=false
-                    if(isActive)android.widget.Toast.makeText(ctx,t(result.getOrDefault("無法複製日誌")),android.widget.Toast.LENGTH_SHORT).show()
+                    if(isActive)NativeToastBus.show(ctx,t(result.getOrDefault("無法複製日誌")))
                 }
             }
             chip("返回",action=back)

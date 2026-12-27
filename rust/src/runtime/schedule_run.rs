@@ -1,7 +1,7 @@
 //! Admission of one immutable schedule generation. No wake before the final check.
 use super::super::{
     command_lifecycle::parent_guard, publish_file::publish_bytes_guarded, remote_control,
-    remote_link, remote_probe,
+    remote_health, remote_link, remote_probe,
 };
 use super::{parse_rule, schedule_lock, valid_id};
 use crate::unixsock::root_daemon_client::Client;
@@ -103,8 +103,8 @@ pub(super) fn retry_power(line: &str) -> bool {
     let Some(rule) = Rule::parse(line) else {
         return false;
     };
-    if let Some(state) =
-        super::super::run_scope::schedule_socket().and_then(|p| battery(p.to_str()?).ok())
+    if let Some(state) = supply().or_else(||
+        super::super::run_scope::schedule_socket().and_then(|p| daemon_battery(p.to_str()?).ok()))
     {
         return rule.check_power(&state).is_ok();
     }
@@ -148,7 +148,99 @@ fn retry_battery_percent() {
     assert_eq!(battery_percent("level: 1\nscale: 0"), None);
     assert_eq!(battery_percent("level: 101\nscale: 100"), None);
 }
-fn battery(socket: &str) -> Result<String, i32> {
+fn supply_state(capacity:&str,status:&str)->Option<String>{
+    let percent=capacity.trim().parse::<u8>().ok().filter(|v|*v<=100)?;
+    let charging=match status.trim(){
+        "Charging"|"Full"=>true,
+        "Discharging"=>false,
+        // Thermal and charging limits can leave a plugged device Not charging.
+        _=>return None,
+    };
+    Some(format!("{percent}\t{charging}"))
+}
+fn supply_event(event: &str) -> Option<String> {
+    let field = |key: &str| {
+        let mut values = event.lines().filter_map(|line| line.strip_prefix(key));
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    if field("POWER_SUPPLY_TYPE=")? != "Battery" { return None; }
+    supply_state(field("POWER_SUPPLY_CAPACITY=")?, field("POWER_SUPPLY_STATUS=")?)
+}
+#[test]
+fn supply_event_strict() {
+    let raw = "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CAPACITY=40\nPOWER_SUPPLY_STATUS=Charging\n";
+    assert_eq!(supply_event(raw).as_deref(),Some("40\ttrue"));
+    for bad in [raw.repeat(2), raw.replace("40","101"),raw.replace("Charging","Unknown"),raw.replace("Battery","USB")] {
+        assert_eq!(supply_event(&bad),None);
+    }
+}
+fn supply_at(root: &Path) -> Option<String> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    fn node(dir: &Path, name: &str) -> Option<String> {
+        let mut value = String::new();
+        fs::OpenOptions::new().read(true)
+            .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
+            .open(dir.join(name)).ok()?.take(64).read_to_string(&mut value).ok()?;
+        (value.len() < 64).then_some(value)
+    }
+    let state = |dir: &Path| supply_state(&node(dir, "capacity")?, &node(dir, "status")?);
+    // Some vendor supplies only expose the fields together in uevent.
+    let event = |dir: &Path| {
+        let mut value = String::new();
+        fs::OpenOptions::new().read(true)
+            .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
+            .open(dir.join("uevent")).ok()?.take(4096).read_to_string(&mut value).ok()?;
+        if value.len() >= 4096 { return None; }
+        supply_event(&value)
+    };
+    let battery = root.join("battery");
+    if battery.try_exists().ok()? {
+        return state(&battery).or_else(|| event(&battery));
+    }
+    // An ambiguous multi-pack device needs Android's aggregate reading.
+    let mut candidate = None;
+    for entry in fs::read_dir(root).ok()? {
+        let dir = entry.ok()?.path();
+        if node(&dir, "type")?.trim() != "Battery" { continue; }
+        if candidate.is_some() || node(&dir, "scope").is_some_and(|v| v.trim() == "Device") {
+            return None;
+        }
+        candidate = Some(dir);
+    }
+    let dir = candidate?;
+    state(&dir).or_else(|| event(&dir))
+}
+fn supply() -> Option<String> {
+    supply_at(Path::new("/sys/class/power_supply"))
+}
+#[test]
+fn supply_alternate_and_ambiguous() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("supplies-{}",std::process::id()));
+    fs::create_dir(&root)?;
+    for name in ["BAT0", "BAT1"] {
+        let dir = root.join(name);
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("type"), "Battery")?;
+        fs::write(dir.join("capacity"), "37")?;
+        fs::write(dir.join("status"), "Charging")?;
+        assert_eq!(supply_at(&root).as_deref(), (name == "BAT0").then_some("37\ttrue"));
+    }
+    fs::remove_dir_all(root)
+}
+#[test]
+fn supply_fallback(){
+    assert_eq!(supply_state("55\n","Charging\n").as_deref(),Some("55\ttrue"));
+    assert_eq!(supply_state("100","Full").as_deref(),Some("100\ttrue"));
+    assert_eq!(supply_state("0","Discharging").as_deref(),Some("0\tfalse"));
+    for (cap,status) in [("101","Full"),("-1","Charging"),("","Full"),("20","Unknown"),("30","Not charging")]{
+        assert!(supply_state(cap,status).is_none());
+    }
+}
+fn battery(socket:&str)->Result<String,i32>{
+    supply().map(Ok).unwrap_or_else(||daemon_battery(socket))
+}
+fn daemon_battery(socket: &str) -> Result<String, i32> {
     let reply = Client { socket }
         .args("hiddenapi", "backupBatteryState", &[])
         .map_err(|_| SKIP)?;
@@ -198,7 +290,16 @@ fn run(root: &Path, args: &[String]) -> Result<String, i32> {
         if !remote_link::key(&host).is_some_and(|(iface, _, _)| remote_link::lan(&iface)) {
             return Err(skip("lan"));
         }
-        remote_probe::probe(Path::new(conf), None).map_err(|e| {
+        let health = crate::session_config::inputs().text_speedbackup_remote_health_dir().unwrap_or_default();
+        let result = if health.is_empty() {
+            // Standalone admission without a controller.
+            remote_probe::probe(Path::new(conf), None)
+        } else {
+            let checked = remote_health::scheduled_probe(Path::new(conf), Path::new(&health), 60);
+            log::log!(crate::sblog::optional(checked.is_ok()), "SCHEDULE_REMOTE source=monitor ready={}", checked.is_ok());
+            checked
+        };
+        result.map_err(|e| {
             if e.len() <= 48 && e.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
                 skip(&format!("probe:{e}"))
             } else {
@@ -206,7 +307,9 @@ fn run(root: &Path, args: &[String]) -> Result<String, i32> {
             }
         })?;
     }
-    let asleep = android("/system/bin/dumpsys", &["power"]).is_ok_and(|v| sleeping(&v));
+    // scheduleActivity checks isInteractive before the telephony/audio branches.
+    let asleep = super::socket_activity(socket).map(|v|v != Some("亮屏使用中"))
+        .unwrap_or_else(||android("/system/bin/dumpsys", &["power"]).is_ok_and(|v| sleeping(&v)));
     let dir = root.join(id);
     let lock = schedule_lock(root).map_err(|_| INVALID)?;
     if plan != rule(root, id)? {

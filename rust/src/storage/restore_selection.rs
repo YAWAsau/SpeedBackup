@@ -211,31 +211,57 @@ pub(super) struct Selected {
     pub media: bool,
     pub staged_media: bool,
     pub remaining: Vec<u128>,
+    pub compressed: Vec<Option<u64>>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SelectionRequest<'a> {
+    pub(super) base: &'a String,
+    pub(super) entry: &'a String,
+    pub(super) mode: &'a String,
+    pub(super) configured: &'a String,
+    pub(super) subdir: &'a String,
+    pub(super) user: &'a String,
+    pub(super) ssaid_mode: &'a String,
+    pub(super) exec_list: &'a String,
+    pub(super) projected: &'a String,
+    pub(super) extras: &'a String,
+}
+impl<'a> SelectionRequest<'a> {
+    pub(super) fn parse(args: &'a [String]) -> Result<Self> {
+        let [base, entry, mode, configured, subdir, user, ssaid_mode, exec_list, projected, extras] = args else { return Err(invalid()) };
+        Ok(Self { base, entry, mode, configured, subdir, user, ssaid_mode, exec_list, projected, extras })
+    }
+}
 pub(super) fn select(
     j: &Session,
-    args: &[String],
+    request: SelectionRequest<'_>,
     enter: impl FnOnce(Selected) -> Result,
 ) -> Result {
-    use crate::native_ui::env;
     use crate::speedscan::restore_package_maps::inventory;
-    let [base, entry, mode, configured, subdir, user, ssaid_mode, exec_list, projected, extras] =
-        args
-    else {
-        return Err(invalid());
-    };
+    let SelectionRequest {
+        base,
+        entry,
+        mode,
+        configured,
+        subdir,
+        user,
+        ssaid_mode,
+        exec_list,
+        projected,
+        extras,
+    } = request;
     let root = Path::new(base);
     if inventory::snapshot_restore(j.tmp).is_err() {
         return fail("套件清單驗證失敗，已停止恢復");
     }
-    if env("SPEED_DEBUG_ENABLE") == "1" {
+    if crate::session_config::current().speed_debug_enable == "1" {
         let count = |name: &str| {
             fs::read_to_string(j.tmp.join(name))
                 .map(|s| s.lines().count())
                 .unwrap_or_default()
         };
-        log(&format!(
+        log(log::Level::Info, &format!(
             "RESTORE_SESSION_MAP_KEEP_BEGIN keep=1 installed={} pkg_ver={} pkg_uid={}",
             count(".installed_pkgs"),
             count(".pkg_ver"),
@@ -245,15 +271,15 @@ pub(super) fn select(
     let single = Path::new(entry).join("app_details.json").is_file();
     let stream = mode == "1";
     let ssaid_only = ssaid_mode == "true";
-    let confirmed = env("_SELECTION_CONFIRMED_KIND") == "restore";
+    let confirmed = crate::session_config::current().selection_confirmed_kind == "restore";
     let stage = if stream {
         j.tmp.join(".restore_stage")
     } else {
         root.to_owned()
     };
-    let mut recovery = env("recovery_mode");
+    let mut recovery = crate::session_config::options().opt_recovery_mode().to_owned();
     let projection = j.restore_docs.plan.get();
-    let mut media = projection.map_or_else(|| env("media_recovery"), |v| v.media.to_string());
+    let mut media = projection.map_or_else(|| crate::session_config::options().opt_media_recovery().to_owned(), |v| v.media.to_string());
     let mut ready = false;
     let selection;
     let mut identity = None;
@@ -278,10 +304,12 @@ pub(super) fn select(
         identity = Some((name, pkg));
         count = 1;
     } else {
-        ui("0", "如需中止恢復，請在執行日誌點選「停止工作」。")?;
+        ui((log::Level::Info, "0"), "如需中止恢復，請在執行日誌點選「停止工作」。")?;
         ui("1", "若找不到多個應用的資料夾，請檢查選取的備份目錄。")?;
         let path = if stream {
             chosen(root, configured, "appList_network")
+        } else if confirmed && !ssaid_only && !exec_list.is_empty() {
+            PathBuf::from(exec_list)
         } else {
             chosen(root, "", "appList")
         };
@@ -306,8 +334,15 @@ pub(super) fn select(
             return fail("請返回 SpeedBackup 重新選擇要恢復的應用");
         }
         if stream {
-            ready = restore::media_prepare(j, &[base.clone(), configured.clone(), subdir.clone()])
-                .is_ok();
+            ready = restore::media_prepare_request(
+                j,
+                restore::MediaPrepare {
+                    base: &base,
+                    configured: &configured,
+                    remote: &subdir,
+                },
+            )
+            .is_ok();
         }
         let source = if stream {
             backup_directory()?
@@ -338,7 +373,7 @@ pub(super) fn select(
         }
         if request == Action::Extra {
             let (msgs, calls) = projection.map_or_else(
-                || (env("restore_messages"), env("restore_calllogs")),
+                || (crate::session_config::options().opt_restore_messages().to_owned(), crate::session_config::options().opt_restore_calllogs().to_owned()),
                 |v| (v.messages.clone(), v.calls.clone()),
             );
             system_session::local(j, text(&root.join("communications"))?, &msgs, &calls, user)?;
@@ -353,7 +388,7 @@ pub(super) fn select(
                 .map(str::to_owned)
                 .collect();
             if rows.is_empty() {
-                ui("0", "獲取完成，但備份內應用都已安裝")?;
+                ui((log::Level::Info, "0"), "獲取完成，但備份內應用都已安裝")?;
                 return Ok(());
             }
             ui("1", &format!("獲取完成 預計安裝{}個應用", rows.len()))?;
@@ -384,6 +419,7 @@ pub(super) fn select(
         selection = rows.join("\n");
     }
     let mut remaining = Vec::new();
+    let mut compressed = Vec::new();
     if ssaid_only && media != "true" {
         ui("3", "恢復預掃：僅恢復 SSAID，不下載或解開應用備份檔")?;
     } else {
@@ -392,19 +428,19 @@ pub(super) fn select(
         } else {
             String::new()
         };
-        let args = [
-            if stream { "remote" } else { "local" }.into(),
-            text(&stage)?.into(),
-            subdir.clone(),
-            u8::from(single).to_string(),
-            recovery.clone(),
-            user.clone(),
-            media.clone(),
-            list,
-            u8::from(ready).to_string(),
-            count.to_string(),
-        ];
-        if let Err(e) = payload_report::estimate(j, &args, &selection, &mut remaining) {
+        let args = payload_report::EstimateInput {
+            mode: if stream { "remote" } else { "local" },
+            root: text(&stage)?,
+            base: &subdir,
+            single: if single { "1" } else { "0" },
+            recovery: &recovery,
+            user: &user,
+            media: &media,
+            selected: &list,
+            ready: if ready { "1" } else { "0" },
+            count: &count.to_string(),
+        };
+        if let Err(e) = payload_report::estimate_request(j, args, &selection, &mut remaining, &mut compressed) {
             if e.kind() == std::io::ErrorKind::StorageFull {
                 return Err(e);
             }
@@ -421,5 +457,6 @@ pub(super) fn select(
         media: media == "true",
         staged_media: ready,
         remaining,
+        compressed,
     })
 }

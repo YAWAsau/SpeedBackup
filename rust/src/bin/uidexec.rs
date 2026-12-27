@@ -5,7 +5,6 @@
 // tmpdir setup, PATH fallback) is reproduced exactly, not simplified.
 
 use speedbackup_native_rs::{c_strerror, execvp};
-use std::env;
 use std::ffi::CString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -40,7 +39,7 @@ const EEXIST: i32 = 17;
 /// Matches C's debug_enabled(): any value that is non-null, non-empty, and
 /// not literally "0" enables debug output. Deliberately NOT a whitelist.
 fn debug_enabled() -> bool {
-    match env::var_os("UIDEXEC_DEBUG") {
+    match crate::session_config::inputs().os_uidexec_debug() {
         Some(v) => {
             let b = v.as_os_str().as_bytes();
             !b.is_empty() && b != b"0"

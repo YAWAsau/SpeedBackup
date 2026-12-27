@@ -416,7 +416,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             fs::write(&args[3], &table)?;
             if args[4] != "-" {
                 if let Err(error) = store_snapshot(&args[4], &table) {
-                    eprintln!("SMB_CACHE_WRITE_FAILED error={error}");
+                    log::warn!("SMB_CACHE_WRITE_FAILED error={error}");
                 }
             }
             println!("{total}\t{}", files.len());

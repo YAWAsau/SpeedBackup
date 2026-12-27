@@ -229,7 +229,7 @@ fn language_lock(dir: &Path) -> io::Result<File> {
 }
 pub(super) fn queue_language(dir: &Path, value: &str) -> io::Result<()> {
     let _lock = language_lock(dir)?;
-    if !matches!(value, "zh-Hant" | "zh-Hans" | "en" | "auto") {
+    if !valid_ui(value) {
         return Err(err("invalid language"));
     }
     super::super::publish_file::publish_bytes_guarded(
@@ -257,7 +257,7 @@ pub(super) fn pending_language() -> io::Result<Option<(PathBuf, String, File)>> 
         return Err(err("invalid language marker"));
     }
     let (value, _) = read(&path)?;
-    if !matches!(value.as_str(), "zh-Hant" | "zh-Hans" | "en" | "auto") {
+    if !valid_ui(&value) {
         return Err(err("invalid pending language"));
     }
     Ok(Some((path, value, lock)))
@@ -516,6 +516,34 @@ impl Ui {
 }
 use super::super::schedule::history::Replay;
 impl Output {
+    fn job_running(&self) -> bool {
+        self.backup_restore_active && self.rc.is_none() && self.operation_outcome.is_empty()
+            && !self.live.mode.is_empty()
+    }
+    fn live_active(&self) -> bool {
+        self.job_running() && self.live.guardian_ready
+    }
+    fn begin_log(&mut self, state: &Shared) {
+        // Archive offsets stay absolute. Never truncate diagnostics or reset
+        // the cursor used by the menu handoff and schedule recorder.
+        // The first operation owns this session's startup warnings as well.
+        if !self.log_started {
+            self.log_started = true;
+            return;
+        }
+        self.log_base = self.end;
+        self.bytes.clear();
+        *state.history_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+    fn release_review(&mut self) {
+        self.live.retire();
+        self.tracker.clear_run();
+        self.backup_restore_active = false;
+        self.operation_outcome.clear();
+        self.failure = None;
+        self.cleanup_title.clear();
+        self.result_notes.clear();
+    }
     fn record_progress(&mut self) {
         if let Some(replay) = &mut self.replay {
             replay.progress(
@@ -535,6 +563,8 @@ struct Output {
     live: console_live::Live,
     bytes: VecDeque<u8>,
     end: u64,
+    log_base: u64,
+    log_started: bool,
     rc: Option<i32>,
     progress: String,
     revision: u64,
@@ -544,6 +574,7 @@ struct Output {
     operation_outcome: String,
     backup_restore_active: bool,
     failure: Option<(u8, String)>,
+    cleanup_title: String,
     result_notes: Vec<String>,
     restore_receipt: String,
     restore_receipt_issued: bool,
@@ -822,8 +853,8 @@ fn b64(b: &[u8]) -> String {
     o
 }
 // A history page or a ring-buffer reconnect may begin inside an icon record.
-fn inside_overlay_icon(file: &File, from: u64) -> io::Result<bool> {
-    if from == 0 {
+fn inside_overlay_icon(file: &File, from: u64, base: u64) -> io::Result<bool> {
+    if from <= base {
         return Ok(false);
     }
     let mut last = [0];
@@ -833,12 +864,12 @@ fn inside_overlay_icon(file: &File, from: u64) -> io::Result<bool> {
     }
     const PREFIX: &[u8] = b"WEBUI_EVENT OVERLAY_ICON\t";
     // Bounded by the shell producer's 64 KiB payload plus package and header.
-    let start = from.saturating_sub(65536 + 512);
+    let start = from.saturating_sub(65536 + 512).max(base);
     let mut before = vec![0; (from - start) as usize];
     file.read_exact_at(&mut before, start)?;
     let line = match before.iter().rposition(|&b| b == b'\n') {
         Some(i) => start + i as u64 + 1,
-        None if start == 0 => 0,
+        None if start == base => base,
         None => return Ok(false),
     };
     let mut header = [0; PREFIX.len()];
@@ -847,12 +878,12 @@ fn inside_overlay_icon(file: &File, from: u64) -> io::Result<bool> {
 // Byte cursors address only the current session archive. At most 64 KiB / 100
 // newline-delimited records per call, with UTF-8 boundaries and no shared seek.
 fn history_page(s: &Shared, request: &str) -> io::Result<String> {
-    let (end, failed) = {
+    let (base, end, failed) = {
         let o = s
             .output
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (o.end, o.history_failed)
+        (o.log_base, o.end, o.history_failed)
     };
     if failed {
         return Err(err("history storage unavailable"));
@@ -864,7 +895,7 @@ fn history_page(s: &Shared, request: &str) -> io::Result<String> {
     let (back, cursor) = if request == "tail" {
         (true, end)
     } else if request == "head" {
-        (false, 0)
+        (false, base)
     } else {
         let (mode, value) = request
             .split_once('\t')
@@ -873,7 +904,7 @@ fn history_page(s: &Shared, request: &str) -> io::Result<String> {
             return Err(err("history cursor"));
         }
         let at = value.parse::<u64>().map_err(|_| err("history cursor"))?;
-        if at > end {
+        if at < base || at > end {
             return Err(err("history cursor"));
         }
         (
@@ -886,7 +917,7 @@ fn history_page(s: &Shared, request: &str) -> io::Result<String> {
         )
     };
     let mut from = if back {
-        cursor.saturating_sub(65536)
+        cursor.saturating_sub(65536).max(base)
     } else {
         cursor
     };
@@ -909,7 +940,7 @@ fn history_page(s: &Shared, request: &str) -> io::Result<String> {
                 }
             }
         }
-        if cut == 0 && from > 0 {
+        if cut == 0 && from > base {
             if let Some(i) = bytes.iter().position(|b| *b == b'\n') {
                 if i + 1 < bytes.len() {
                     cut = i + 1;
@@ -947,9 +978,9 @@ fn history_page(s: &Shared, request: &str) -> io::Result<String> {
             }
         }
     }
-    let icon_tail = inside_overlay_icon(file, from)?;
+    let icon_tail = inside_overlay_icon(file, from, base)?;
     Ok(format!(
-        "{{\"iconTail\":{icon_tail},\"from\":{from},\"next\":{},\"total\":{end},\"data\":{}}}",
+        "{{\"logBase\":{base},\"iconTail\":{icon_tail},\"from\":{from},\"next\":{},\"total\":{end},\"data\":{}}}",
         from + bytes.len() as u64,
         json(&b64(&bytes))
     ))
@@ -1070,20 +1101,20 @@ struct ShortTool {
 }
 impl ShortTool {
     fn snapshot(&self, ready: bool) -> serde_json::Value {
-        serde_json::json!({"action":self.action,"code":self.code,"data":if ready{self.data.as_ref()}else{None}})
+        serde_json::json!({"action":self.action,"code":self.code,"data":if ready || (self.action=="Stats_Dispatch" && self.code==Some(0)){self.data.as_ref()}else{None}})
     }
 }
 pub(crate) fn tool_event(action: &str, event: &str) {
     if let Ok(dir) = std::env::var("SPEEDBACKUP_CONSOLE_DIR") {
         if short_action(action) && managed() {
             if let Err(e) = rpc_at(Path::new(&dir), &format!("TOOL\t{action}\t{event}"), 128) {
-                eprintln!("SHORT_TOOL_EVENT_FAILED action={action} error={e}");
+                log::warn!("SHORT_TOOL_EVENT_FAILED action={action} error={e}");
             }
         }
     }
 }
 pub(crate) fn tool_result(action: &str, mut data: serde_json::Value) {
-    if std::env::var("SB_NATIVE_TOOL").as_deref() != Ok(action) {
+    if crate::session_config::inputs().text_sb_native_tool().as_deref() != Ok(action) {
         return;
     }
     // Bound both the control frame and the APK result. Never truncate a UTF-8 row.
@@ -1134,6 +1165,12 @@ fn only_short_actions_use_cards() {
         data: Some(serde_json::json!({"networks":2})),
         code: Some(1),
     };
+    let mut stats = ShortTool { action: "Stats_Dispatch".into(), data: Some(serde_json::json!({"apps":5})), code: None };
+    assert!(stats.snapshot(false)["data"].is_null());
+    stats.code = Some(1);
+    assert!(stats.snapshot(false)["data"].is_null());
+    stats.code = Some(0);
+    assert_eq!(stats.snapshot(false)["data"]["apps"],5);
     assert!(t.snapshot(false)["data"].is_null());
     assert_eq!(t.snapshot(true)["data"]["networks"], 2);
 }
@@ -1185,13 +1222,12 @@ fn control_request(
                 u.handoff = None;
                 u.revision += 1;
                 drop(u);
+                o.begin_log(&state);
                 o.tool = Some(ShortTool {
                     action: action.to_string(),
                     ..Default::default()
                 });
-                o.failure = None;
-                o.operation_outcome.clear();
-                o.result_notes.clear();
+                o.release_review();
             } else if let Some(tool) = o
                 .tool
                 .as_mut()
@@ -1216,16 +1252,27 @@ fn control_request(
                 .output
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            o.begin_log(&state);
             o.live.begin(kind.first());
             o.live.socket = kind.get(1).copied().unwrap_or_default().to_owned();
             o.backup_restore_active = !kind.is_empty();
             o.operation_outcome.clear();
             o.failure = None;
+            o.cleanup_title.clear();
             o.result_notes.clear();
             o.restore_receipt.clear();
             o.restore_receipt_issued = false;
             o.progress.clear();
             o.tracker.reset();
+            if o.backup_restore_active {
+                o.tracker.start_run(crate::native_ui::boot_ms());
+            }
+            o.revision += 1;
+            state.wake.notify_all();
+        }
+        ["RESULT", "remote-cleanup", title] if !title.is_empty() && valid_failure_detail(title) => {
+            let mut o = state.output.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            o.cleanup_title = title.to_string();
             o.revision += 1;
             state.wake.notify_all();
         }
@@ -1252,6 +1299,9 @@ fn control_request(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // The outer shell can report the exit after the inner job's directory has been cleaned.
                 // Keep its earlier, more specific result through detach/reattach until the user leaves.
+                o.live.success_mode = None;
+                o.live.retire();
+                o.tracker.finish_run(crate::native_ui::boot_ms());
                 if *outcome != "failure-exit" || o.operation_outcome != "partial" {
                     o.operation_outcome = if *outcome == "partial" {
                         "partial"
@@ -1278,6 +1328,14 @@ fn control_request(
                 .output
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Only the authoritative success RPC may finish an existing
+            // progress stream. Never infer success from bytes, EOF or review.
+            o.live.success_mode = (*outcome == "success" && o.live_active()
+                && o.failure.is_none() && o.stop_status.is_empty()
+                && !state.stopping.load(std::sync::atomic::Ordering::SeqCst))
+                .then(|| o.live.mode.clone());
+            o.live.retire();
+            o.tracker.finish_run(crate::native_ui::boot_ms());
             o.operation_outcome = (*outcome).to_owned();
             if matches!(*outcome, "success" | "cancelled" | "clean-exit") {
                 o.failure = None;
@@ -1331,6 +1389,11 @@ fn control_request(
                 && (o.tool.as_ref().is_some_and(|t| t.code.is_some())
                     || o.failure.is_some()
                     || (!u.returning() && u.seen_page && end > u.last_output));
+            if u.held {
+                // A pending result page also ends live progress if its RESULT RPC was lost.
+                o.live.retire();
+                o.tracker.finish_run(crate::native_ui::boot_ms());
+            }
             u.modal = *policy == "modal";
             u.handoff = None;
             u.seen_page = true;
@@ -1513,6 +1576,68 @@ fn desktop_waits_for_first_page_only_after_access() {
     assert!(!defer_initial_console(true, true, 0, 0, true, startup));
     assert!(!defer_initial_console(true, true, 0, 0, false, FIRST_PAGE_LIMIT));
     assert!(defer_initial_console(false, false, 0, 0, false, startup));
+}
+
+// DESKTOP_READY is issued only to the initial launcher. A later OPEN waits
+// for VIEW_WAIT before its shell can return, so routing that request through
+// the old desktop provider would make each side wait for the other.
+fn initial_desktop<T>(prepared: &mut Option<T>, reopen: u64) -> Option<T> {
+    prepared.take().filter(|_| reopen == 0)
+}
+#[test]
+fn desktop_reopen_retires_the_single_use_handoff() {
+    let mut initial = Some(1);
+    assert_eq!(initial_desktop(&mut initial, 0), Some(1));
+    assert!(initial_desktop(&mut initial, 0).is_none());
+    let mut superseded = Some(2);
+    assert!(initial_desktop(&mut superseded, 1).is_none());
+    assert!(superseded.is_none());
+}
+
+// HOST_ACCESS and DESKTOP_TARGET have already been verified. A competing
+// OPEN wakes this same channel. It may supersede the first, still-unbound
+// provider call without waiting for its old Binder timeout.
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopResult { Ready, Superseded, Failed }
+fn desktop_bind(
+    lines: &mpsc::Receiver<String>,
+    events: &mpsc::Receiver<()>,
+    replaced: impl Fn() -> bool,
+) -> DesktopResult {
+    let mut setup = false;
+    let mut deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if replaced() { return DesktopResult::Superseded; }
+        match lines.try_recv() {
+            Ok(row) if row.trim() == "WAIT_HOST_SETUP" && !setup => {
+                setup = true;
+                deadline = Instant::now() + Duration::from_secs(125);
+            }
+            Ok(row) if matches!(row.trim(), "READY" | "READY_CUSTOM") => return DesktopResult::Ready,
+            Err(mpsc::TryRecvError::Empty) => {
+                if events.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
+                    return DesktopResult::Failed;
+                }
+            }
+            _ => return DesktopResult::Failed,
+        }
+    }
+}
+#[test]
+fn desktop_bind_requires_ready_and_yields_to_an_open_event() {
+    use DesktopResult::*;
+    let (tx, rx) = mpsc::channel();
+    let (signal, wake) = mpsc::sync_channel(1);
+    tx.send("WAIT_HOST_SETUP".into()).unwrap();
+    tx.send("READY".into()).unwrap();
+    assert_eq!(desktop_bind(&rx,&wake,||false), Ready);
+    tx.send("BOUND".into()).unwrap();
+    assert_eq!(desktop_bind(&rx,&wake,||false), Failed);
+    let seen = std::cell::Cell::new(false);
+    signal.send(()).unwrap();
+    assert_eq!(desktop_bind(&rx,&wake,||seen.replace(true)), Superseded);
+    drop(tx);
+    assert_eq!(desktop_bind(&rx,&wake,||false), Failed);
 }
 
 fn ui_worker(
@@ -1724,12 +1849,19 @@ fn ui_worker(
                         continue;
                     }
                     if let Some(next) = if origin_ready {
-                        if let Some(mut view) = desktop.take() {
-                            view.child
-                                .stdin
-                                .as_mut()
-                                .and_then(|input| writeln!(input, "{wanted}").ok())
-                                .and_then(|_| view.await_view(true, false))
+                        if let Some(mut view) = initial_desktop(&mut desktop, reopen) {
+                            if view.child.stdin.as_mut().is_some_and(|input| writeln!(input, "{wanted}").is_ok()) {
+                                let result = desktop_bind(&view.lines, &events, || {
+                                    state.ui.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reopen != reopen
+                                });
+                                // Replay any wake consumed for PAGE or icons in the inner wait.
+                                let _ = state.ui_signal.try_send(());
+                                match result {
+                                    DesktopResult::Ready => Some(view),
+                                    DesktopResult::Superseded => continue,
+                                    DesktopResult::Failed => None,
+                                }
+                            } else { None }
                         } else {
                             ReturnTask::capture_managed(&wanted, state.ui_signal.clone())
                         }
@@ -1874,8 +2006,7 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
     {
         let managed = {
             let mut o = state.output.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let active = o.rc.is_none() && o.replay.is_none() && !o.live.mode.is_empty()
-                && o.operation_outcome.is_empty() && o.live.guardian_ready;
+            let active = o.replay.is_none() && o.live_active();
             let background = active && req.body == "background";
             if o.live.background != background {
                 o.live.background = background;
@@ -2100,19 +2231,17 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
             .failure
             .as_ref()
             .map_or((0, ""), |(rc, text)| (*rc, text.as_str()));
-        let icon_tail = from > cursor
+        let base = o.log_base;
+        let icon_tail = from > cursor && from > base
             && state
                 .history
                 .as_ref()
-                .and_then(|f| inside_overlay_icon(f, from).ok())
+                .and_then(|f| inside_overlay_icon(f, from, base).ok())
                 .unwrap_or(true);
         // Job ownership survives completion until the review receipt is released.
         // Active controls overlays only; it cannot identify completed jobs.
         let backup_restore_session = o.backup_restore_active;
-        let backup_restore_active = backup_restore_session
-            && o.rc.is_none()
-            && o.operation_outcome.is_empty()
-            && pending.is_empty();
+        let backup_restore_active = o.job_running() && pending.is_empty();
         let revision = o.revision;
         let tool = o
             .tool
@@ -2123,7 +2252,8 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
             })
             .unwrap_or_else(|| "null".into());
         let pill_job = &o.live.pill_job;
-        let body=format!("{{\"pillJob\":\"{pill_job}\",\"tool\":{tool},\"backupRestoreSession\":{backup_restore_session},\"backupRestoreActive\":{backup_restore_active},\"iconTail\":{icon_tail},\"failureCode\":{failure_rc},\"failureDetail\":{},\"resultNotes\":{},\"operationOutcome\":{},\"rebootReceipt\":{},\"modal\":{},\"stopStatus\":{},\"revision\":{revision},\"pending\":{},\"from\":{from},\"next\":{},\"data\":{},\"progress\":{},\"telemetry\":{telemetry},\"rc\":{}}}",json(detail),json(&o.result_notes.join("\n")),json(&o.operation_outcome),json(&receipt),json(&modal),json(&o.stop_status),json(&pending),from+bytes.len()as u64,json(&b64(&bytes)),json(&o.progress),o.rc.map(|r|r.to_string()).unwrap_or_else(||"null".into()));
+        let run_fields = o.tracker.run_fields_json();
+        let body=format!("{{{run_fields},\"logBase\":{base},\"pillJob\":\"{pill_job}\",\"tool\":{tool},\"backupRestoreSession\":{backup_restore_session},\"backupRestoreActive\":{backup_restore_active},\"iconTail\":{icon_tail},\"failureCode\":{failure_rc},\"failureDetail\":{},\"cleanupTitle\":{},\"resultNotes\":{},\"operationOutcome\":{},\"rebootReceipt\":{},\"modal\":{},\"stopStatus\":{},\"revision\":{revision},\"pending\":{},\"from\":{from},\"next\":{},\"data\":{},\"progress\":{},\"telemetry\":{telemetry},\"rc\":{}}}",json(detail),json(&o.cleanup_title),json(&o.result_notes.join("\n")),json(&o.operation_outcome),json(&receipt),json(&modal),json(&o.stop_status),json(&pending),from+bytes.len()as u64,json(&b64(&bytes)),json(&o.progress),o.rc.map(|r|r.to_string()).unwrap_or_else(||"null".into()));
         drop(o);
         if respond_output(&mut stream, &body).is_err() {
             if let Some(stamp) = offered {
@@ -2185,19 +2315,14 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
             .unwrap_or_else(|| "live".into());
         let _ = respond(&mut stream, "200 OK", "text/plain", &value);
     } else if req.method == "POST" && req.path == "/api/history-view" {
+        let o = state.output.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let value = if req.body == "live" {
             Some(None)
         } else {
             req.body
                 .parse::<u64>()
                 .ok()
-                .filter(|v| {
-                    *v <= state
-                        .output
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .end
-                })
+                .filter(|v| (o.log_base..=o.end).contains(v))
                 .map(Some)
         };
         if let Some(value) = value {
@@ -2205,8 +2330,10 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
                 .history_view
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = value;
+            drop(o);
             let _ = respond(&mut stream, "200 OK", "text/plain", "OK");
         } else {
+            drop(o);
             let _ = respond(&mut stream, "400 Bad Request", "text/plain", "日誌位置無效");
         }
     } else if req.method == "POST" && req.path == "/api/history" {
@@ -2238,10 +2365,7 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
         {
             u.held = false;
             o.tool = None;
-            o.backup_restore_active = false;
-            o.operation_outcome.clear();
-            o.failure = None;
-            o.result_notes.clear();
+            o.release_review();
             o.restore_receipt.clear();
             u.revision += 1;
             o.revision += 1;
@@ -2310,11 +2434,8 @@ fn http(mut stream: UiStream, state: Arc<Shared>, host: String, token: String) {
                 &st,
                 "正在停止目前工作，等待正常收尾；逾時才會強制終止。\n".as_bytes(),
             );
-            let rc = super::super::restore_safety::cancel_owned(
-                &[
-                    speedbackup_native_rs::host_path!("/.backup_lock").into(),
-                    expected.clone(),
-                ],
+            let rc = super::super::restore_safety::cancel_session(
+                Path::new(speedbackup_native_rs::host_path!("/.backup_lock")), &expected,
                 Duration::from_secs(20),
                 |pid| {
                     let live = st
@@ -2432,6 +2553,25 @@ fn cleanup_session_files(dir: &Path, lock: &File) -> io::Result<()> {
         None => Ok(()),
     }
 }
+fn schedule_handoff(marker: io::Result<String>, id: &str) -> io::Result<bool> {
+    match marker {
+        Ok(value) if value == id => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        _ => Err(err("schedule handoff changed")),
+    }
+}
+
+#[test]
+fn schedule_requires_matching_handoff_before_admission() {
+    assert!(schedule_handoff(Ok("active".into()), "active").unwrap());
+    assert!(schedule_handoff(Ok("stale".into()), "active").is_err());
+    let missing = Err(io::ErrorKind::NotFound.into());
+    assert!(!schedule_handoff(missing, "active").unwrap());
+    let denied = Err(io::ErrorKind::PermissionDenied.into());
+    assert!(schedule_handoff(denied, "active").is_err());
+}
+
 fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
     let clock = Instant::now();
     let direct = desktop_requested();
@@ -2473,24 +2613,6 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
         .open(dir.join("lock"))?;
     if unsafe { flock(lock.as_raw_fd(), 2 | 4) } != 0 {
         return Err(err("job already active"));
-    }
-    // The scheduled listener backs off on failure. Once this console owns
-    // the exclusive lock, deployment cannot interrupt its handoff.
-    if let Ok(id) = std::env::var("SPEEDBACKUP_SCHEDULE_ID") {
-        let due = Path::new(speedbackup_native_rs::host_path!(
-            "/.speedbackup/schedule-due"
-        ));
-        if fs::read_to_string(due).ok().as_deref() == Some(id.as_str()) {
-            if let Ok(day) = std::env::var("SPEEDBACKUP_SCHEDULE_DAY") {
-                if !crate::speedscan::schedule::admit_day(&id, &day)? {
-                    // A different console already admitted this day. Acknowledge
-                    // the duplicate without starting a worker or logging failure.
-                    let _ = fs::remove_file(due);
-                    return Ok(0);
-                }
-            }
-            let _ = fs::remove_file(due);
-        }
     }
     match fs::remove_file(dir.join("pending-language")) {
         Ok(()) => {}
@@ -2539,7 +2661,7 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
     std::env::set_var("SPEEDBACKUP_SHORTCUT_BACKEND", entry);
     // Resolve the UI socket label while Dex captures the original launcher.
     // Finish all environment setup first. Publish nothing until the bind succeeds.
-    let scheduled = std::env::var_os("SPEEDBACKUP_SCHEDULE_ID").is_some();
+    let scheduled = crate::session_config::inputs().os_speedbackup_schedule_id().is_some();
     let (ui_signal, ui_events) = mpsc::sync_channel(1);
     // Capture foreground ancestry in parallel with the controller. Keep the
     // verified JVM for the first PAGE, never expose its Binder over stdout.
@@ -2578,6 +2700,22 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
         .transpose()?;
     let metadata_ms = clock.elapsed().as_millis();
     let (port, host, _) = ui_bind_named(host, verified)?;
+    // The scheduled listener backs off on failure. Once this console owns
+    // the exclusive lock, deployment cannot interrupt its handoff.
+    if let Ok(id) = crate::session_config::inputs().text_speedbackup_schedule_id() {
+        let due = Path::new(speedbackup_native_rs::host_path!(
+            "/.speedbackup/schedule-due"
+        ));
+        if !schedule_handoff(fs::read_to_string(due), &id)? {
+            return Ok(0);
+        }
+        let day = crate::session_config::inputs().text_speedbackup_schedule_day().map_err(|_| err("schedule day"))?;
+        if !crate::speedscan::schedule::admit_day(&id, &day)? {
+            let _ = fs::remove_file(due);
+            return Ok(0);
+        }
+        let _ = fs::remove_file(due);
+    }
     let bind_ms = clock.elapsed().as_millis();
     let mut session = OpenOptions::new()
         .write(true)
@@ -2596,7 +2734,7 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
         .open(dir.join("guard-active"))?
         .write_all(b"active\n")?;
     let origin_prep = (!scheduled && !direct)
-        .then(|| std::thread::spawn(|| super::prepare_origin(&["1".into()]) == 0));
+        .then(|| std::thread::spawn(|| matches!(super::prepare_origin_mode(true), Ok(true))));
 
     super::process_monitor::start_events();
     let crash_prep = std::thread::spawn(|| {
@@ -2635,6 +2773,8 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
             live: Default::default(),
             bytes: VecDeque::new(),
             end: 0,
+            log_base: 0,
+            log_started: false,
             rc: None,
             progress: String::new(),
             revision: 0,
@@ -2644,6 +2784,7 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
             operation_outcome: String::new(),
             backup_restore_active: false,
             failure: None,
+            cleanup_title: String::new(),
             result_notes: Vec::new(),
             restore_receipt: String::new(),
             restore_receipt_issued: false,
@@ -2781,7 +2922,7 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
         }
     }
     let guard_marker = dir.join("guard-active");
-    let schedule_id = std::env::var("SPEEDBACKUP_SCHEDULE_ID").ok();
+    let schedule_id = crate::session_config::inputs().text_speedbackup_schedule_id().ok();
     let st = state.clone();
     std::thread::spawn(move || {
         // Keep this direct child unreaped until its identity has been revoked.
@@ -2828,16 +2969,17 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
         }
         if rc != 0 {
             // Keep the real terminal result in the same archived log as stdout and stderr.
+            let severity = crate::sblog::outcome(matches!(rc, 75 | 130 | 143));
             append(
                 &st,
-                format!(
+                crate::native_ui::console_frame(severity, &format!(
                     "\n\x1b[38;5;197m{}{rc}\x1b[0m\n",
-                    match web_language(None).as_deref() {
-                        Ok("en") => "Exit code: ",
-                        Ok("zh-Hans") => "工作退出码：",
-                        _ => "工作退出碼：",
+                    match web_language(None).ok().as_deref().and_then(TerminalLang::explicit) {
+                        Some(TerminalLang::ZhHans) => "工作退出码：".to_owned(),
+                        Some(TerminalLang::ZhHant) | None => "工作退出碼：".to_owned(),
+                        Some(lang) => format!("{}: ", render_terminal("工作退出碼", lang)),
                     }
-                )
+                ))
                 .as_bytes(),
             );
         }
@@ -2852,7 +2994,7 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
             };
             if let Some(replay) = replay {
                 if let Err(e) = replay.finish(rc, &outcome, &summary) {
-                    eprintln!("SCHEDULE_HISTORY_FAILED error={e}");
+                    log::warn!("SCHEDULE_HISTORY_FAILED error={e}");
                 }
             }
         }
@@ -2862,6 +3004,7 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             o.rc = Some(rc);
+            o.tracker.finish_run(crate::native_ui::boot_ms());
             st.wake.notify_all();
             rc == 0 && o.operation_outcome == "clean-exit"
         };
@@ -2936,6 +3079,11 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
             if stop {
                 break;
             }
+            // Worker completion is the event. Home, focus changes and an
+            // attached live editor must never release this service's lock.
+            if !scheduled && crate::speedscan::schedule::awaiting_finished_console() {
+                break;
+            }
             let budget = if (scheduled || rc == 0) && !attached {
                 Duration::from_secs(1)
             } else {
@@ -2989,7 +3137,7 @@ fn service(dir: &Path, entry: &Path, args: &[String]) -> io::Result<i32> {
 }
 // This endpoint exists in legacy supervisors too. It only closes a FINISHED
 // worker; a live worker returns 409 without any mutation. Never use /api/stop.
-fn close_finished_at(dir: &Path) -> io::Result<bool> {
+pub(crate) fn close_finished_at(dir: &Path) -> io::Result<bool> {
     private(dir)?;
     let mut url = String::new();
     open(&dir.join("session"))?
@@ -3474,7 +3622,19 @@ fn reconnect_deadline(dir: &Path, timeout: Duration) -> io::Result<bool> {
                     continue;
                 }
                 match result {
-                Ok(status) if status=="READY"=>{super::terminal_notice("已接回現有工作；未重新執行工作。");return Ok(true);},
+                Ok(status) if status=="READY"=>{
+                    // Only a completed resident attachment can retire its own
+                    // starting window. This is never an initial desktop gate.
+                    if desktop_requested() {
+                        if let Ok(url) = fs::read_to_string(dir.join("session")) {
+                            if let Ok(endpoint) = desktop_endpoint(url.trim_end_matches('\n')) {
+                                writeln!(io::stdout().lock(), "DESKTOP_ATTACHED {endpoint}")?;
+                            }
+                        }
+                    }
+                    super::terminal_notice("已接回現有工作；未重新執行工作。");
+                    return Ok(true);
+                },
                 Ok(status) if status=="FAILED"=>return Err(err(&format!("現有工作仍保留，但畫面未能開啟。\n服務日誌：{}\n崩潰日誌：{}（背景收集中；若無權限，原因記於 status.log）\n除錯包：{}/（備份引擎尚未啟動時可能未產生）\n請返回 SpeedBackup 按「重試啟動」。若仍無法顯示，請選「分享啟動診斷」。",dir.join("service.log").display(),dir.join("crashes").display(),speedbackup_native_rs::host_path!("/.speedbackup/debug")))),
                 Ok(status) if status=="PENDING"=>{failures=0;},
                 Ok(status) if status=="FINISHED"=>{super::terminal_notice("原工作已結束；未重新啟動工作。");return Ok(true);},
@@ -3633,7 +3793,7 @@ pub fn launch_current(args: &[String]) -> i32 {
     let Ok(_lease) = prepare() else { return 75 };
     let lease_ms = preflight.elapsed().as_millis();
     let timer = Instant::now();
-    if super::import_appearance(&[imported.clone(), all.clone()]) != 0 {
+    if super::apply_appearance(&imported, &all).is_err() {
         return 1;
     }
     let import_ms = timer.elapsed().as_millis();
@@ -3783,7 +3943,7 @@ pub(super) fn deployed(entry: &Path, imported: &str, legacy: &str) -> io::Result
         return Err(err("invalid deployment"));
     }
     migrate_work(files)?;
-    if super::import_appearance(&[imported.into(), legacy.into()]) != 0 {
+    if super::apply_appearance(imported, legacy).is_err() {
         return Err(err("appearance import"));
     }
     start(entry, &[])
@@ -3820,7 +3980,7 @@ fn diagnose_start_result<T>(result: io::Result<T>, capture: impl FnOnce(&str)) -
 }
 fn desktop_requested() -> bool {
     std::env::var("SPEEDBACKUP_DESKTOP_HANDOFF").as_deref() == Ok("1")
-        && std::env::var_os("SPEEDBACKUP_SCHEDULE_ID").is_none()
+        && crate::session_config::inputs().os_speedbackup_schedule_id().is_none()
 }
 fn desktop_endpoint(url: &str) -> io::Result<&str> {
     if !url_valid(url) || url.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -3925,7 +4085,6 @@ fn start_inner(entry: &Path, args: &[String]) -> io::Result<i32> {
     // Never scan legacy storage while reattaching to a live job.
     crate::runtime_layout::on_start();
     let logfile = OpenOptions::new()
-        .write(true)
         .create(true)
         .append(true)
         .mode(0o600)
@@ -4018,6 +4177,14 @@ pub(crate) fn session_interactive() -> bool {
     managed()
         && rpc_at(Path::new(&dir), "VIEW_STATUS", 64)
             .is_ok_and(|v| matches!(v.as_str(), "READY" | "PENDING"))
+}
+pub(crate) fn cleanup_started() {
+    if managed() {
+        if let Ok(dir) = std::env::var("SPEEDBACKUP_CONSOLE_DIR") {
+            let title = session_text("刪除遠端已卸載應用");
+            let _ = rpc_at(Path::new(&dir), &format!("RESULT\tremote-cleanup\t{title}"), 128);
+        }
+    }
 }
 pub(crate) fn session_note(detail: &str) {
     if !valid_failure_detail(detail) || !managed() {
@@ -4492,6 +4659,36 @@ mod notification_tests {
         assert!(post(&s, "guard-wait", "0").contains("\"active\":false"));
     }
     #[test]
+    fn output_retains_run_snapshot_after_log_eviction_only_for_current_job() {
+        let s = state();
+        assert_eq!(rpc(&s, "RESULT\tbegin\tbackup"), "OK");
+        let start = crate::native_ui::boot_ms();
+        append(&s, b"WEBUI_EVENT RUN_SUMMARY succeeded=2 failed=0 skipped=1 total=8\n");
+        // The data page no longer contains the summary.
+        s.output.lock().unwrap().bytes.clear();
+        append(&s, b"last line\n");
+        assert_eq!(rpc(&s, "RESULT\tpartial\t74\tguard"), "OK");
+        let read = || -> serde_json::Value {
+            let response = post(&s, "output", "0");
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let first = read();
+        assert!(first["runStartedAtMs"].as_u64().unwrap() <= start);
+        assert!(first["runStartedAtMs"].as_u64().unwrap() > 0);
+        assert!(first["runEndedAtMs"].as_u64().unwrap() >= start);
+        assert_eq!(first["runSummary"], serde_json::json!({
+            "succeeded":2,"failed":0,"skipped":1,"total":8
+        }));
+        assert_eq!(rpc(&s, "RESULT\tfailure-exit\t74\tguard"), "OK");
+        assert_eq!(read()["runEndedAtMs"], first["runEndedAtMs"]);
+        assert_eq!(rpc(&s, "RESULT\tbegin\trestore"), "OK");
+        let next = read();
+        assert_eq!(next["runEndedAtMs"], 0);
+        assert!(next["runSummary"].is_null());
+        assert_eq!(rpc(&s, "TOOL\twifi\tbegin"), "OK");
+        assert_eq!(read()["runStartedAtMs"], 0);
+    }
+    #[test]
     fn terminal_scope_follows_confirmed_work_through_completion() {
         let s = state();
         let output = || post(&s, "output", "0");
@@ -4544,6 +4741,61 @@ mod notification_tests {
         assert!(s.output.lock().unwrap().live.mode.is_empty());
     }
     #[test]
+    fn live_completed_review_cannot_replay_on_continue_or_background() {
+        let id = "b".repeat(64);
+        let page = format!("PAGE\t{id}\tunix://sb-ui-{id}/#{id}\treview");
+        for result in [
+            "success", "partial\t74\tguard", "failed\t1\tguard", "failure-exit\t1\tguard",
+            "cancelled", "clean-exit", "",
+        ] {
+            let s = state();
+            assert!(post(&s, "guard-wait", "0").contains("\"active\":true"));
+            assert_eq!(rpc(&s, "RESULT\tbegin\tbackup\tsocket"), "OK");
+            append(&s, "完成 99%\n".as_bytes());
+            assert!(post(&s, "pill-visibility", "background").contains("managed"));
+            let job = s.output.lock().unwrap().live.pill_job.clone();
+            if !result.is_empty() {
+                assert_eq!(rpc(&s, &format!("RESULT\t{result}")), "OK");
+                let current = s.output.lock().unwrap();
+                assert!(!current.live_active());
+                assert_eq!(current.live.success_mode.is_some(), result == "success");
+            }
+            assert_eq!(rpc(&s, &page), "OK");
+            let review = post(&s, "output", "0");
+            assert!(review.contains(r#""backupRestoreSession":true"#));
+            assert!(review.contains(r#""backupRestoreActive":false"#));
+            assert!(review.contains(&job));
+            if result.ends_with("guard") {
+                assert!(review.contains(r#""failureDetail":"guard""#));
+            }
+            assert!(post(&s, "continue", &id).contains("200 OK"));
+            for attached in [false, true] {
+                s.ui.lock().unwrap().attached = attached;
+                s.sync_guard();
+                assert!(post(&s, "pill-visibility", "background").contains("local"));
+                let o = s.output.lock().unwrap();
+                assert!(o.rc.is_none() && o.operation_outcome.is_empty());
+                assert!(!o.live_active() && !o.live.background && o.live.socket.is_empty());
+            }
+            assert_eq!(rpc(&s, "RESULT\tbegin\trestore"), "OK");
+            let o = s.output.lock().unwrap();
+            assert!(o.live_active() && !o.live.background);
+            assert!(o.live.success_mode.is_none());
+            assert_ne!(o.live.pill_job, job);
+        }
+    }
+    #[test]
+    fn live_tool_handoff_does_not_reactivate_finished_job() {
+        let s = state();
+        assert_eq!(rpc(&s, "RESULT\tbegin\tbackup"), "OK");
+        s.output.lock().unwrap().live.guardian_ready = true;
+        assert_eq!(rpc(&s, "RESULT\tfailed\t74\tguard"), "OK");
+        assert_eq!(rpc(&s, "TOOL\twifi\tbegin"), "OK");
+        assert!(post(&s, "pill-visibility", "background").contains("local"));
+        let o = s.output.lock().unwrap();
+        assert!(o.operation_outcome.is_empty() && !o.backup_restore_active && !o.live_active());
+    }
+    #[test]
     fn replay_preserves_utf8_across_pipe_reads() {
         use std::io::Read;
         let text = "\x1b[33m通訊📞備份\x1b[0m\n";
@@ -4564,7 +4816,7 @@ mod notification_tests {
             );
         }
     }
-    fn state() -> Arc<Shared> {
+    pub(super) fn state() -> Arc<Shared> {
         let (ui_signal, _) = mpsc::sync_channel(1);
         let (server_signal, _) = mpsc::sync_channel(16);
         Arc::new(Shared {
@@ -4582,6 +4834,8 @@ mod notification_tests {
                 live: Default::default(),
                 bytes: VecDeque::new(),
                 end: 0,
+                log_base: 0,
+                log_started: false,
                 rc: None,
                 progress: String::new(),
                 revision: 0,
@@ -4591,6 +4845,7 @@ mod notification_tests {
                 operation_outcome: String::new(),
                 backup_restore_active: false,
                 failure: None,
+                cleanup_title: String::new(),
                 result_notes: Vec::new(),
                 restore_receipt: String::new(),
                 restore_receipt_issued: false,
@@ -4618,7 +4873,7 @@ mod notification_tests {
             stopping: std::sync::atomic::AtomicBool::new(false),
         })
     }
-    fn rpc(s: &Arc<Shared>, line: &str) -> String {
+    pub(super) fn rpc(s: &Arc<Shared>, line: &str) -> String {
         let (mut a, mut b) = UnixStream::pair().unwrap();
         a.write_all(format!("{line}\n").as_bytes()).unwrap();
         a.shutdown(std::net::Shutdown::Write).unwrap();
@@ -4628,6 +4883,20 @@ mod notification_tests {
         let mut result = String::new();
         a.read_to_string(&mut result).unwrap();
         result
+    }
+    #[test]
+    fn cleanup_summary_survives_completion_and_resets() {
+        let s = state();
+        for note in ["nothing to delete", "blocked", "cancelled", "deleted 2"] {
+            rpc(&s, "RESULT\tbegin");
+            assert!(s.output.lock().unwrap().cleanup_title.is_empty());
+            rpc(&s, "RESULT\tremote-cleanup\tCleanup");
+            rpc(&s, &format!("RESULT\tnote\t{note}"));
+            rpc(&s, "RESULT\tsuccess");
+            let out = s.output.lock().unwrap();
+            assert_eq!(out.cleanup_title, "Cleanup");
+            assert_eq!(out.result_notes, [note]);
+        }
     }
     #[test]
     fn timeline_notes_survive_outcome_and_reset_between_jobs() {
@@ -4766,6 +5035,48 @@ mod notification_tests {
         }
         fs::remove_file(dir.join("control")).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn previous_failure_stays_out_of_next_console() {
+        let path = PathBuf::from(format!("/data/local/tmp/sb-history-{}", random_hex().unwrap()));
+        let mut s = state();
+        Arc::get_mut(&mut s).unwrap().history = Some(
+            OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path).unwrap(),
+        );
+        fs::remove_file(path).unwrap();
+        let read = |route: &str, body: &str| -> serde_json::Value {
+            let reply = post(&s, route, body);
+            serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        append(&s, b"OTG error\n");
+        assert_eq!(rpc(&s, "RESULT\tbegin\tbackup"), "OK");
+        assert_eq!(read("history", "head")["data"], b64(b"OTG error\n"));
+        let old = b"OTG error\nWEBUI_EVENT RUN_SUMMARY succeeded=44 failed=63 skipped=0 total=107\n";
+        append(&s, &old[b"OTG error\n".len()..]);
+        assert_eq!(rpc(&s, "RESULT\tpartial\t74\tguard"), "OK");
+        assert_eq!(read("output", "0")["runSummary"]["failed"], 63);
+        assert!(post(&s, "history-view", "1").contains("200 OK"));
+        assert_eq!(rpc(&s, "RESULT\tbegin\tbackup"), "OK");
+        let base = old.len() as u64;
+        assert!(s.history_view.lock().unwrap().is_none());
+        assert!(post(&s, "history-view", "1").contains("400 Bad Request"));
+        assert!(history_page(&s, "after\t0").is_err());
+        let empty = read("output", "0");
+        assert_eq!(empty["logBase"], base);
+        assert_eq!(empty["data"], "");
+        assert!(empty["runSummary"].is_null());
+        let current = b"WebDAV\nsecond line\n";
+        append(&s, current);
+        for page in [read("output", "0"), read("history", "head"), read("history", "tail")] {
+            assert_eq!(page["from"], base);
+            assert_eq!(page["data"], b64(current));
+        }
+        assert_eq!(read("history", &format!("before\t{base}"))["data"], "");
+        let mut retained = vec![0; old.len()];
+        s.history.as_ref().unwrap().read_exact_at(&mut retained, 0).unwrap();
+        assert_eq!(retained, old);
+        append(&s, b"WEBUI_EVENT RUN_SUMMARY succeeded=1 failed=0 skipped=0 total=1\n");
+        assert_eq!(read("output", "0")["runSummary"]["failed"], 0);
     }
     #[test]
     fn history_invalid_utf8_and_incomplete_tail_always_advance() {

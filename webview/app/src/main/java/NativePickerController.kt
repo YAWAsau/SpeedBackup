@@ -48,20 +48,29 @@ internal class NativePickerController(private val session:NativeSession,private 
         "notice" to notice,
         "resumeSession" to session.api.identity
     )
-    fun draft()=obj("identity" to identity,"mode" to mode,"key" to key,"base" to field.getString("value"),"path" to path,"selected" to arr(selected),"count" to entries.size)
+    fun draft()=obj("identity" to identity,"mode" to mode,"key" to key,"base" to field.getString("value"),"path" to path,"selected" to arr(selected),"count" to entries.size,"sortBy" to sortBy,"sortDesc" to sortDesc,"showHidden" to showHidden)
     private fun cancelInFlight(){
         ++scanGeneration
         activeTransport?.close()
         activeTransport=null
     }
     fun loadInitial(){
+        if(!filtered && saved!=null){
+            showHidden=saved.optBoolean("showHidden")
+            sortBy=saved.optString("sortBy").takeIf{it in setOf("name","mtime","size")}?:"name"
+            sortDesc=saved.optBoolean("sortDesc")
+        }
         saved?.optJSONArray("selected")?.takeIf{it.length()<=256}?.let{values->
             val paths=values.strings();require(paths.all{it.length<=8192&&!it.contains('\n')&&!it.contains('\r')});selected.clear();selected.addAll(if(multi)paths else paths.take(1))
         }
         if(filtered)restoreSelection=selected.singleOrNull()
         // Rust resolves /sdcard against the current host user, including secondary FUSE mounts.
         val defaultPath = if (files) "/sdcard" else ""
-        load(saved?.takeIf { it.has("path") && !it.isNull("path") }?.getString("path") ?: initial.firstOrNull() ?: defaultPath)
+        val resumePath=saved?.optString("path")?.takeIf{path->
+            path.startsWith('/') && path.length<=8192 && path.none{it.isISOControl()} &&
+                path.split('/').none{it==".." || it=="."}
+        }
+        load(resumePath ?: initial.firstOrNull() ?: defaultPath)
         val count=saved?.optInt("count",0)?.coerceIn(0,10000)?:0
         while(!filtered&&error.isEmpty()&&entries.size<count&&next!=null){val previous=entries.size;load(path,next!!,true);if(entries.size<=previous)break}
     }
@@ -133,8 +142,8 @@ internal class NativePickerController(private val session:NativeSession,private 
             val label=session.catalog.text(successMsg,locale)
             notice=when {
                 arg.isEmpty()->label
-                locale=="en"||locale=="ru"->"$label: $arg"
-                else->"$label：$arg"
+                NativeLanguage.fullWidth(locale)->"$label：$arg"
+                else->"$label: $arg"
             }
             load(path)
         }catch(e:Exception){

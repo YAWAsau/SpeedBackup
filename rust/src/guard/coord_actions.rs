@@ -354,53 +354,21 @@ fn corrective_leaf(
     Ok(corrected)
 }
 
-fn number(value: &str, max: i32) -> io::Result<i32> {
-    value
-        .parse::<i32>()
-        .ok()
-        .filter(|v| (0..=max).contains(v))
-        .ok_or_else(invalid)
-}
-
-struct Request<'a> {
-    user: i32,
-    pkg: &'a str,
-    observer: i32,
-    cgroup: i32,
-    net: i32,
-    timeout: i32,
-    attempts: i32,
-    paused: &'a str,
-    sample: bool,
-    thaw: i32,
-    verify: bool,
+pub(super) struct Request<'a> {
+    pub(super) user: i32,
+    pub(super) pkg: &'a str,
+    pub(super) observer: i32,
+    pub(super) cgroup: i32,
+    pub(super) net: i32,
+    pub(super) timeout: i32,
+    pub(super) attempts: i32,
+    pub(super) paused: &'a str,
+    pub(super) sample: bool,
+    pub(super) thaw: i32,
+    pub(super) verify: bool,
 }
 
 impl<'a> Request<'a> {
-    fn parse(args: &'a [String]) -> io::Result<Self> {
-        if !matches!(args.len(), 9 | 12)
-            || !valid_pkg(&args[2])
-            || args[2].split('.').any(str::is_empty)
-            || (args[8] != "-" && !pids(&args[8]))
-        {
-            return Err(invalid());
-        }
-        let n = |i: usize, max, default| args.get(i).map_or(Ok(default), |s| number(s, max));
-        Ok(Self {
-            user: n(1, i32::MAX, 0)?,
-            pkg: &args[2],
-            observer: n(3, i32::MAX, 0)?,
-            cgroup: n(4, i32::MAX, 0)?,
-            net: n(5, i32::MAX, 0)?,
-            timeout: n(6, 60000, 0)?,
-            attempts: n(7, 2, 0)?,
-            paused: &args[8],
-            sample: n(9, 1, 1)? == 1,
-            thaw: n(10, 60000, 700)?,
-            verify: n(11, 1, 0)? == 1,
-        })
-    }
-
     fn observer(&self, out: &mut String) -> io::Result<bool> {
         if self.observer == 0 {
             return Ok(true);
@@ -520,9 +488,21 @@ fn timing(out: &mut String, stage: &str, previous: &mut Instant) {
     *previous = now;
 }
 
-pub(super) fn release(args: &[String]) -> Out {
+impl Request<'_> {
+    fn valid(&self) -> bool {
+        let r = self;
+        if !valid_pkg(r.pkg) || r.pkg.split('.').any(str::is_empty)
+            || (r.paused != "-" && !pids(r.paused))
+            || [r.user, r.observer, r.cgroup, r.net].iter().any(|n| *n < 0)
+            || !(0..=60000).contains(&r.timeout) || !(0..=60000).contains(&r.thaw)
+            || !(0..=2).contains(&r.attempts)
+        { return false; }
+        true
+    }
+}
+pub(super) fn release_request(r: Request<'_>) -> Out {
     let op = "backup-guard-release";
-    let Ok(r) = Request::parse(args) else {
+    if !r.valid() {
         return Ok(
             "GUARD_RELEASE_REJECTED\n".to_owned() + &result(op, false, -1, [-1; 5], None, None)
         );
@@ -599,26 +579,20 @@ mod tests {
     use super::*;
     #[test]
     fn validate_before_any_release() {
-        let args = "backupGuardRelease 0 example.app 1 2 3 1000 1 11,12 1 700 0"
-            .split_whitespace()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        assert!(Request::parse(&args).is_ok());
-        for (i, bad) in [
-            (1, "-1"),
-            (2, "example..app"),
-            (3, "-1"),
-            (6, "60001"),
-            (7, "3"),
-            (8, "11,0"),
-            (8, "11,2147483648"),
-            (9, "2"),
-            (10, "-1"),
-            (11, "-1"),
+        let valid = || Request {
+            user: 0, pkg: "example.app", observer: 1, cgroup: 2, net: 3,
+            timeout: 1000, attempts: 1, paused: "11,12", sample: true, thaw: 700, verify: false,
+        };
+        assert!(valid().valid());
+        for bad in [
+            Request { cgroup: -1, ..valid() }, Request { net: -1, ..valid() },
+            Request { user: -1, ..valid() }, Request { pkg: "example..app", ..valid() },
+            Request { observer: -1, ..valid() }, Request { timeout: 60001, ..valid() },
+            Request { attempts: 3, ..valid() }, Request { paused: "11,0", ..valid() },
+            Request { paused: "11,2147483648", ..valid() }, Request { thaw: -1, ..valid() },
         ] {
-            let mut changed = args.clone();
-            changed[i] = bad.into();
-            assert!(Request::parse(&changed).is_err());
+            assert!(!bad.valid());
+            assert!(release_request(bad).unwrap().starts_with("GUARD_RELEASE_REJECTED"));
         }
     }
     #[test]

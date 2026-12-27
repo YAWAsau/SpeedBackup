@@ -187,7 +187,7 @@ public class NotificationUtil extends BaseUtil {
         getService();
         if (sService == null) {
             DaemonOutput.current().println("NOTIFICATION_NOTIFY_FAILED reason=no_notification_service");
-            human("通知發送失敗: 無法取得 notification service");
+            human(notificationText("通知發送失敗: 無法取得 notification service"));
             System.exit(1);
         }
 
@@ -343,7 +343,7 @@ public class NotificationUtil extends BaseUtil {
             DaemonOutput.current().println("NOTIFICATION_BATCH_OK events=" + events + " sent=" + sent + " skipped=" + skipped + " failed=" + failed);
             return failed == 0 ? 0 : 1;
         } catch (Exception e) {
-            human("批量通知工具失敗: " + e.getMessage());
+            human(notificationText("批量通知工具失敗: ") + e.getMessage());
             DaemonOutput.current().println("NOTIFICATION_BATCH_FAILED reason=" + e.getClass().getSimpleName());
             e.printStackTrace(System.err);
             return 1;
@@ -439,7 +439,10 @@ public class NotificationUtil extends BaseUtil {
             CharSequence label = pm.getApplicationLabel(ai);
             if (label != null && label.length() > 0) {
                 ev.appLabel = label.toString();
-                if (ev.subText == null || ev.subText.length() == 0) ev.subText = ev.appLabel;
+                if (ev.subText == null || ev.subText.length() == 0) {
+                    ev.subText = ev.appLabel;
+                    ev.subTextIsLabel = true;
+                }
             }
             Drawable icon = pm.getApplicationIcon(ai);
             ev.largeIcon = drawableToBitmap(icon);
@@ -469,11 +472,10 @@ public class NotificationUtil extends BaseUtil {
             double perSec = delta * 1000.0d / elapsed;
             long remain = Math.max(0L, ev.metricTotal - ev.metricDone);
             long etaSec = perSec > 0 ? Math.round(remain / perSec) : -1L;
-            if ("bytes".equals(ev.metricKind)) {
-                line = percent(ev.metricDone, ev.metricTotal) + " · " + formatBytesPerSec(perSec) + " · 剩餘 " + formatDuration(etaSec);
-            } else {
-                line = percent(ev.metricDone, ev.metricTotal) + " · " + String.format(Locale.ROOT, "%.1f項/s", perSec) + " · 剩餘 " + formatDuration(etaSec);
-            }
+            String rate = "bytes".equals(ev.metricKind) ? formatBytesPerSec(perSec)
+                    : String.format(Locale.ROOT, ev.display("%.1f項/s"), perSec);
+            line = percent(ev.metricDone, ev.metricTotal) + " · " + rate
+                    + ev.display(" · 剩餘 ") + formatDuration(etaSec);
         } else if (ev.metricTotal > 0) {
             line = percent(ev.metricDone, ev.metricTotal);
         }
@@ -481,9 +483,9 @@ public class NotificationUtil extends BaseUtil {
             ev.metricLine = line;
             if (ev.subText == null || ev.subText.length() == 0) ev.subText = line;
             if (ev.bigText == null || ev.bigText.length() == 0 || ev.bigText.equals(ev.text)) {
-                ev.bigText = ev.text + "\n" + line;
+                ev.bigText = ev.display(ev.text) + "\n" + line;
             } else if (!ev.bigText.contains(line)) {
-                ev.bigText = ev.bigText + "\n" + line;
+                ev.bigText = ev.display(ev.bigText) + "\n" + line;
             }
         }
         p.setProperty("start.ms", String.valueOf(startMs));
@@ -497,7 +499,7 @@ public class NotificationUtil extends BaseUtil {
             errorFile().delete();
             errorPropsFile().delete();
         }
-        String line = timestamp() + " " + shortEvent(ev.event) + " " + firstNonEmpty(ev.appLabel, ev.text);
+        String line = timestamp() + " " + shortEvent(ev.event) + " " + firstNonEmpty(ev.appLabel, ev.display(ev.text));
         appendBoundedLines(recentFile(), line, 16);
         ev.inboxLines.clear();
         if (ev.inbox) {
@@ -506,7 +508,7 @@ public class NotificationUtil extends BaseUtil {
         if (ev.errorAggregate && ev.isErrorLike()) {
             appendBoundedLines(errorFile(), line, 20);
             int count = incrementErrorCount();
-            ev.title = "SpeedBackup 錯誤/警告 (" + count + ")";
+            ev.title = ev.display("SpeedBackup 錯誤/警告 (") + count + ")";
             ev.inboxLines.clear();
             ev.inboxLines.addAll(tailLines(errorFile(), MAX_INBOX_LINES));
             if (ev.bigText == null || ev.bigText.length() == 0) ev.bigText = ev.text;
@@ -571,11 +573,11 @@ public class NotificationUtil extends BaseUtil {
     private static void sendHostNotification(Context ctx, NotifyEvent ev) {
         if (hostResolverContext == null) hostResolverContext = new FakeContext(ctx, true);
         android.os.Bundle data = new android.os.Bundle();
-        data.putParcelable("channel", makeChannel(resolveChannelId(ev), ev.importance()));
+        data.putParcelable("channel", makeChannel(resolveChannelId(ev), ev.importance(), ev.language));
         data.putString("title", ev.display(ev.title));
         data.putString("text", ev.display(ev.text));
         data.putString("big", ev.display(ev.bigText));
-        data.putString("sub", ev.display(ev.subText));
+        data.putString("sub", ev.displaySubText());
         data.putString("metric", ev.display(ev.metricLine));
         ArrayList<String> lines = new ArrayList<>();
         for (String line : ev.inboxLines) lines.add(ev.display(line));
@@ -606,12 +608,12 @@ public class NotificationUtil extends BaseUtil {
         final String channelId = resolveChannelId(ev);
         Notification.Builder builder;
         if (shellCaller) {
-            ensureSpeedBackupChannels(SHELL_PACKAGE);
+            ensureSpeedBackupChannels(SHELL_PACKAGE, ev.language);
             builder = new Notification.Builder(ctx, channelId);
         } else {
             final NotificationManager notificationManager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (Build.VERSION.SDK_INT >= 26 && notificationManager != null) {
-                ensureRootNotificationChannel(ctx, makeChannel(channelId, ev.importance()));
+                ensureRootNotificationChannel(ctx, makeChannel(channelId, ev.importance(), ev.language));
             }
             builder = new Notification.Builder(ctx, channelId);
         }
@@ -631,7 +633,7 @@ public class NotificationUtil extends BaseUtil {
         }
         applySpeedBackupNotificationIcon(builder);
         if (ev.subText != null && ev.subText.length() > 0) {
-            builder.setSubText(ev.display(ev.subText));
+            builder.setSubText(ev.displaySubText());
         }
         if (ev.largeIcon != null) {
             builder.setLargeIcon(ev.largeIcon);
@@ -793,13 +795,13 @@ public class NotificationUtil extends BaseUtil {
         // Refreshes and reposts after timeout must remain silent, not merely
         // rely on onlyAlertOnce while a previous notification still exists.
         String channel = "speedbackup_host_fallback_silent";
+        String liveLanguage=hostNotificationLanguage();
         NotificationChannel fallbackChannel = new NotificationChannel(channel,
-                notificationText("SpeedBackup 工作接回"), NotificationManager.IMPORTANCE_LOW);
+                notificationText("SpeedBackup 工作接回", liveLanguage), NotificationManager.IMPORTANCE_LOW);
         fallbackChannel.setSound(null, null);
         fallbackChannel.enableVibration(false);
         ensureRootNotificationChannel(userContext, fallbackChannel);
         android.app.PendingIntent click = workResumeTap(userContext);
-        String liveLanguage=hostNotificationLanguage();
         Notification.Builder builder = new Notification.Builder(userContext, channel)
                 .setContentTitle(notificationText("SpeedBackup 工作仍在進行",liveLanguage))
                 .setContentText(notificationText("我的進程鼠掉了，點此接回目前工作",liveLanguage))
@@ -879,7 +881,7 @@ public class NotificationUtil extends BaseUtil {
                 byte[] bytes=new byte[17];int count=0,n;
                 while(count<bytes.length&&(n=in.read(bytes,count,bytes.length-count))!=-1)count+=n;
                 String language=new String(bytes,0,count,java.nio.charset.StandardCharsets.US_ASCII).trim();
-                if("zh-Hans".equals(language)||"zh-Hant".equals(language)||"en".equals(language)||"ru".equals(language))return language;
+                if (AppLocale.isUiLanguage(language)) return language;
             }
         }catch(Exception ignored){}finally{if(connection!=null)connection.disconnect();}
         return AppLocale.language();
@@ -889,17 +891,10 @@ public class NotificationUtil extends BaseUtil {
         return notificationText(value,AppLocale.language());
     }
     private static String notificationText(String value,String language) {
-        if(value==null)return null;
-        if ("en".equalsIgnoreCase(language) || (language == null && "EN".equalsIgnoreCase(System.getenv("SCRIPT_LANG"))))
-            return NotificationStrings.english(value);
-        if ("ru".equalsIgnoreCase(language) || (language == null && "RU".equalsIgnoreCase(System.getenv("SCRIPT_LANG"))))
-            return NotificationStrings.russian(value);
-        boolean simplified=language!=null ? ("zh-Hans".equals(language) || "CN".equalsIgnoreCase(language)) : "CN".equalsIgnoreCase(System.getenv("SCRIPT_LANG"));
-        if(!simplified)return value;
-        return NotificationStrings.simplified(value);
+        return NotificationStrings.translate(AppLocale.resolve(language), value);
     }
 
-    private static NotificationChannel makeChannel(String id, int importance) {
+    private static NotificationChannel makeChannel(String id, int importance, String language) {
         String name;
         if (CHANNEL_COMPLETION_ID.equals(id)) name = "SpeedBackup 結束提示";
         else if (CHANNEL_PROGRESS_ID.equals(id)) name = "SpeedBackup 進度";
@@ -907,7 +902,7 @@ public class NotificationUtil extends BaseUtil {
         else if (CHANNEL_ERROR_ID.equals(id)) name = "SpeedBackup 錯誤";
         else if (CHANNEL_DEBUG_ID.equals(id)) name = "SpeedBackup Debug";
         else name = "SpeedBackup";
-        NotificationChannel channel = new NotificationChannel(id, notificationText(name), importance);
+        NotificationChannel channel = new NotificationChannel(id, notificationText(name, language), importance);
         if (CHANNEL_COMPLETION_ID.equals(id)) {
             channel.setSound(android.provider.Settings.System.DEFAULT_NOTIFICATION_URI,
                     new android.media.AudioAttributes.Builder()
@@ -917,13 +912,13 @@ public class NotificationUtil extends BaseUtil {
         return channel;
     }
 
-    static void ensureSpeedBackupChannels(String callingPackage) throws RemoteException {
+    private static void ensureSpeedBackupChannels(String callingPackage, String language) throws RemoteException {
         final ArrayList<NotificationChannel> channels = new ArrayList<>();
-        channels.add(makeChannel(CHANNEL_COMPLETION_ID, NotificationManager.IMPORTANCE_DEFAULT));
-        channels.add(makeChannel(CHANNEL_PROGRESS_ID, NotificationManager.IMPORTANCE_LOW));
-        channels.add(makeChannel(CHANNEL_RESULT_ID, NotificationManager.IMPORTANCE_DEFAULT));
-        channels.add(makeChannel(CHANNEL_ERROR_ID, NotificationManager.IMPORTANCE_HIGH));
-        channels.add(makeChannel(CHANNEL_DEBUG_ID, NotificationManager.IMPORTANCE_LOW));
+        channels.add(makeChannel(CHANNEL_COMPLETION_ID, NotificationManager.IMPORTANCE_DEFAULT, language));
+        channels.add(makeChannel(CHANNEL_PROGRESS_ID, NotificationManager.IMPORTANCE_LOW, language));
+        channels.add(makeChannel(CHANNEL_RESULT_ID, NotificationManager.IMPORTANCE_DEFAULT, language));
+        channels.add(makeChannel(CHANNEL_ERROR_ID, NotificationManager.IMPORTANCE_HIGH, language));
+        channels.add(makeChannel(CHANNEL_DEBUG_ID, NotificationManager.IMPORTANCE_LOW, language));
         sService.createNotificationChannels(callingPackage, new ParceledListSlice<>(channels));
     }
 
@@ -1210,6 +1205,7 @@ public class NotificationUtil extends BaseUtil {
         String text = "";
         String bigText = "";
         String subText = "";
+        boolean subTextIsLabel;
         String packageName = "";
         String appLabel = "";
         String metricKind = "";
@@ -1235,8 +1231,11 @@ public class NotificationUtil extends BaseUtil {
         final ArrayList<String> inboxLines = new ArrayList<>();
 
         String display(String value) {
-            if (value == null) return null;
-            return notificationText(value, language != null && !language.isEmpty() ? language : AppLocale.language());
+            return NotificationStrings.translate(language, value);
+        }
+
+        String displaySubText() {
+            return subTextIsLabel ? subText : display(subText);
         }
 
         boolean hasContent() {
@@ -1244,6 +1243,8 @@ public class NotificationUtil extends BaseUtil {
         }
 
         void normalize() {
+            // Pin one catalog for both the channel and the content of this event.
+            language = AppLocale.resolve(language);
             if (event == null || event.length() == 0) event = "INFO";
             if (title == null || title.length() == 0) title = "SpeedBackup";
             if (text == null || text.isEmpty() || text.contains("service_notification_apply_auto_template_title") || text.contains("service_notification_apply_auto_template_message")) { text = "SpeedBackup 執行中"; bigText = text; }

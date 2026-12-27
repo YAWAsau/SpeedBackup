@@ -96,7 +96,7 @@ pub(super) fn orphans(j: &Session, root: &Path, list: &Path, hint: Option<&Path>
     let body = String::from_utf8(output).map_err(io::Error::other)?;
     let plan = preview(&body)?;
     let count = plan.items.len();
-    log(&format!(
+    log(log::Level::Info, &format!(
         "ORPHAN_BACKUP_SCAN context={context} count={count} base={}",
         fields[1]
     ))?;
@@ -108,7 +108,7 @@ pub(super) fn orphans(j: &Session, root: &Path, list: &Path, hint: Option<&Path>
     }
     let token = authorize(
         &plan,
-        |prompt| confirm(prompt[0], prompt[1], prompt[2]),
+        |prompt| confirm_with_preview(prompt[0], prompt[1], prompt[2], &plan.items),
         || {
             if installed().is_ok() {
                 Ok(())
@@ -118,7 +118,7 @@ pub(super) fn orphans(j: &Session, root: &Path, list: &Path, hint: Option<&Path>
         },
     )?;
     let Some(token) = token else {
-        return log(&format!(
+        return log(log::Level::Info, &format!(
             "ORPHAN_BACKUP_CLEANUP_CANCEL context={context} count={count}"
         ));
     };
@@ -284,7 +284,7 @@ fn reason(stage: &str, index: Option<&str>, e: &io::Error) -> String {
 }
 
 pub(super) fn guard(scopes: &[String]) -> Result<(PathBuf, bool)> {
-    let files = PathBuf::from(crate::native_ui::env("SPEEDBACKUP_FILES"));
+    let files = PathBuf::from(crate::session_config::current().files.clone());
     if !files.is_absolute() {
         return Err(invalid());
     }
@@ -377,7 +377,7 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
         drop(transaction);
         if current() && navigation::local_receipt(Path::new(source), &store, &work, failed).is_err()
         {
-            let _ = log("LOCAL_MANAGE_RECEIPT_UNAVAILABLE");
+            let _ = log(log::Level::Warn, "LOCAL_MANAGE_RECEIPT_UNAVAILABLE");
         }
         if failed {
             Err(error("local backup planning failed"))
@@ -388,21 +388,24 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
     let work = work.as_path();
     let mut stage = "ROOT_ALIAS";
     let mut index = None;
-    if let Err(e) = local::plan_at(Path::new(source), work, &mut stage, &mut index) {
+    let candidates = match local::plan_at(Path::new(source), work, &mut stage, &mut index, false) {
+        Ok(rows) => rows,
+        Err(e) => {
         let msg = reason(stage, index, &e);
-        log(&format!(
+        log(log::Level::Error, &format!(
             "LOCAL_BACKUP_PLAN_FAILED stage={stage} reason={msg}"
         ))?;
         ui("0", &msg)?;
-        if let Some(file) = std::env::var_os("_UI_FAILURE_FILE").filter(|v| !v.is_empty()) {
+        if let Some(file) = crate::session_config::inputs().os_ui_failure_file().filter(|v| !v.is_empty()) {
             let _ = fs::write(file, format!("{}\n", tr(&msg)));
         }
         return finish(true);
-    }
+        }
+    };
     let snap = local::read_json(&work.join("snapshot.json"))?;
     let root = local::snapshot_root(&snap)?;
     let (more, files) = collect(&root)?;
-    let displayed = read(&work.join("candidates.tsv"))? + &more;
+    let displayed = candidates.picker_rows() + &more;
     if displayed.is_empty() {
         return ui("2", "此目錄沒有可管理的備份項目");
     }
@@ -420,36 +423,43 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
     let mut apps = String::new();
     let mut extras = Vec::new();
     let mut unique = BTreeSet::new();
+    let mut targets = Vec::new();
     crate::native_ui::required(&format!("{}{}", tr("本地備份資料夾："), source))?;
     for row in picked.lines() {
+        crate::cpu_affinity::work_event();
         if !unique.insert(row) {
             return Err(invalid());
         }
         let (label, pkg) = row.split_once('\t').ok_or_else(invalid)?;
-        if pkg.starts_with("@manage:") {
+        let display = if pkg.starts_with("@manage:") {
             if !files.contains_key(pkg) {
                 return Err(invalid());
             }
             extras.push((label, pkg));
-            crate::native_ui::required(label)?;
+            label.to_owned()
         } else {
             apps.push_str(row);
             apps.push('\n');
-            crate::native_ui::required(&format!("{label} [{pkg}]"))?;
-        }
+            format!("{label} [{pkg}]")
+        };
+        crate::native_ui::required(&display)?;
+        targets.push(display);
     }
     let count = unique.len();
     if count == 0 {
         return Err(invalid());
     }
-    if !confirm(
+    let targets: Vec<_> = targets.iter().map(String::as_str).collect();
+    if !confirm_with_preview(
         &format!("是否刪除上列 {count} 項本地備份？"),
         "繼續",
         "保留",
-    )? || !confirm(
+        &targets,
+    )? || !confirm_with_preview(
         &format!("二次確認：永久刪除所選的 {count} 項本地備份並更新索引？"),
         "確認刪除",
         "取消",
+        &targets,
     )? {
         navigation::answer(21);
         return finish(false);
@@ -469,7 +479,7 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
         if read(&list)? != apps || !current() {
             return fail("備份來源已變更，已取消刪除");
         }
-        log("LOCAL_DELETE_TRANSACTION_BEGIN")?;
+        log(log::Level::Info, "LOCAL_DELETE_TRANSACTION_BEGIN")?;
         if let Err(e) = local::commit(work) {
             return fail(&format!(
                 "本地備份交易：{}",
@@ -492,6 +502,7 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
         };
         let mut failed = 0;
         for &(label, pkg) in &extras {
+            crate::cpu_affinity::work_event();
             if files.get(pkg).is_some_and(|originals| {
                 now.get(pkg) == Some(originals) && purge(&reopened, originals).is_ok()
             }) {

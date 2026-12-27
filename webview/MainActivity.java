@@ -29,6 +29,21 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     private long documentGeneration;
     private long renderedGeneration;
     private boolean desktopOrigin;
+    private String attachedHost;
+    // OPEN can deliver READY before Android resumes the rendered Activity.
+    // Pin the live Binder now, without granting permission to dismiss the launcher.
+    static IBinder attachedSession(LauncherActivity launcher,String host){
+        MainActivity view=desktopWindow.get();
+        return view!=null&&view.desktopOrigin&&host.equals(view.attachedHost)&&!view.closing
+                &&view.linked&&view.sessionReady&&view.modelReady&&view.session!=null&&view.session.isBinderAlive()
+                &&new WarmTask(view).sameContext(launcher)?view.session:null;
+    }
+    static boolean attachedDesktop(LauncherActivity launcher,String host,IBinder root,MainActivity focused){
+        MainActivity view=desktopWindow.get();
+        return view!=null&&(focused==null||focused==view)&&view.session==root&&view.hasWindowFocus()
+                &&view.activityResumed&&view.warmReady()&&host.equals(view.attachedHost)
+                &&new WarmTask(view).sameContext(launcher);
+    }
     private static java.lang.ref.WeakReference<MainActivity> desktopWindow=new java.lang.ref.WeakReference<>(null);
     static final class WarmTask {
         private final MainActivity activity;
@@ -41,7 +56,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                     &&activity.getWindowManager().getDefaultDisplay().getDisplayId()==launcher.getWindowManager().getDefaultDisplay().getDisplayId();
         }
         boolean move(LauncherActivity launcher){
-            if(!matches(activity)||!sameContext(launcher))return false;
+            if(desktopWindow.get()!=activity||!matches(activity)||!sameContext(launcher))return false;
             android.app.ActivityManager manager=launcher.getSystemService(android.app.ActivityManager.class);
             if(manager==null)return false;
             try{
@@ -71,6 +86,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     private void renderedDesktopWindow(long generation){
         renderedGeneration=generation;
         if(desktopOrigin)desktopWindow=new java.lang.ref.WeakReference<>(this);
+        if(navigationId!=null){notifyNavigation(navigationId,1);navigationId=null;}
+        // The view may already have focus when a temporary handoff ends.
+        if(desktopOrigin&&activityResumed&&hasWindowFocus())LauncherActivity.desktopFocused(this);
     }
     private long modelTicket;
     private long appliedModelTicket;
@@ -81,6 +99,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     private final java.util.concurrent.atomic.AtomicReference<Runnable> pendingModel=new java.util.concurrent.atomic.AtomicReference<>();
     private final java.util.concurrent.atomic.AtomicBoolean modelWorking=new java.util.concurrent.atomic.AtomicBoolean();
     private JSONObject lastModel;
+    private NativeLogWindow lastLogWindow;
+    private final NativeLogNodes logNodes=new NativeLogNodes();
+    private String settingsParentGroup = "";
     private int safeLeft,safeTop,safeRight,safeBottom;
     private void updateLanguage(String language){
         if(language==null)return;
@@ -92,11 +113,26 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         final long generation=++documentGeneration;
         documentAddress=address;
         if(controller!=null)controller.close();
-        pendingModel.set(null);lastModel=null;
+        // Preserve only the Functions category for one managed Settings round trip.
+        // Never carry form values or credentials across controller lifetimes.
+        String previousGroup = settingsParentGroup;
+        settingsParentGroup = lastModel == null ? "" : lastModel.optString("settingsParentGroup");
+        String route = lastModel == null ? "" : lastModel.optString("sectionRoute");
+        String returningGroup = (route.startsWith("editor:") || route.equals("menu:logs"))
+                && lastModel.optBoolean("returnToMenu") ? previousGroup : "";
+        pendingModel.set(null);lastModel=null;lastLogWindow=null;
         setForegroundBackupRestore(false);
         if(!nativeChrome.hasContent()){transition.setText(NativeLanguage.openingText());transition.setVisibility(View.VISIBLE);}
         final NativeSession next=new NativeSession(this,address,new NativeSession.Listener(){
-            public void model(JSONObject value){main.post(()->{if(!closing&&generation==documentGeneration){lastModel=value;setForegroundBackupRestore(value.optBoolean("foregroundBackupRestore"));prepareModel(value,generation);}});}
+            public void model(JSONObject value,NativeLogWindow logs){
+                main.post(()->{
+                    if(closing||generation!=documentGeneration)return;
+                    lastModel=value;
+                    lastLogWindow=logs;
+                    setForegroundBackupRestore(value.optBoolean("foregroundBackupRestore"));
+                    prepareModel(value,logs,generation);
+                });
+            }
             public void link(String url){main.post(()->{if(!closing&&generation==documentGeneration)try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)));}catch(RuntimeException e){showError("無法開啟連結");}});}
             public void terminal(String message){main.post(()->{if(!closing&&generation==documentGeneration){showError(message);if(navigationId!=null){notifyNavigation(navigationId,3);navigationId=null;}}});}
             public void diagnostic(String event){main.post(()->{if(!closing&&generation==documentGeneration)notifyDiagnostic(event);});}
@@ -110,10 +146,11 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
             });}
             public void exit(){main.post(()->{if(generation==documentGeneration)close("document-exit");});}
         });
+        next.setSettingsReturnGroup(returningGroup);
         controller=next;next.start();next.lifecycle(activityResumed);
     }
     private void showError(String message){presentationFailed=true;setForegroundBackupRestore(false);notifySession(8);transition.setText(NativeLanguage.text(this,message+"\n請保留日誌供檢查；返回可關閉畫面。"));transition.setVisibility(View.VISIBLE);android.util.Log.w("SpeedBackupNative","native presentation failed");}
-    private void prepareModel(JSONObject source,long generation){
+    private void prepareModel(JSONObject source,NativeLogWindow logs,long generation){
         updateLanguage(source.optString("uiLanguage",NativeLanguage.get()));
         final android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();metrics.setTo(getResources().getDisplayMetrics());
         // A cold background Activity may not receive layout until resumed. Prepare and
@@ -127,12 +164,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         final int top=safeTop,bottom=safeBottom,left=safeLeft,right=safeRight;
         pendingModel.set(()->{
             try{
-                JSONObject value=NativeModelSnapshot.layoutCopy(source);value.put("safeTop",top/metrics.density).put("safeBottom",bottom/metrics.density).put("safeLeft",left/metrics.density).put("safeRight",right/metrics.density).put("bottom",20+bottom/metrics.density);
+                JSONObject value=NativeModelSnapshot.layoutCopy(source);
+                logNodes.attach(value,logs);
+                value.put("safeTop",top/metrics.density).put("safeBottom",bottom/metrics.density).put("safeLeft",left/metrics.density).put("safeRight",right/metrics.density).put("bottom",20+bottom/metrics.density);
                 final long prepareAt=android.os.SystemClock.uptimeMillis();
                 NativeChrome.Prepared prepared=NativeChrome.prepare(value,width,metrics.density,14f*(float)value.optDouble("scale",1)*metrics.scaledDensity,logCache);
                 final NativeChrome.Prepared parent=history.parent(address,prepared);
                 final long preparedAt=android.os.SystemClock.uptimeMillis();
-                main.post(()->{if(!closing&&generation==documentGeneration&&ticket>appliedModelTicket&&layoutKey.equals(modelLayoutKey)){appliedModelTicket=ticket;nativeChrome.applyPrepared(prepared,parent);long now=android.os.SystemClock.uptimeMillis();if(now-requestedAt>250&&now-lastSlowModelDiagnostic>10000&&controller!=null){lastSlowModelDiagnostic=now;controller.diagnostic("native-model-slow:queue:"+(prepareAt-requestedAt)+":prepare:"+(preparedAt-prepareAt)+":apply:"+(now-preparedAt));}applyBars(prepared.getData().optBoolean("fontAdaptive") ? (((int)prepared.getData().optLong("foreground",0xffffffffL)&0xffffff)==0?Color.WHITE:Color.BLACK) : (int)prepared.getData().optLong("background",0xff000000L));presentationFailed=false;transition.setVisibility(View.GONE);notifySession(7);renderedDesktopWindow(generation);if(navigationId!=null){notifyNavigation(navigationId,1);navigationId=null;}}});
+                main.post(()->{if(!closing&&generation==documentGeneration&&ticket>appliedModelTicket&&layoutKey.equals(modelLayoutKey)){appliedModelTicket=ticket;nativeChrome.applyPrepared(prepared,parent);long now=android.os.SystemClock.uptimeMillis();if(now-requestedAt>250&&now-lastSlowModelDiagnostic>10000&&controller!=null){lastSlowModelDiagnostic=now;controller.diagnostic("native-model-slow:queue:"+(prepareAt-requestedAt)+":prepare:"+(preparedAt-prepareAt)+":apply:"+(now-preparedAt));}applyBars(prepared.getData().optBoolean("fontAdaptive") ? (((int)prepared.getData().optLong("foreground",0xffffffffL)&0xffffff)==0?Color.WHITE:Color.BLACK) : (int)prepared.getData().optLong("background",0xff000000L));presentationFailed=false;transition.setVisibility(View.GONE);notifySession(7);renderedDesktopWindow(generation);}});
             }catch(Exception e){main.post(()->{if(!closing&&generation==documentGeneration&&ticket==modelTicket&&ticket>appliedModelTicket&&layoutKey.equals(modelLayoutKey)){showError("介面資料驗證失敗："+e.getClass().getSimpleName());if(navigationId!=null){notifyNavigation(navigationId,3);navigationId=null;}}});}
         });
         drainModels();
@@ -192,6 +231,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
             return;
         }
 
+        settingsParentGroup="";
         backHistory=new NativeBackHistory(this);
         if(nativeChrome!=null)nativeChrome.resetNavigationHistory();
         if(navigationId!=null){notifyNavigation(navigationId,2);navigationId=null;}
@@ -217,6 +257,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
         }
         desktopOrigin=WorkGuardService.valid(consoleUrl)&&intent.getBooleanExtra("desktopOrigin",false);
+        int fragment=desktopOrigin?consoleUrl.indexOf("/#"):-1;
+        attachedHost=fragment>0?consoleUrl.substring(0,fragment):null;
         session=next; InstalledIcons.attach(next); death=nextDeath;linked=true;sessionReady=false;modelReady=false;navigationId=null;
         endpoint=new Binder(){
             @Override protected boolean onTransact(int code,Parcel data,Parcel reply,int flags)throws RemoteException {
@@ -348,10 +390,10 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
             // Transient bar/IME events can deliver the same safe area every frame.
             // Controller snapshots still take the unconditional model() path.
             if(lastModel!=null&&(oldTop!=safeTop||oldBottom!=safeBottom||oldLeft!=safeLeft||oldRight!=safeRight))
-                prepareModel(lastModel,documentGeneration);
+                prepareModel(lastModel,lastLogWindow,documentGeneration);
             return insets;
         });
-        frame.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{if((r-l!=or-ol||b-t!=ob-ot)&&lastModel!=null)prepareModel(lastModel,documentGeneration);});
+        frame.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{if((r-l!=or-ol||b-t!=ob-ot)&&lastModel!=null)prepareModel(lastModel,lastLogWindow,documentGeneration);});
         getOnBackPressedDispatcher().addCallback(this,new androidx.activity.OnBackPressedCallback(true){
             @Override public void handleOnBackPressed(){back();}
         });
@@ -378,7 +420,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         if (enabled && !current) getWindow().addFlags(flag);
         if (!enabled && current) getWindow().clearFlags(flag);
     }
-    @Override protected void onResume(){super.onResume();LauncherActivity.backendVisible();activityResumed=true;updateForegroundScreen();if(hasWindowFocus())LauncherActivity.desktopFocused(this);AppRootAuthorization.resume(this);main.post(this::finishPermissionSetup);if(controller!=null)controller.lifecycle(true);}
+    private IBinder resumedSession() {
+        if (closing || isFinishing() || isDestroyed()) return null;
+        // The notification permission prompt can precede bind() on first launch.
+        if (permissionLaunch == null) return session;
+        Bundle extras = permissionLaunch.getExtras();
+        return extras == null ? null : extras.getBinder("session");
+    }
+    @Override protected void onResume(){super.onResume();LauncherActivity.backendVisible(resumedSession());activityResumed=true;updateForegroundScreen();if(hasWindowFocus())LauncherActivity.desktopFocused(this);AppRootAuthorization.resume(this);main.post(this::finishPermissionSetup);if(controller!=null)controller.lifecycle(true);}
     @Override protected void onPause(){activityResumed=false;updateForegroundScreen();if(controller!=null)controller.lifecycle(false);super.onPause();}
     private void close(){close("client-close");}
     private void close(String reason){if(closing)return;android.util.Log.w("SpeedBackupNative","Process: io.github.yawasau.speedbackup.webview close="+reason+" navigation="+(navigationId!=null)+" resumed="+activityResumed);closing=true;finishAndRemoveTask();}

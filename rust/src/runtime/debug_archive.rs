@@ -169,6 +169,7 @@ pub fn archive(
                 .to_owned(),
         )
     };
+    crate::cpu_affinity::work_event();
     let status = speedbackup_native_rs::archive_path_command(tar)?
         .arg("-cf")
         .arg(&tmp.0)
@@ -348,16 +349,17 @@ pub fn prune_command(args: &[String]) -> i32 {
     if args.len() != 2 {
         return 2;
     }
-    let base = Path::new(&args[0]);
+    prune(Path::new(&args[0]), retention(&args[1])).err().unwrap_or(0)
+}
+pub(super) fn retention(raw: &str) -> usize {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) { 10 }
+    else { raw.parse().unwrap_or(usize::MAX) }
+}
+pub(super) fn prune(base: &Path, keep: usize) -> Result<(), i32> {
     if !prune_path_allowed(base) || !speedbackup_native_rs::host_identity(&base).unwrap_or(false) {
-        eprintln!("DEBUG_PRUNE_FAILED invalid diagnostic directory");
-        return 2;
+        log::warn!("DEBUG_PRUNE_FAILED invalid diagnostic directory");
+        return Err(2);
     }
-    let keep = if args[1].is_empty() || !args[1].bytes().all(|b| b.is_ascii_digit()) {
-        10
-    } else {
-        args[1].parse::<usize>().unwrap_or(usize::MAX)
-    };
     let result = (|| -> io::Result<()> {
         let _guard = lock(base, Duration::from_secs(5))?;
         let mut entries = Vec::new();
@@ -432,10 +434,10 @@ pub fn prune_command(args: &[String]) -> i32 {
         Ok(())
     })();
     match result {
-        Ok(()) => 0,
+        Ok(()) => Ok(()),
         Err(e) => {
-            eprintln!("DEBUG_PRUNE_FAILED {e}");
-            1
+            log::warn!("DEBUG_PRUNE_FAILED {e}");
+            Err(1)
         }
     }
 }

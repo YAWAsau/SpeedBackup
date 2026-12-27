@@ -1,13 +1,13 @@
 //! One-shot app_process client. Keep binary stdout untouched and keep
 //! structured Dex diagnostics out of both machine replies and stderr.
 use crate::{
-    native_ui::{env, rgb},
+    native_ui::rgb,
     speedscan::{command_lifecycle::parent_guard, terminal_text as tr},
 };
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{self, BufRead, BufReader, Write},
-    os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
+    os::unix::process::ExitStatusExt,
     path::Path,
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -134,16 +134,8 @@ fn append(path: &str, line: &[u8]) {
     if let Some(parent) = Path::new(path).parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let result = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
-        .open(path)
-        .and_then(|mut file| file.write_all(line));
-    if let Err(e) = result {
-        static WARN: std::sync::Once = std::sync::Once::new();
-        WARN.call_once(|| eprintln!("dex diagnostic log: {e}"));
+    if path!="/dev/null" {
+        crate::sblog::at(Path::new(path),true,||log::info!("{}",String::from_utf8_lossy(line)));
     }
 }
 fn human(data: &[u8]) -> bool {
@@ -151,9 +143,9 @@ fn human(data: &[u8]) -> bool {
 }
 fn errors(reader: impl BufRead) -> io::Result<()> {
     let (diagnostic, cmd, err) = (
-        env("SPEED_DEBUG_DEX_HUMAN_LOG"),
-        env("SPEED_DEBUG_CMD_LOG"),
-        env("SPEED_DEBUG_ERR_LOG"),
+        crate::session_config::options().opt_speed_debug_dex_human_log().to_owned(),
+        crate::session_config::current().speed_debug_cmd_log.clone(),
+        crate::session_config::current().speed_debug_err_log.clone(),
     );
     for line in reader.split(b'\n') {
         let mut data = line?;
@@ -187,10 +179,10 @@ fn display(mut reader: impl BufRead, args: &[String]) -> io::Result<()> {
         .find(|v| v[0].starts_with("com.xayah.dex."))
         .map(|v| format!("{}:{}", v[0].rsplit('.').next().unwrap_or(""), v[1]))
         .unwrap_or_default();
-    let log = env("SPEED_DEBUG_DEX_HUMAN_LOG");
-    let terminal = env("SPEED_DEBUG_DEX_TRANSLATE_TERMINAL") == "1";
-    let translate = env("SPEED_DEBUG_DEX_TRANSLATE") != "0" && (terminal || !log.is_empty());
-    let offset = env("SPEEDBACKUP_TZ_OFFSET_SEC").parse::<i64>().unwrap_or(0) % 86400;
+    let log = crate::session_config::options().opt_speed_debug_dex_human_log().to_owned();
+    let terminal = crate::session_config::options().opt_speed_debug_dex_translate_terminal() == "1";
+    let translate = crate::session_config::options().opt_speed_debug_dex_translate() != "0" && (terminal || !log.is_empty());
+    let offset = crate::session_config::options().opt_speedbackup_tz_offset_sec().parse::<i64>().unwrap_or(0) % 86400;
     let mut out = io::stdout().lock();
     let mut line = Vec::new();
     loop {
@@ -220,7 +212,7 @@ fn display(mut reader: impl BufRead, args: &[String]) -> io::Result<()> {
                         .as_bytes(),
                     );
                     if terminal {
-                        out.write_all(rgb(&value, "2", "", ["", "", &env("rgb_c")]).as_bytes())?
+                        out.write_all(rgb(&value, "2", "", ["", "", crate::session_config::options().opt_rgb_c()]).as_bytes())?
                     }
                 }
             }
@@ -271,7 +263,7 @@ fn invoke(args: &[String]) -> io::Result<i32> {
         display(io::stdin().lock(), rest)?;
         return Ok(0);
     }
-    if bin.is_empty() || base.is_empty() || env("CLASSPATH").is_empty() {
+    if bin.is_empty() || base.is_empty() || crate::session_config::current().classpath.is_empty() {
         return Ok(1);
     }
     let argv = if rest
@@ -297,7 +289,7 @@ fn invoke(args: &[String]) -> io::Result<i32> {
     }
     if mode == "display" {
         cmd.stdout(Stdio::piped());
-        if env("_dex_debug") == "1" {
+        if crate::session_config::options().opt_dex_debug() == "1" {
             if let Some(op) = argv.iter().find(|op| {
                 [
                     "getInstalled",
@@ -312,7 +304,7 @@ fn invoke(args: &[String]) -> io::Result<i32> {
                 .any(|p| op.starts_with(p))
             }) {
                 append(
-                    &format!("{}/dex_call.log", env("SPEED_DEBUG_RUN_DIR")),
+                    &format!("{}/dex_call.log", crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default()),
                     format!("{op}\n").as_bytes(),
                 )
             }
@@ -343,8 +335,8 @@ fn invoke(args: &[String]) -> io::Result<i32> {
     let status = child.wait()?;
     match drain.join() {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("dex stderr read: {e}"),
-        Err(_) => eprintln!("dex stderr worker failed"),
+        Ok(Err(e)) => log::warn!("dex stderr read: {e}"),
+        Err(_) => log::warn!("dex stderr worker failed"),
     }
     result?;
     Ok(status

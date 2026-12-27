@@ -167,10 +167,21 @@ pub(super) fn mark_unavailable(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 pub(super) fn execute(args: &[String]) -> io::Result<String> {
-    if args.len() != 3 || !matches!(args[0].as_str(), "report" | "finish" | "publish") {
-        return Err(io::Error::other("result arguments"));
-    }
-    let dir = Path::new(&args[1]);
+    let [op, dir, value] = args else { return Err(io::Error::other("result arguments")); };
+    let action = match op.as_str() {
+        "report" => Update::Report(value),
+        "finish" => Update::Finish(value),
+        "publish" => Update::Publish(value),
+        _ => return Err(io::Error::other("result arguments")),
+    };
+    update(Path::new(dir), action)
+}
+enum Update<'a> { Report(&'a str), Finish(&'a str), Publish(&'a str) }
+pub(super) fn report(dir: &Path, reason: &str) -> io::Result<()> {
+    update(dir, Update::Report(reason)).map(drop)
+}
+fn update(dir: &Path, action: Update<'_>) -> io::Result<String> {
+    let publish = matches!(action, Update::Publish(_));
     let power = power_dir(dir);
     let before = result_directory(dir)?;
     let mut guard = || {
@@ -218,8 +229,7 @@ pub(super) fn execute(args: &[String]) -> io::Result<String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => State::default(),
         Err(e) => return Err(e),
     };
-    if args[0] == "report" {
-        let reason = &args[2];
+    if let Update::Report(reason) = action {
         if reason.is_empty()
             || reason.len() > 160
             || !reason
@@ -229,8 +239,8 @@ pub(super) fn execute(args: &[String]) -> io::Result<String> {
             return Err(io::Error::other("invalid result reason"));
         }
         state.report(reason);
-    } else {
-        let rc = args[2]
+    } else if let Update::Finish(value) | Update::Publish(value) = action {
+        let rc = value
             .parse::<i32>()
             .map_err(|_| io::Error::other("invalid exit result"))?;
         if !(0..=255).contains(&rc) {
@@ -255,14 +265,14 @@ pub(super) fn execute(args: &[String]) -> io::Result<String> {
     let value = json!({"schema":1,"outcome":outcome,"reasons":state.reasons,"reports":state.reports,"exit":state.exit});
     let bytes = serde_json::to_vec_pretty(&value)?;
     // Java owns worker/origin validation. Only refresh an already prepared ready record.
-    if args[0] == "publish" {
+    if publish {
         let workers = fs::symlink_metadata(dir.join("workers"))?;
         if !power || !workers.is_file() || workers.uid() != 0 || workers.mode() & 0o022 != 0 {
             return Err(io::Error::other("workers not prepared"));
         }
     }
     super::publish_file::publish_bytes_guarded(&bytes, &path, Some(0o600), false, &mut guard)?;
-    if power && (args[0] == "publish" || dir.join("ready").exists()) && outcome != "pending" {
+    if power && (publish || dir.join("ready").exists()) && outcome != "pending" {
         super::publish_file::publish_bytes_guarded(
             format!("{outcome}\n").as_bytes(),
             &dir.join("ready"),
@@ -272,7 +282,7 @@ pub(super) fn execute(args: &[String]) -> io::Result<String> {
         )?;
     }
     if power {
-        if let Ok(raw) = std::env::var("SPEED_DEBUG_RUN_DIR") {
+        if let Ok(raw) = crate::session_config::inputs().text_speed_debug_run_dir() {
             let dest = Path::new(&raw);
             if super::diagnostic_session::valid_debug_path(dest) && secure(dest).is_ok() {
                 super::publish_file::publish_bytes_guarded(

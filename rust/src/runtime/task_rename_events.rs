@@ -56,6 +56,26 @@ struct Ring {
     clock: i32,
 }
 
+impl AsRawFd for Ring {
+    fn as_raw_fd(&self) -> i32 {
+        self.fd.as_raw_fd()
+    }
+}
+
+fn switch_trace_id() -> Option<u64> {
+    ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
+        .into_iter()
+        .find_map(|root| fs::read_to_string(format!("{root}/events/sched/sched_switch/id")).ok())?
+        .trim().parse().ok()
+}
+
+// A private one-shot hint for a verified leader still pending SIGSTOP.
+// The caller retains the ring through poll and rechecks the full target set.
+pub(super) fn switch_hint(pid: i32) -> Option<impl AsRawFd> {
+    if pid <= 1 { return None; }
+    Ring::open_for(switch_trace_id()?, pid, -1, None).ok()
+}
+
 impl Drop for Ring {
     fn drop(&mut self) {
         unsafe {
@@ -321,11 +341,21 @@ fn matches_birth(
     user: i32,
     pkg: &str,
 ) -> bool {
+    now.process == pkg && same_identity(pid, birth, uid, expected, now, user)
+}
+
+fn same_identity(
+    pid: i32,
+    birth: u64,
+    uid: i32,
+    expected: i32,
+    now: &super::KillTarget,
+    user: i32,
+) -> bool {
     pid > 0
         && birth > 0
         && now.pid == pid
         && now.start_time == birth
-        && now.process == pkg
         && now.uid == uid
         && uid / 100000 == user
         && uid % 100000 >= 10000
@@ -413,6 +443,31 @@ fn framework_hint_never_certifies_a_different_birth_or_name() {
     now.uid = 10123;
     now.process = "a.b:push".into();
     assert!(!valid(&now));
+    let key = Birth {
+        pid: 23,
+        uid: 10123,
+        start: 42,
+    };
+    assert!(child_birth(key, 10123, &now, 0, "a.b"));
+    assert!(!child_birth(key, 10124, &now, 0, "a.b"));
+    assert!(!child_birth(key, 10123, &now, 1, "a.b"));
+    assert!(!child_birth(
+        Birth { start: 43, ..key },
+        10123,
+        &now,
+        0,
+        "a.b"
+    ));
+    for name in [
+        "a.b",
+        "a.b:",
+        "a.bc:push",
+        "<pre-initialized>",
+        "a.b_zygote",
+    ] {
+        now.process = name.into();
+        assert!(!child_birth(key, 10123, &now, 0, "a.b"));
+    }
 }
 
 // One read-only job per lane. A blocked /proc/<pid>/cmdline must
@@ -438,7 +493,7 @@ impl Lookup {
             .name("cg-identity".into())
             .spawn(move || {
                 while let Ok(key) = rx.recv() {
-                    let decision = verify_main(key, &pkg, user);
+                    let decision = verify_leader(key, &pkg, user);
                     if worker.write_all(&[decision]).is_err() {
                         break;
                     }
@@ -459,13 +514,30 @@ impl Lookup {
     }
 }
 const VERIFIED: u8 = 1;
+const VERIFIED_CHILD: u8 = 7;
+
+fn child_birth(key: Birth, uid: i32, now: &super::KillTarget, user: i32, pkg: &str) -> bool {
+    now.process
+        .split_once(':')
+        .is_some_and(|(base, suffix)| base == pkg && !suffix.is_empty())
+        && same_identity(key.pid, key.start, uid, key.uid, now, user)
+}
+
+fn verified_record(decision: u8) -> Option<&'static str> {
+    match decision {
+        VERIFIED => Some("CGFREEZER_RENAME_PID"),
+        VERIFIED_CHILD => Some("CGFREEZER_RENAME_CHILD"),
+        _ => None,
+    }
+}
+
 const ZYGOTE: u8 = 2;
 const SPECIALIZING: u8 = 3;
 const OTHER_NAME: u8 = 4;
 const UNREADABLE: u8 = 5;
 const IDENTITY_CHANGED: u8 = 6;
 
-fn verify_main(key: Birth, pkg: &str, user: i32) -> u8 {
+fn verify_leader(key: Birth, pkg: &str, user: i32) -> u8 {
     let mut reason = IDENTITY_CHANGED;
     let snapshot = super::snapshot_observed(key.pid, pkg, user, Some(key.uid), |name| {
         reason = match name {
@@ -475,15 +547,18 @@ fn verify_main(key: Birth, pkg: &str, user: i32) -> u8 {
             _ => OTHER_NAME,
         };
     });
-    if snapshot.is_ok_and(|identity| {
+    if let Ok(identity) = snapshot {
         let uid = super::parse_status_uid_c(key.pid);
-        matches_birth(key.pid, key.start, uid, key.uid, &identity, user, pkg)
-            && super::read_proc_start_time(key.pid) == Some(key.start)
-    }) {
-        VERIFIED
-    } else {
-        reason
+        if super::read_proc_start_time(key.pid) == Some(key.start) {
+            if matches_birth(key.pid, key.start, uid, key.uid, &identity, user, pkg) {
+                return VERIFIED;
+            }
+            if child_birth(key, uid, &identity, user, pkg) {
+                return VERIFIED_CHILD;
+            }
+        }
     }
+    reason
 }
 fn available_lane(active: impl Iterator<Item = Option<Birth>>, key: Birth) -> Option<usize> {
     let mut free = None;
@@ -699,10 +774,7 @@ pub(super) fn watch(pkg: &str, user: i32, owner: i32, target_uid: i32) -> io::Re
         .collect();
     // A bound callback can race the final argv rewrite. Use a private
     // scheduling event on that one task as a second wakeup source.
-    let switch = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
-        .into_iter()
-        .find_map(|root| fs::read_to_string(format!("{root}/events/sched/sched_switch/id")).ok())
-        .and_then(|text| text.trim().parse::<u64>().ok());
+    let switch = switch_trace_id();
     let mut groups = GroupSource::new(target_uid, user);
     let mut lanes: Vec<Lookup> = (0..2)
         .filter_map(|_| Lookup::start(pkg, user).ok())
@@ -919,7 +991,7 @@ pub(super) fn watch(pkg: &str, user: i32, owner: i32, target_uid: i32) -> io::Re
             // A late completion cannot retire a different birth or
             // supersede a newer rename. A failed lookup leaves any
             // mid-flight scheduling hint armed for immediate dispatch.
-            if decision != VERIFIED {
+            let Some(record) = verified_record(decision) else {
                 if let Some(p) = pending.iter_mut().find(|p| {
                     p.pid == key.pid
                         && p.birth == key.start
@@ -944,7 +1016,7 @@ pub(super) fn watch(pkg: &str, user: i32, owner: i32, target_uid: i32) -> io::Re
                     }
                 }
                 continue;
-            }
+            };
             if let Some(p) = pending.iter().find(|p| {
                 p.state != WatchState::Retired
                     && p.pid == key.pid
@@ -954,11 +1026,7 @@ pub(super) fn watch(pkg: &str, user: i32, owner: i32, target_uid: i32) -> io::Re
                 if super::read_proc_start_time(p.pid) == Some(key.start)
                     && super::parse_status_uid_c(p.pid) == key.uid
                 {
-                    writeln!(
-                        out,
-                        "CGFREEZER_RENAME_PID {} {} {}",
-                        key.pid, key.uid, key.start
-                    )?;
+                    writeln!(out, "{record} {} {} {}", key.pid, key.uid, key.start)?;
                     out.flush()?;
                     verified.push((key.pid, key.start));
                     writeln!(
@@ -1101,7 +1169,7 @@ pub(super) fn watch(pkg: &str, user: i32, owner: i32, target_uid: i32) -> io::Re
             }
             p.state = WatchState::Armed;
             let uid = p.expected_uid;
-            if verify_main(
+            if let Some(record) = verified_record(verify_leader(
                 Birth {
                     pid,
                     uid,
@@ -1109,9 +1177,8 @@ pub(super) fn watch(pkg: &str, user: i32, owner: i32, target_uid: i32) -> io::Re
                 },
                 pkg,
                 user,
-            ) == VERIFIED
-            {
-                writeln!(out, "CGFREEZER_RENAME_PID {pid} {uid} {birth}")?;
+            )) {
+                writeln!(out, "{record} {pid} {uid} {birth}")?;
                 out.flush()?;
                 p.state = WatchState::Delivered;
             } else if p.ring.is_none() {
@@ -1163,12 +1230,7 @@ impl BinderProgress {
         // block in the read portion of the same ioctl. ioctl_done alone
         // would then defer verification until the next incoming call.
         // Arm these sources before polling. The caller retries after arming.
-        let switch = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
-            .into_iter()
-            .find_map(|root| {
-                fs::read_to_string(format!("{root}/events/sched/sched_switch/id")).ok()
-            })
-            .and_then(|text| text.trim().parse::<u64>().ok());
+        let switch = switch_trace_id();
         let mut rings = vec![Ring::open_for(id, pid, -1, None).ok()?];
         let mut tids = vec![pid];
         let mut clients = Vec::new();
@@ -1300,23 +1362,16 @@ impl BinderProgress {
     // scheduling out is a hint to re-read, never a completion receipt.
     pub(super) fn freezer_tasks(state: &str) -> Option<Self> {
         let group = std::path::Path::new(state).parent()?;
-        let id = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
-            .into_iter()
-            .find_map(|root| {
-                fs::read_to_string(format!("{root}/events/sched/sched_switch/id")).ok()
-            })?
-            .trim()
-            .parse()
-            .ok()?;
-        let mut rings = Vec::new();
-        for row in fs::read_to_string(group.join("tasks")).ok()?.lines() {
-            if rings.len() == 32 {
-                return None;
-            }
+        // A large group always uses the bounded state-read fallback.
+        // Reject it before opening any perf rings (expensive RCU retire).
+        let tasks = fs::read_to_string(group.join("tasks")).ok()?;
+        let n = tasks.lines().take(33).count();
+        if !(1..=32).contains(&n) { return None; }
+        let id = switch_trace_id()?;
+        let mut rings = Vec::with_capacity(n);
+        for row in tasks.lines() {
             let tid = row.parse::<i32>().ok()?;
-            if tid <= 0 {
-                return None;
-            }
+            if tid <= 0 { return None; }
             rings.push(Ring::open_for(id, tid, -1, None).ok()?);
         }
         (!rings.is_empty()).then_some(Self(rings, None, None))
@@ -1406,14 +1461,56 @@ fn reply_setup_wakes_poll_without_certifying_a_barrier() {
 // Keep descriptors alive until the receipt. Releasing a perf ring can
 // itself wait for RCU. Only the original leader supplies rename events.
 pub(super) struct LeaderRename(Ring, speedbackup_native_rs::ExitEvent);
+// A one-shot wakeup never consumes ring records or opens a second
+// per-task exit descriptor. Reserve bounded cleanup before subscribing.
+use speedbackup_native_rs::event_condition::retire;
+pub(super) struct RenameWake(retire::Slot<'static, RetiredRing>);
+impl RenameWake {
+    pub(super) fn arm(pid: i32) -> Option<Self> {
+        static QUEUE: std::sync::OnceLock<Option<retire::Queue<RetiredRing>>> =
+            std::sync::OnceLock::new();
+        if pid <= 1 { return None; }
+        let id = rename_trace_id()?;
+        let mut slot = QUEUE.get_or_init(|| retire::Queue::start(8)).as_ref()?.reserve()?;
+        slot.item = Some(RetiredRing(Ring::open_for(id, pid, -1, None).ok()?));
+        Some(Self(slot))
+    }
+}
+impl AsRawFd for RenameWake {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.item.as_ref().map_or(-1, |v| v.0.as_raw_fd())
+    }
+}
+fn rename_trace_id() -> Option<u64> {
+    ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
+        .into_iter()
+        .find_map(|root| fs::read_to_string(format!("{root}/events/task/task_rename/id")).ok())?
+        .trim().parse().ok()
+}
+
+// Arm before the second read. A wake may precede publication of argv.
+// An unavailable tracepoint falls back to the same bounded rechecks.
+pub(super) fn wait_publication(pid: i32, until: std::time::Instant, pending: impl Fn() -> bool) {
+    use std::time::{Duration, Instant};
+    let end = until.min(Instant::now() + Duration::from_millis(120));
+    let mut wake = RenameWake::arm(pid);
+    for ms in [1, 2, 4, 8, 16, 24, 32, 33] {
+        if !pending() || Instant::now() >= end { break; }
+        let delay = Duration::from_millis(ms).min(end.saturating_duration_since(Instant::now()));
+        if let Some(reader) = &wake {
+            let mut pfd = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut pfd, 1, delay.as_millis() as i32) } != 0 {
+                wake = None;
+            }
+        } else {
+            std::thread::sleep(delay);
+        }
+    }
+}
+
 impl LeaderRename {
     pub(super) fn arm(pid: i32) -> Option<Self> {
-        let id = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
-            .into_iter()
-            .find_map(|root| fs::read_to_string(format!("{root}/events/task/task_rename/id")).ok())?
-            .trim()
-            .parse()
-            .ok()?;
+        let id = rename_trace_id()?;
         let exit = speedbackup_native_rs::ExitEvent::open(pid)?;
         Some(Self(Ring::open_for(id, pid, -1, None).ok()?, exit))
     }
@@ -1479,7 +1576,10 @@ fn live_leader_rename_wait() -> io::Result<()> {
         assert!(!watch.changed(pid, peer.as_raw_fd(), Duration::from_millis(40)));
         writeln!(input, "go")?;
         let changed = watch.changed(pid, peer.as_raw_fd(), Duration::from_secs(2));
-        eprintln!("leader rename={rename} perf={} changed={changed}", watch.1.is_hint());
+        eprintln!(
+            "leader rename={rename} perf={} changed={changed}",
+            watch.1.is_hint()
+        );
         if rename {
             writeln!(input, "done")?;
         }

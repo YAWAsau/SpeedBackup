@@ -317,7 +317,7 @@ mod dialect_tests {
     }
 }
 pub(crate) fn smb_failed(ok: bool, text: &str) -> bool {
-    if !ok {
+    if !ok || text.lines().any(|l| l.trim() == "SB_SMB_GUEST_REJECTED") {
         return true;
     }
     let lower = text.to_ascii_lowercase();
@@ -426,6 +426,12 @@ pub(crate) fn verify_reconnect(
         Some((protocol, id, old, next, true)),
     )
 }
+pub(crate) fn probe_rotation(
+    conf: &Path, cancel: Option<&CancelEvent>, map: Profile,
+) -> Result<String, String> {
+    probe_profile(conf, cancel, false, false, &mut |_, _, _, _| {}, None, Instant::now(), map, true)
+}
+
 fn probe_impl(
     conf: &Path,
     cancel: Option<&CancelEvent>,
@@ -437,7 +443,7 @@ fn probe_impl(
     let begin = Instant::now();
     let map = settings(conf).map_err(|_| "invalid_config".to_owned())?;
     probe_profile(
-        conf, cancel, track, recovering, committed, candidate, begin, map,
+        conf, cancel, track, recovering, committed, candidate, begin, map, false,
     )
 }
 
@@ -489,6 +495,7 @@ pub(crate) fn switch_available(
         None,
         Instant::now(),
         map,
+        false,
     );
     result.is_ok() || (!pinned && matches!(result, Err(reason) if reason == "account_missing"))
 }
@@ -548,6 +555,7 @@ fn probe_profile(
     candidate: Option<(&str, &str, &str, &str, bool)>,
     begin: Instant,
     map: Profile,
+    rotating: bool,
 ) -> Result<String, String> {
     let mut run = || -> io::Result<Result<String, String>> {
         let protocol = map.get("remote_type").cloned().unwrap_or_default();
@@ -619,8 +627,11 @@ fn probe_profile(
             // Run identity tracking in an owned helper so cancellation also bounds discovery.
             let scratch = Scratch::new()?;
             let mut cmd = crate::multicall::native_command(std::env::current_exe()?);
-            cmd.args(["speedscan", "remote-resolve", &identity, &url]);
+            cmd.args(["speedscan", "remote-resolve", &identity, &url])
+                .env("SPEEDBACKUP_RESOLVE_CONF", conf);
             let mut changed = false;
+            let mut mismatched = false;
+            let mut rotate = false;
             let found = super::applist_web::lan_discovery::track_health_address(
                 conf,
                 &protocol,
@@ -630,7 +641,13 @@ fn probe_profile(
                     let (ok, text) =
                         execute_for(cmd, &scratch, None, cancel, Duration::from_secs(18))?;
                     if !ok {
+                        mismatched = protocol == "smb" && text.lines().any(|line|
+                            line == super::applist_web::lan_discovery::GUID_MISMATCH);
                         return Ok(None);
+                    }
+                    if protocol == "smb" && text.trim() == super::applist_web::lan_discovery::ROTATE_SMB {
+                        rotate = true;
+                        return Ok(Some(url.clone()));
                     }
                     let next = text.lines().last().unwrap_or("").trim();
                     super::remote_control::endpoint(&protocol, next)?;
@@ -654,6 +671,8 @@ fn probe_profile(
                         "trust_required"
                     } else if changed {
                         "address_changed"
+                    } else if mismatched {
+                        "smb_identity_changed"
                     } else {
                         "discovery_failed"
                     }
@@ -666,6 +685,10 @@ fn probe_profile(
             // A resolver match belongs only to this exact configuration snapshot.
             if settings(conf)? != map {
                 return Ok(Err("cancelled".into()));
+            }
+            if rotate {
+                return Ok(super::applist_web::lan_discovery::rotate_smb(conf, &identity, &url, cancel)
+                    .map_err(|e| super::applist_web::lan_discovery::rotation_reason(&e.to_string()).to_owned()));
             }
             resolved = !recovering;
         }
@@ -755,14 +778,40 @@ fn probe_profile(
         }
         let scratch = Scratch::new()?;
         let mut cmd = smb_command(tools, &scratch, &host, port, user, pass, share)?;
+        if rotating {
+            let subdir = path.split_once('/').map_or("", |(_, p)| p.trim_end_matches('/'));
+            if !subdir.is_empty() {
+                if subdir.split('/').any(|p| matches!(p, "" | "." | ".."))
+                    || subdir.contains(['\\', '?', '#']) || subdir.chars().any(char::is_control)
+                {
+                    return Ok(Err("invalid_address".into()));
+                }
+                cmd.args(["-D", subdir]);
+            }
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Ok(Err("cancelled".into()));
+            }
+            if !check.as_ref().is_some_and(|c| c.rotation_bound()) {
+                return Ok(Err("smb_identity_changed".into()));
+            }
+        }
         cmd.args(["-d", "6"]);
         let (ok, text) = execute(cmd, &scratch, None, cancel)?;
         // -A rejects Guest/Null at SESSION_SETUP, before any tree connect.
-        if !user.is_empty() && text.lines().any(|line| line.trim() == "Anonymous login successful") {
+        if !user.is_empty() && text.lines().any(|line| matches!(line.trim(),
+            "Anonymous login successful" | "SB_SMB_GUEST_REJECTED")) {
             return Ok(Err("auth_failed".into()));
         }
         // Verbose GENSEC can report failed Kerberos before successful NTLM.
         // Successful exit plus the client's tree-connect marker proves access.
+        if rotating && text.lines().any(|line| {
+            let line = line.trim().to_ascii_lowercase();
+            line.contains("canonicalize_connect_path failed") || line.starts_with("cd ")
+                && (line.contains("nt_status_") || line.contains("failed"))
+        }) {
+            return Ok(Err("path_missing".into()));
+        }
         if ok && (text.lines().any(|line| line.trim() == "tconx ok") || !smb_failed(ok, &text)) {
             return Ok(success(negotiated_dialect(&text).to_owned()));
         }
@@ -813,6 +862,7 @@ mod tests {
     }
     #[test]
     fn auth_reasons() {
+        assert!(smb_failed(true, "SB_SMB_GUEST_REJECTED"));
         assert_eq!(webdav_reason(401, "", ""), "account_missing");
         assert_eq!(webdav_reason(401, "u", ""), "password_missing");
         assert_eq!(webdav_reason(401, "u", "p"), "auth_failed");

@@ -80,7 +80,6 @@ internal fun NativeScheduleView(
     val epoch = data.optString("epoch", "")
     val material = LocalNativeMaterial.current
     val uiStyle = data.optString("uiStyle", "miuix")
-    val styleSpec = nativeUiStyle()
     val scale = data.optDouble("scale", 1.0).toFloat().coerceIn(0.7f, 1.5f)
     val text = Color(data.optLong("foreground", 0xffeeeeeeL).toInt())
     val accent = Color(data.optLong("accentColor", 0xff3975f6L).toInt())
@@ -165,39 +164,27 @@ internal fun NativeScheduleView(
     val amberColor = if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
     val errColor = if (isDark) Color(0xFFF87171) else Color(0xFFDC2626)
     val primaryColor = if (material) MaterialTheme.colorScheme.primary else accent
-    val sectionLabelStyle = nativeTextStyle(
-        color = text.copy(alpha = 0.84f),
-        fontSize = 13.sp,
-        fontWeight = FontWeight.SemiBold,
-        scale = scale,
-    ).copy(
-        shadow = if (text.luminance() > 0.5f) androidx.compose.ui.graphics.Shadow(Color.Black.copy(alpha = 0.55f), blurRadius = 4f) else null
-    )
+    val headerInset = nativeHeaderInset(material)
 
     Column(
         Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top).union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)))
     ) {
-        // Header
-        Row(
+        // Header (two-row KSU/Miuix layout: back button above, large title aligned to 26dp/28dp)
+        Column(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = nativeListSideMargin, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(horizontal = nativeListSideMargin + headerInset, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(Modifier.offset(x = (-10).dp), verticalAlignment = Alignment.CenterVertically) {
-                NativeBackButton(t("返回"), text) { dispatch.invoke("schedule:back", epoch) }
-                BasicText(
-                    t("排程備份"),
-                    Modifier.semantics { heading() },
-                    style = nativeTextStyle(color = text, fontSize = styleSpec.titleSize.sp, fontWeight = styleSpec.titleWeight, scale = scale),
-                )
-            }
+            NativeBackButton(t("返回"), text, Modifier.offset(x = nativeBackButtonOffset(material))) { dispatch.invoke("schedule:back", epoch) }
+            NativePageHeading(t("排程備份"), text, scale)
         }
 
         // Scrollable Settings Body
         LazyColumn(
+            state = rememberResumeList(data.optString("resumeSession"), "menu:schedule"),
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(start = nativeListSideMargin, end = nativeListSideMargin, top = 4.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -319,7 +306,10 @@ internal fun NativeScheduleView(
                         }
                         hasUnsavedChanges -> {
                             val actionName = if (enabled) t("儲存排程") else t("儲存並停用")
-                            val prefix = if (unsavedList) t("備份清單已變更，請點擊下方") else t("排程設定已變更，請點擊下方")
+                            val bannerText = t(
+                                if (unsavedList) "備份清單已變更，請點擊下方「%s」以套用變更"
+                                else "排程設定已變更，請點擊下方「%s」以套用變更"
+                            ).format(actionName)
                             Box(
                                 Modifier
                                     .fillMaxWidth()
@@ -329,7 +319,7 @@ internal fun NativeScheduleView(
                                     .padding(horizontal = 14.dp, vertical = 10.dp)
                             ) {
                                 BasicText(
-                                    "$prefix「$actionName」${t("以套用變更")}",
+                                    bannerText,
                                     style = ts(13, true).copy(color = amberColor),
                                 )
                             }
@@ -340,7 +330,7 @@ internal fun NativeScheduleView(
 
             // 2. Trigger Time Section (Clock Dialog + Quick Presets)
             item("section-time-label") {
-                BasicText(t("觸發時間"), Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = sectionLabelStyle)
+                NativeSectionHeading(t("觸發時間"), text, scale)
             }
             item("section-time-card") {
                 NativeComponentCard(uiStyle, cardColor, controlInk, backdrop = backdrop, miuixRadius = cardRadius) {
@@ -350,9 +340,9 @@ internal fun NativeScheduleView(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
                                 .clickable(enabled = enabled && !saving, role = Role.Button) { showClockDialog = true }
-                                .padding(vertical = 2.dp),
+                                .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 BasicText(t("每日備份時間"), style = ts(16, true))
@@ -411,7 +401,7 @@ internal fun NativeScheduleView(
 
             // 3. Execution Conditions Section
             item("section-cond-label") {
-                BasicText(t("執行條件"), Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = sectionLabelStyle)
+                NativeSectionHeading(t("執行條件"), text, scale)
             }
             item("section-cond-card") {
                 val isMaterial = LocalNativeMaterial.current
@@ -450,7 +440,7 @@ internal fun NativeScheduleView(
                             CompositionLocalProvider(LocalNativeSettingIcon provides "schedule-catchup") {
                                 NativeSwitchPreference(
                                     title = t("條件恢復後補跑"),
-                                    summary = t("因網路、充電或電量略過時，於下次排程前自動補跑一次。"),
+                                    summary = t("網路、充電或電量恢復後，在下次排程前補跑一次。控制台使用中時最多等候兩小時，退出或工作結束後重試。"),
                                     checked = catchUp,
                                     text = controlInk,
                                     accent = primaryColor,
@@ -517,7 +507,7 @@ internal fun NativeScheduleView(
 
             // 4. Backup Scope Section
             item("section-items-label") {
-                BasicText(t("備份內容"), Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = sectionLabelStyle)
+                NativeSectionHeading(t("備份內容"), text, scale)
             }
             item("section-items-card") {
                 val extrasLabel = remember(extras, ctx) { formatScheduleExtras(ctx, extras) }

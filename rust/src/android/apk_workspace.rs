@@ -2,9 +2,9 @@
 //! Only a direct, private child of /data/local/tmp is eligible for cleanup.
 use super::{child_name, private, read, receipt, require, run_dir, temporary};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    fs::{self, File},
+    io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -42,18 +42,8 @@ fn append(log: &str, data: &[u8]) {
     if log.is_empty() || log == "/dev/null" {
         return;
     }
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
-        .open(log)
-    {
-        if f.metadata()
-            .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.nlink() == 1)
-        {
-            let _ = f.write_all(data);
-        }
+    if !data.is_empty(){
+        crate::sblog::at(Path::new(log),true,||log::info!("{}",String::from_utf8_lossy(data)));
     }
 }
 fn relabel(p: &Path, log: &str) -> io::Result<()> {

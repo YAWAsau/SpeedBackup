@@ -230,7 +230,26 @@ impl FingerprintStats {
         fields.next().is_none().then(|| Self::from_fields(values))
     }
 }
-fn counts(job: &Path) -> io::Result<([u64; 6], Option<FingerprintStats>)> {
+// APK version counters and per-entry journal rows are not app outcomes. Each
+// worker owns exactly one app, so put its verdict in the existing receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppOutcome {
+    Succeeded,
+    Failed,
+    Skipped,
+    Unfinished,
+}
+impl AppOutcome {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Succeeded => "ok",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Unfinished => "pending",
+        }
+    }
+}
+fn counts(job: &Path) -> io::Result<([u64; 6], Option<FingerprintStats>, AppOutcome)> {
     let mut data = String::new();
     read_regular(&job.join("backup-counts"))?
         .take(512)
@@ -247,15 +266,31 @@ fn counts(job: &Path) -> io::Result<([u64; 6], Option<FingerprintStats>)> {
         }
         *value = text.parse().map_err(|_| invalid())?;
     }
-    let stats = match fields.next() {
+    let mut tag = fields.next();
+    let outcome = if tag == Some("app1") {
+        let value = match fields.next() {
+            Some("ok") => AppOutcome::Succeeded,
+            Some("failed") => AppOutcome::Failed,
+            Some("skipped") => AppOutcome::Skipped,
+            Some("pending") => AppOutcome::Unfinished,
+            _ => return Err(invalid()),
+        };
+        tag = fields.next();
+        value
+    } else {
+        // Older six-field receipts are still valid for their original counters.
+        AppOutcome::Unfinished
+    };
+    let stats = match tag {
         None => None,
         Some("fp1") => FingerprintStats::parse(fields),
         Some(_) => return Err(invalid()),
     };
-    Ok((values, stats))
+    Ok((values, stats, outcome))
 }
 #[derive(Default)]
 pub(super) struct Summary {
+    pub(super) app_outcomes: Vec<AppOutcome>,
     pub(super) fingerprints: FingerprintStats,
     pub(super) measured: usize,
     pub(super) totals: [u64; 6],
@@ -268,7 +303,7 @@ pub(super) fn worker_partial(job: &Path) -> bool {
     match optional(&marker) {
         Ok(file) => file.is_some(),
         Err(e) => {
-            eprintln!(
+            log::error!(
                 "BACKUP_PARTIAL_UNREADABLE path={} error={e}",
                 marker.display()
             );
@@ -297,8 +332,9 @@ pub(super) fn collect(run: &Path, first: usize, last: usize) -> io::Result<Summa
                 summary.incomplete = true;
                 continue;
             }
-            summary.partial |= worker_partial(&job);
-            let (row, stats) = match counts(&job) {
+            let partial = worker_partial(&job);
+            summary.partial |= partial;
+            let (row, stats, outcome) = match counts(&job) {
                 Ok(row) => row,
                 Err(e)
                     if matches!(
@@ -311,6 +347,9 @@ pub(super) fn collect(run: &Path, first: usize, last: usize) -> io::Result<Summa
                 }
                 Err(e) => return Err(e),
             };
+            if !partial || outcome == AppOutcome::Failed {
+                summary.app_outcomes.push(outcome);
+            }
             if let Some(stats) = stats {
                 summary.fingerprints.merge(stats);
                 summary.measured += 1;
@@ -342,7 +381,7 @@ pub(super) fn collect(run: &Path, first: usize, last: usize) -> io::Result<Summa
     if result.is_err() {
         for (file, length) in outputs.into_iter().flatten() {
             if let Err(e) = file.set_len(length).and_then(|_| file.sync_data()) {
-                eprintln!("BACKUP_POOL_ROLLBACK_FAILED error={e}");
+                log::error!("BACKUP_POOL_ROLLBACK_FAILED error={e}");
             }
         }
     }

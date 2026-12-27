@@ -157,7 +157,7 @@ final class DaemonBootstrap {
 
             final Watch watcher = new Watch(socketFile, socketIdentity, ownerPid,
                     ownerPid <= 1 ? idleTimeoutMs : 0, (gone, lost) -> {
-                if (lost) DiagnosticLog.write("daemon_health.log", "DAEMON_SOCKET_LOST component="+componentName);
+                if (lost) DiagnosticLog.write(DiagnosticLog.Level.ERROR, "daemon_health.log", "DAEMON_SOCKET_LOST component="+componentName);
                 closeDaemon(finalClosed, finalServer, finalBind, finalSocketFile, socketIdentity, gone);
                 System.exit(lost ? 1 : 0);
             });
@@ -194,7 +194,7 @@ final class DaemonBootstrap {
                 } catch (Throwable t) {
                     if(closed.get()) break;
                     if(++acceptFailures==1 || acceptFailures==6 || acceptFailures%60==0)
-                        DiagnosticLog.write("daemon_health.log","DAEMON_ACCEPT_FAILED component="+componentName+" count="+acceptFailures+" active="+watcher.count()+" reason="+t.getClass().getSimpleName());
+                        DiagnosticLog.write(DiagnosticLog.Level.WARN, "daemon_health.log","DAEMON_ACCEPT_FAILED component="+componentName+" count="+acceptFailures+" active="+watcher.count()+" reason="+t.getClass().getSimpleName());
                     if(acceptFailures>5 && watcher.count()==0) throw t;
                     android.os.SystemClock.sleep(acceptFailures>5?1000L:200L);
                     continue;

@@ -123,7 +123,7 @@ impl Store {
                 }
                 // Old recordings counted display colours. Recompute on read only, never
                 // during retention cleanup and never rewrite a committed recording.
-                if clean.is_none() && row["levelVersion"] != 4 {
+                if clean.is_none() && row["levelVersion"] != LEVEL_VERSION {
                     let counts = legacy_counts(recording)?;
                     row["warnCount"] = counts[0].into();
                     row["errorCount"] = counts[1].into();
@@ -189,7 +189,7 @@ impl Store {
         if meta["id"] != id {
             return Err(invalid());
         }
-        let legacy = meta["levelVersion"] != 4;
+        let legacy = meta["levelVersion"] != LEVEL_VERSION;
         let file = self.file(id, "replay")?;
         let len = file.metadata()?.len();
         if offset > len {
@@ -224,8 +224,7 @@ impl Store {
                 Err(_) if legacy => continue,
                 Err(_) => return Err(invalid()),
             };
-            // Current APK uses the live console classifier. Skip telemetry before
-            // deserializing it and keep original byte offsets for continuation.
+            // Skip telemetry without changing the original byte offsets.
             if filter == "logs" && buf.contains("\"type\":\"progress\"") {
                 continue;
             }
@@ -245,8 +244,8 @@ impl Store {
                 if e["type"] != "log" {
                     continue;
                 }
-                e.as_object_mut().unwrap().remove("level");
-            } else if legacy {
+            }
+            if legacy {
                 classify_legacy(&mut e);
             }
             if errors && e["level"] != "warn" && e["level"] != "error" {
@@ -255,8 +254,13 @@ impl Store {
             bytes += n;
             events.push(e)
         }
-        Ok(json!({"status":meta["status"],"events":events,"next":next,"done":next==len}))
+        Ok(json!({"status":meta["status"],"levelVersion":meta["levelVersion"],"events":events,"next":next,"done":next==len}))
     }
+}
+pub(super) fn prelaunch(root: &Path, status: &str, message: &str) -> io::Result<()> {
+    let mut replay = Replay::new();
+    replay.log_bytes(message.as_bytes());
+    replay.commit(root, status, message)
 }
 pub(crate) fn query(q: Option<&str>) -> io::Result<Value> {
     let store = match Store::open(&root(), false) {
@@ -283,10 +287,77 @@ pub(crate) struct Replay {
     warn: u64,
     errors: u64,
 }
+// v5 carries the producer's severity. Pre-v5 rows used the rendered text or palette.
+const LEVEL_VERSION: u64 = 5;
 // ANSI is a user palette. In particular 220 is also the default information colour.
+fn declared_level(line: &str) -> Option<&'static str> {
+    let tag = if let Some(rest) = line.strip_prefix('[') {
+        let (tag, message) = rest.split_once(']')?;
+        if !message.is_empty() && !message.starts_with(char::is_whitespace) {
+            return None;
+        }
+        tag
+    } else {
+        // Restrict threadtime parsing to timestamped rows.
+        let bytes = line.as_bytes();
+        if !bytes.first()?.is_ascii_digit()
+            || !(bytes.get(2) == Some(&b'-') || bytes.get(4) == Some(&b'-'))
+            || !line.contains(':')
+        {
+            return None;
+        }
+        crate::speedscan::diagnostic_session::logcat_level(line)
+    };
+    match tag {
+        "ERROR" | "FATAL" | "E" | "F" => Some("error"),
+        "WARN" | "WARNING" | "W" => Some("warn"),
+        "INFO" | "DEBUG" | "VERBOSE" | "TRACE" | "I" | "D" | "V" => Some("info"),
+        _ => None,
+    }
+}
+
+// Historical ungraded rows keep the locale of the original job. Match full
+// messages and typed fields from the same generated templates as the viewer.
+fn catalog_level(line: &str) -> Option<&'static str> {
+    use crate::speedscan::i18n_table::{LOG_COUNTERS, LOG_ERRORS, LOG_EXIT_CODES, LOG_QQ, LOG_WARNINGS};
+    let ends = |message: &&str| {
+        line.strip_suffix(*message)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(char::is_whitespace))
+    };
+    if LOG_ERRORS.iter().any(ends) {
+        return Some("error");
+    }
+    if LOG_WARNINGS.iter().any(ends) || LOG_QQ.iter().any(ends) {
+        return Some("warn");
+    }
+    let body = line.rsplit_once(" · ").map_or(line, |(_, rest)| rest.trim_start());
+    let body = body.strip_prefix('[').and_then(|x| x.split_once("] ")).map_or(body, |(_, s)| s);
+    for &label in LOG_EXIT_CODES {
+        let Some(rest) = body.strip_prefix(label) else { continue };
+        let digits = rest.trim_start_matches(['：', ':', '=', ' ', '\t']);
+        if digits.len() < rest.len() {
+            if let Ok(code) = digits.parse::<i32>() {
+                return Some(if matches!(code, 0 | 75 | 130 | 143) { "info" } else { "error" });
+            }
+        }
+    }
+    for &[head, skipped, failed, tail] in LOG_COUNTERS {
+        let Some(fields) = body.strip_prefix(head).and_then(|s| s.strip_suffix(tail)) else { continue };
+        let Some((ok, rest)) = fields.split_once(skipped) else { continue };
+        let Some((skip, bad)) = rest.split_once(failed) else { continue };
+        if [ok, skip, bad].iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+            return Some(if bad.bytes().any(|b| b != b'0') { "error" } else { "info" });
+        }
+    }
+    None
+}
+
 fn level(line: &str) -> &'static str {
     let plain = crate::speedscan::diagnostic_session::strip_ansi(line);
     let raw = plain.trim();
+    if let Some(level) = declared_level(raw) {
+        return level;
+    }
     let s = raw
         .strip_prefix('[')
         .and_then(|x| x.split_once("] "))
@@ -300,7 +371,11 @@ fn level(line: &str) -> &'static str {
     if s.starts_with("WEBUI_EVENT ") || s.is_empty() {
         return "info";
     }
+    if let Some(level) = catalog_level(s) {
+        return level;
+    }
     if s.starts_with("QQ backup/restore may fail or lose chat history")
+        || s.starts_with("Бэкап/восстановление QQ может завершиться ошибкой")
         || s.starts_with("QQ可能恢復備份失敗或是丟失聊天記錄")
         || s.starts_with("QQ可能恢复备份失败或是丢失聊天记录")
     {
@@ -320,13 +395,16 @@ fn level(line: &str) -> &'static str {
         let warn = is("warning") || is("warnings") || is("warn");
         if issue || warn {
             let end = word.as_ptr() as usize - s.as_ptr() as usize + word.len();
-            let rest = s[end..].trim_start_matches([' ', '=', ':', '\t']);
+            let field = s[end..].trim_start();
+            let rest = field.trim_start_matches([' ', '=', ':', '\t']);
             let zero = rest
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .next()
                 .unwrap_or("");
-            if !(prev("no")
-                || prev("0")
+            // In "skipped=0 failed=4", the preceding zero belongs to a
+            // different counter. Only a labelled numeric field overrides it.
+            let explicit_count = field.starts_with(['=', ':']) && zero.parse::<u64>().is_ok();
+            if !((!explicit_count && (prev("no") || prev("0")))
                 || zero == "0"
                 || zero.eq_ignore_ascii_case("none")
                 || zero.eq_ignore_ascii_case("false"))
@@ -393,6 +471,13 @@ fn level(line: &str) -> &'static str {
         })
     };
     if s.starts_with('⚠')
+        || [
+            "凍結守衛不可用", "冻结守卫不可用", "Freeze guard unavailable", "Защита заморозкой недоступна",
+            "上次守護狀態未完全復原", "上次守护状态未完全复原", "Previous daemon state not fully recovered",
+            "Предыдущее состояние службы восстановлено не полностью",
+        ]
+        .iter()
+        .any(|word| s.contains(word))
         || ["警告", "注意", "異常", "异常"].into_iter().any(marked)
         || s.contains("可能閃退")
         || s.contains("可能闪退")
@@ -405,7 +490,21 @@ fn level(line: &str) -> &'static str {
     }
     if tagged(&["FATAL", "[FATAL]"])
         || ["失敗", "失败", "錯誤", "错误"].into_iter().any(marked)
+        || s.rsplit_once(", ошибок: ").is_some_and(|(counts, failed)| {
+            counts.contains("Успешно: ") && counts.contains(", пропущено: ")
+                && failed.parse::<u64>().is_ok_and(|n| n > 0)
+        })
         || [
+            "Не удалось включить блокировку сети",
+            "сбой очистки данных или проверки остановки/заморозки",
+            "無法確認內容提供者狀態及凍結保護", "无法确认内容提供者状态及冻结保护",
+            "Could not verify ContentProvider status and freeze protection",
+            "Не удалось проверить состояние ContentProvider и защиту от заморозки",
+            "無法確認 App 在讀取期間維持凍結", "无法确认 App 在读取期间维持冻结",
+            "Cannot confirm the app stayed frozen", "Cannot confirm that the app stayed frozen",
+            "Не удалось подтвердить, что приложение оставалось замороженным",
+            "凍結守護失去資料一致性", "冻结守护失去数据一致性",
+            "Freeze guard cannot guarantee data consistency", "Служба заморозки потеряла гарантию целостности данных",
             "無法備份",
             "无法备份",
             "已停止備份",
@@ -527,7 +626,8 @@ impl Replay {
         }
         let text = String::from_utf8_lossy(&self.partial).into_owned();
         self.partial.clear();
-        let lv = level(&text);
+        let (lv, text) = crate::native_ui::console_record(&text)
+            .unwrap_or_else(|| (level(&text), text.as_str()));
         self.warn += (lv == "warn") as u64;
         self.errors += (lv == "error") as u64;
         self.push(json!({"type":"log","dtMs":self.dt(),"text":text,"level":lv}))
@@ -580,12 +680,12 @@ impl Replay {
         for line in self.tail {
             self.head.extend(line)
         }
-        let row = json!({"levelVersion":4,"id":id,"startedAt":self.ms,"finishedAt":epoch(),"durationMs":duration,"status":status,"summary":summary,"bytes":self.head.len(),"truncated":self.cut,"warnCount":self.warn,"errorCount":self.errors});
+        let row = json!({"levelVersion":LEVEL_VERSION,"id":id,"startedAt":self.ms,"finishedAt":epoch(),"durationMs":duration,"status":status,"summary":summary,"bytes":self.head.len(),"truncated":self.cut,"warnCount":self.warn,"errorCount":self.errors});
         let saved = store
             .publish(&id, "replay", &self.head)
             .and_then(|_| store.publish(&id, "json", row.to_string().as_bytes()));
         if let Err(e) = store.records(Some(epoch())) {
-            eprintln!("SCHEDULE_HISTORY_PRUNE_FAILED error={e}");
+            log::warn!("SCHEDULE_HISTORY_PRUNE_FAILED error={e}");
         }
         saved
     }
@@ -634,6 +734,7 @@ mod tests {
             "工作退出码\t2",
             "[pkg] ERROR I/O",
             "失敗=1",
+            "Local JSON regeneration complete: succeeded=13 skipped=0 failed=4",
             "此應用無法備份",
             "Download failed (timeout)",
             "Cannot back up",
@@ -649,11 +750,41 @@ mod tests {
             "error.apk",
             "No errors. 0 warnings",
             "Failed=0 warnings: 0",
+            "0 errors 2 items",
+            "Local JSON regeneration complete: succeeded=0 skipped=0 failed=0",
             "警告設定",
         ] {
             assert_eq!(level(text), "info", "{text}");
         }
     }
+    #[test]
+    fn producer_levels_survive_replay_and_filtering() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(super::super::next_id()?);
+        fs::create_dir(&dir)?;
+        let mut replay = Replay::new();
+        for severity in [log::Level::Error, log::Level::Info, log::Level::Warn] {
+            let row = crate::native_ui::console_frame(severity, "\x1b[32mPencadangan gagal\x1b[0m\n");
+            for byte in row.bytes() {
+                replay.log_bytes(&[byte]);
+            }
+        }
+        assert_eq!((replay.errors, replay.warn), (1, 1));
+        assert!(!replay.recorded_logs().contains("[>51;"));
+        replay.commit(&dir, "partial", "QA")?;
+        let store = Store::open(&dir, false)?;
+        let meta = store.records(None)?.remove(0);
+        assert_eq!(meta["errorCount"], 1);
+        assert_eq!(meta["warnCount"], 1);
+        let id = meta["id"].as_str().unwrap();
+        let logs = store.page(&format!("id={id}&filter=logs"))?;
+        assert_eq!(logs["events"][1]["level"], "info");
+        let errors = store.page(&format!("id={id}&filter=errors"))?;
+        assert_eq!(errors["events"].as_array().unwrap().len(), 2);
+        assert_eq!(errors["events"][0]["level"], "error");
+        assert_eq!(errors["events"][1]["level"], "warn");
+        fs::remove_dir_all(dir)
+    }
+
     #[test]
     fn legacy_palette_is_not_severity() -> io::Result<()> {
         let dir = std::env::temp_dir().join(super::super::next_id()?);
@@ -698,6 +829,25 @@ mod tests {
         fs::remove_dir_all(dir)
     }
     #[test]
+    fn prelaunch_events_are_visible_and_replayable() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(super::super::next_id()?);
+        fs::create_dir(&dir)?;
+        for status in ["skipped", "deferred"] {
+            prelaunch(&dir, status, "test pending")?;
+        }
+        let store = Store::open(&dir, false)?;
+        let rows = store.records(None)?;
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let id = row["id"].as_str().unwrap();
+            assert_eq!(row["summary"], "test pending");
+            let page = store.page(&format!("id={id}"))?;
+            assert_eq!(page["events"][0]["text"], "test pending");
+            assert_eq!(page["status"], row["status"]);
+        }
+        fs::remove_dir_all(dir)
+    }
+    #[test]
     fn replay_limits_and_filters() -> io::Result<()> {
         let dir = std::env::temp_dir().join(super::super::next_id()?);
         fs::create_dir(&dir)?;
@@ -721,7 +871,8 @@ mod tests {
         assert_eq!(p["events"][0]["overallPct"], 15);
         let logs = store.page(&format!("id={id}&filter=logs&limit=2"))?;
         assert_eq!(logs["events"][1]["text"], line);
-        assert!(logs["events"][0].get("level").is_none());
+        assert_eq!(logs["levelVersion"], LEVEL_VERSION);
+        assert_eq!(logs["events"][0]["level"], "info");
         assert!(store.page(&format!("id={id}&filter=unknown")).is_err());
         let mut n = 0;
         let mut offset = 0;

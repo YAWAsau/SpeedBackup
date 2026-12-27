@@ -445,7 +445,7 @@ fn read_target(conf_path: &Path) -> TargetCfg {
             reason: "遠端位址尚未設定".into(),
         };
     }
-    if let Ok(dir) = std::env::var("SPEEDBACKUP_REMOTE_HEALTH_DIR") {
+    if let Ok(dir) = crate::session_config::inputs().text_speedbackup_remote_health_dir() {
         let snap = super::super::remote_health::snapshot(conf_path, Path::new(&dir));
         let status = snap["status"].as_str().unwrap_or("offline");
         let lan = snap["lanAvailable"].as_bool().unwrap_or(false);
@@ -1410,7 +1410,7 @@ pub fn run(args: &[String]) -> i32 {
                         {
                             let mut s = state.update();
                             *s = BenchState {
-                                mode: mode.clone(),
+                                mode,
                                 phase: "preparing".into(),
                                 direction: direction.clone(),
                                 size_mb,

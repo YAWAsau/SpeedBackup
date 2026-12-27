@@ -91,7 +91,7 @@ fn snapshot_base(base: &Path, run: &Path, tag: &str, web: bool) {
             continue;
         }
         if let Err(e) = copy_tail(&path, &run.join(dst), 1048576) {
-            eprintln!("CONSOLE_DIAGNOSTIC_SNAPSHOT_FAILED {src}: {e}");
+            log::warn!("CONSOLE_DIAGNOSTIC_SNAPSHOT_FAILED {src}: {e}");
         }
     }
 }
@@ -99,12 +99,14 @@ pub fn snapshot_command(args: &[String]) -> i32 {
     if args.len() != 2 {
         return 2;
     }
-    let run = Path::new(&args[0]);
+    snapshot_run(Path::new(&args[0]), &args[1]).err().unwrap_or(0)
+}
+pub(super) fn snapshot_run(run: &Path, console: &str) -> Result<(), i32> {
     if !valid_debug_path(run)
         || !speedbackup_native_rs::host_identity(&run).unwrap_or(false)
         || !run.is_dir()
     {
-        return 2;
+        return Err(2);
     }
     snapshot_base(
         Path::new(speedbackup_native_rs::host_path!(
@@ -112,7 +114,7 @@ pub fn snapshot_command(args: &[String]) -> i32 {
         )),
         run,
         "current",
-        args[1] == speedbackup_native_rs::host_path!("/.speedbackup/console/active"),
+        console == speedbackup_native_rs::host_path!("/.speedbackup/console/active"),
     );
     snapshot_base(
         Path::new(speedbackup_native_rs::host_path!(
@@ -131,11 +133,11 @@ pub fn snapshot_command(args: &[String]) -> i32 {
             let _ = file.take(256).read_to_string(&mut target);
         }
     }
-    if args[1] == speedbackup_native_rs::host_path!("/.speedbackup/console/active")
+    if console == speedbackup_native_rs::host_path!("/.speedbackup/console/active")
         || !target.is_empty()
     {
         if let Err(error) = super::crash_diagnostics::collect_freezer(run, target.trim(), "work") {
-            eprintln!("WORK_LIFECYCLE_SNAPSHOT_FAILED {error}");
+            log::warn!("WORK_LIFECYCLE_SNAPSHOT_FAILED {error}");
         }
     }
     let crashes = run.join("crashes");
@@ -154,7 +156,7 @@ pub fn snapshot_command(args: &[String]) -> i32 {
                 false,
                 &mut || Ok(()),
             ) {
-                eprintln!("CAPTURE_ERROR_RECORD_FAILED {write_error}");
+                log::warn!("CAPTURE_ERROR_RECORD_FAILED {write_error}");
             }
         }
     }
@@ -172,13 +174,13 @@ pub fn snapshot_command(args: &[String]) -> i32 {
                         &run.join(format!("console-crash-{name}")),
                         2097152,
                     ) {
-                        eprintln!("CONSOLE_CRASH_SNAPSHOT_FAILED {name}: {e}");
+                        log::warn!("CONSOLE_CRASH_SNAPSHOT_FAILED {name}: {e}");
                     }
                 }
             }
         }
     }
-    0
+    Ok(())
 }
 pub(crate) fn property(key: &str) -> String {
     #[cfg(target_os = "android")]
@@ -460,42 +462,6 @@ pub(crate) fn strip_ansi(text: &str) -> String {
     out.push_str(&text[start..]);
     out
 }
-fn whitespace(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 11 | 12)
-}
-fn explicit_level(line: &str) -> Option<&'static str> {
-    let b = line.as_bytes();
-    for i in 0..b.len() {
-        if i > 0 && !whitespace(b[i - 1]) && b[i - 1] != b'[' {
-            continue;
-        }
-        for (word, level) in [
-            ("ERROR", "ERROR"),
-            ("WARN", "WARN"),
-            ("INFO", "INFO"),
-            ("DEBUG", "DEBUG"),
-            ("FATAL", "ERROR"),
-            ("VERBOSE", "DEBUG"),
-            ("E", "ERROR"),
-            ("W", "WARN"),
-            ("I", "INFO"),
-            ("D", "DEBUG"),
-            ("V", "DEBUG"),
-            ("F", "ERROR"),
-        ] {
-            let end = i + word.len();
-            if end > b.len() {
-                continue;
-            }
-            if b[i..end].eq_ignore_ascii_case(word.as_bytes())
-                && (end == b.len() || whitespace(b[end]) || matches!(b[end], b']' | b':' | b'/'))
-            {
-                return Some(level);
-            }
-        }
-    }
-    None
-}
 fn take_utf16(text: &str, n: usize) -> String {
     let mut used = 0;
     text.chars()
@@ -505,7 +471,7 @@ fn take_utf16(text: &str, n: usize) -> String {
         })
         .collect()
 }
-fn logcat_level(line: &str) -> &'static str {
+pub(crate) fn logcat_level(line: &str) -> &'static str {
     let f = line.split_whitespace().collect::<Vec<_>>();
     if f.len() >= 6 && f[2].parse::<u32>().is_ok() && f[3].parse::<u32>().is_ok() {
         match f[4] {
@@ -523,20 +489,35 @@ fn logcat_level(line: &str) -> &'static str {
 }
 #[cfg(test)]
 pub fn view(text: &str, level: &str, truncated: bool) -> Value {
-    view_format(text, level, truncated, false, false)
+    view_format(text, level, truncated, false, false, false)
 }
 pub fn view_file(name: &str, text: &str, level: &str, truncated: bool) -> Value {
-    view_format(
-        text,
-        level,
-        truncated,
-        name.contains("logcat-"),
-        !name.contains("logcat-"),
-    )
+    let file = name.rsplit('/').next().unwrap_or(name);
+    if crate::sblog::graded_file(file) {
+        let cleaned = strip_ansi(text);
+        let graded = cleaned.lines().any(|line| main_level(line).is_some());
+        let mut view = view_format(&cleaned, level, truncated, false, !graded, true);
+        view["graded"] = json!(graded);
+        return view;
+    }
+    let system = file.contains("logcat-");
+    view_format(text, level, truncated, system, !system, false)
 }
-fn view_format(text: &str, level: &str, truncated: bool, logcat: bool, report: bool) -> Value {
+
+fn main_level(line: &str) -> Option<&'static str> {
+    match line.strip_prefix('[')?.split_once("] ")?.0 {
+        "ERROR" => Some("ERROR"),
+        "WARN" => Some("WARN"),
+        "INFO" => Some("INFO"),
+        "DEBUG" => Some("DEBUG"),
+        "TRACE" => Some("TRACE"),
+        _ => None,
+    }
+}
+
+fn view_format(text: &str, level: &str, truncated: bool, logcat: bool, report: bool, main: bool) -> Value {
     let level = if report { "ALL" } else { level };
-    let cleaned = strip_ansi(text).replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned = (if main { text.to_owned() } else { strip_ansi(text) }).replace("\r\n", "\n").replace('\r', "\n");
     let mut inherited = "OTHER";
     let mut rows = Vec::new();
     let mut has_content = false;
@@ -555,7 +536,7 @@ fn view_format(text: &str, level: &str, truncated: bool, logcat: bool, report: b
         } else if logcat {
             logcat_level(line)
         } else {
-            explicit_level(line).unwrap_or_else(|| {
+            main_level(line).unwrap_or_else(|| {
                 if line.starts_with('\t')
                     || line.starts_with("    ")
                     || line.starts_with("Caused by:")
@@ -588,8 +569,51 @@ fn view_format(text: &str, level: &str, truncated: bool, logcat: bool, report: b
 mod diagnostic_migration_tests {
     use super::*;
     #[test]
+    fn main_grades_require_real_markers() {
+        for file in ["main.log", "archive/main.log.1"] {
+            let raw = "[00:00:00] INFO JOB_SKIPPED\nplain ERROR failed";
+            assert_eq!(view_file(file, "[ERROR]forged", "ERROR", false)["graded"], false);
+            assert_eq!(view_file(file, raw, "WARN", false)["graded"], false);
+            let mixed = format!("{raw}\n[WARN] msg\n    at frame\n[ERROR] err\n[TRACE] t");
+            let v = view_file(file, &mixed, "WARN", false);
+            assert_eq!(v["graded"], true);
+            assert_eq!(v["records"].as_array().unwrap().len(), 2);
+            assert_eq!(view_file(file, &mixed, "OTHER", false)["records"].as_array().unwrap().len(), 2);
+            assert_eq!(view_file(file, &mixed, "TRACE", false)["records"][0]["text"], "[TRACE] t");
+            assert_eq!(view_file(file, &mixed, "DEBUG", false)["empty"], true);
+        }
+    }
+    #[test]
+    fn verified_formats_do_not_grade_raw_reports() {
+        for file in ["daemon_health.log", "ssaid_watch.log", "root_daemon_diagnostic.log", "developer_policy.log", "webdav_diagnostic.log"] {
+            let v = view_file(file, "[WARN] recovered\n[ERROR] rc=1", "ERROR", false);
+            assert_eq!(v["graded"], true);
+            assert_eq!(v["records"].as_array().unwrap().len(), 1);
+        }
+        let dex = "root_daemon_diagnostic.log";
+        assert_eq!(view_file(dex, "[DEBUG] receipt", "DEBUG", false)["records"][0]["level"], "DEBUG");
+        assert_eq!(view_file(dex, "[DEBUG] receipt", "INFO", false)["empty"], true);
+        let raw = view_file("remote_smb_list_raw.log", "[ERROR] file\nok", "ERROR", false);
+        assert_eq!(raw["records"].as_array().unwrap().len(), 2);
+        let system = view_file("logcat-main.log", "02-01 02:00:01 123 456 I test: ERROR\n02-01 02:00:02 123 456 E test: INFO", "ERROR", false);
+        assert_eq!(system["records"].as_array().unwrap().len(), 1);
+        assert_eq!(system["records"][0]["level"], "ERROR");
+    }
+    #[test]
+    fn logcat_priority_is_independent_of_message_text() {
+        let file = "console-crash-logcat-crash.log";
+        let rows = "12-24 23:50:53.379 123 124 W Native: session failed\n12-24 23:50:53.412 123 124 W Native: native presentation failed\n12-24 23:50:53.414 123 124 E Native: completed\n12-24 23:50:53.415 123 124 I Native: error\nungraded failed";
+        for (level, count) in [("WARN",2),("ERROR",1),("INFO",1),("OTHER",1)] {
+            let result = view_file(file, rows, level, false);
+            let records = result["records"].as_array().unwrap();
+            assert_eq!(records.len(), count);
+            assert!(records.iter().all(|r| r["level"] == level));
+        }
+        assert!(view_file(file, rows, "ERROR", false)["records"][0]["text"].as_str().unwrap().ends_with("completed"));
+    }
+    #[test]
     fn levels_ansi_continuations_and_bounds() {
-        let source="\x1b[31m[ERROR] failed\x1b[0m\n    at frame\nCaused by: x\nplain\n[DEBUG] detail\nWARN\ninfo: value\nV/ tag\r\n";
+        let source="\x1b[31m[ERROR] failed\x1b[0m\n    at frame\nCaused by: x\nplain\n[DEBUG] detail\n[WARN] warning\n[INFO] value\n[DEBUG] tag\r\n";
         let e = view(source, "ERROR", false);
         let rows = e["records"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
@@ -597,7 +621,7 @@ mod diagnostic_migration_tests {
         let other = view(source, "OTHER", false);
         assert_eq!(other["records"][0]["text"], "plain");
         assert_eq!(other["records"].as_array().unwrap().len(), 1);
-        assert_eq!(view(source, "WARN", false)["records"][0]["text"], "WARN");
+        assert_eq!(view(source, "WARN", false)["records"][0]["text"], "[WARN] warning");
         assert_eq!(
             view(source, "DEBUG", false)["records"]
                 .as_array()
@@ -739,14 +763,14 @@ pub fn sources() -> io::Result<Value> {
             Ok(true) => (),
             Ok(false) => continue,
             Err(e) => {
-                eprintln!("DIAGNOSTIC_SOURCE_UNAVAILABLE origin={origin}: {e}");
+                log::warn!("DIAGNOSTIC_SOURCE_UNAVAILABLE origin={origin}: {e}");
                 continue;
             }
         }
         let list = match fs::read_dir(base) {
             Ok(list) => list,
             Err(e) => {
-                eprintln!("DIAGNOSTIC_SOURCE_UNAVAILABLE origin={origin}: {e}");
+                log::warn!("DIAGNOSTIC_SOURCE_UNAVAILABLE origin={origin}: {e}");
                 continue;
             }
         };
@@ -763,7 +787,7 @@ pub fn sources() -> io::Result<Value> {
                 Ok(())
             })();
             if let Err(e) = result {
-                eprintln!("DIAGNOSTIC_ENTRY_SKIPPED origin={origin}: {e}");
+                log::warn!("DIAGNOSTIC_ENTRY_SKIPPED origin={origin}: {e}");
             }
         }
     }
@@ -856,12 +880,7 @@ pub fn history_response(source: &str, selected: Option<&str>, level: &str) -> io
         *cache = Some(HistoryCache { identity, files });
     }
     let files = &cache.as_ref().ok_or(std::io::ErrorKind::InvalidData)?.files;
-    let allowed = |name: &str| {
-        matches!(
-            Path::new(name).extension().and_then(|e| e.to_str()),
-            Some("log" | "txt" | "tsv")
-        )
-    };
+    let allowed = |name: &str| visible_log(Path::new(name));
     if let Some(name) = selected {
         let bytes = files
             .get(name)
@@ -953,109 +972,38 @@ mod diagnostic_history_tests {
     }
 }
 
+pub(crate) fn visible_log(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "main.log.1")
+        || matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("log" | "txt" | "tsv")
+        )
+}
+
 #[cfg(test)]
 mod diagnostic_oracle_tests {
     #[test]
-    fn java_regex_parity() {
-        for (line, expected) in [
-            ("ERROR", "ERROR"),
-            ("ERROR:", "ERROR"),
-            ("ERROR/", "ERROR"),
-            ("ERROR ", "ERROR"),
-            ("ERROR]", "ERROR"),
-            ("ERRORx", "OTHER"),
-            ("WARN", "WARN"),
-            ("WARN:", "WARN"),
-            ("WARN/", "WARN"),
-            ("WARN ", "WARN"),
-            ("WARN]", "WARN"),
-            ("WARNx", "OTHER"),
-            ("INFO", "INFO"),
-            ("INFO:", "INFO"),
-            ("INFO/", "INFO"),
-            ("INFO ", "INFO"),
-            ("INFO]", "INFO"),
-            ("INFOx", "OTHER"),
-            ("DEBUG", "DEBUG"),
-            ("DEBUG:", "DEBUG"),
-            ("DEBUG/", "DEBUG"),
-            ("DEBUG ", "DEBUG"),
-            ("DEBUG]", "DEBUG"),
-            ("DEBUGx", "OTHER"),
-            ("FATAL", "ERROR"),
-            ("FATAL:", "ERROR"),
-            ("FATAL/", "ERROR"),
-            ("FATAL ", "ERROR"),
-            ("FATAL]", "ERROR"),
-            ("FATALx", "OTHER"),
-            ("VERBOSE", "DEBUG"),
-            ("VERBOSE:", "DEBUG"),
-            ("VERBOSE/", "DEBUG"),
-            ("VERBOSE ", "DEBUG"),
-            ("VERBOSE]", "DEBUG"),
-            ("VERBOSEx", "OTHER"),
-            ("E", "ERROR"),
-            ("E:", "ERROR"),
-            ("E/", "ERROR"),
-            ("E ", "ERROR"),
-            ("E]", "ERROR"),
-            ("Ex", "OTHER"),
-            ("W", "WARN"),
-            ("W:", "WARN"),
-            ("W/", "WARN"),
-            ("W ", "WARN"),
-            ("W]", "WARN"),
-            ("Wx", "OTHER"),
-            ("I", "INFO"),
-            ("I:", "INFO"),
-            ("I/", "INFO"),
-            ("I ", "INFO"),
-            ("I]", "INFO"),
-            ("Ix", "OTHER"),
-            ("D", "DEBUG"),
-            ("D:", "DEBUG"),
-            ("D/", "DEBUG"),
-            ("D ", "DEBUG"),
-            ("D]", "DEBUG"),
-            ("Dx", "OTHER"),
-            ("V", "DEBUG"),
-            ("V:", "DEBUG"),
-            ("V/", "DEBUG"),
-            ("V ", "DEBUG"),
-            ("V]", "DEBUG"),
-            ("Vx", "OTHER"),
-            ("F", "ERROR"),
-            ("F:", "ERROR"),
-            ("F/", "ERROR"),
-            ("F ", "ERROR"),
-            ("F]", "ERROR"),
-            ("Fx", "OTHER"),
-            ("warn", "WARN"),
-            ("warn:", "WARN"),
-            ("warn/", "WARN"),
-            ("warn ", "WARN"),
-            ("warn]", "WARN"),
-            ("warnx", "OTHER"),
-            ("fatal", "ERROR"),
-            ("fatal:", "ERROR"),
-            ("fatal/", "ERROR"),
-            ("fatal ", "ERROR"),
-            ("fatal]", "ERROR"),
-            ("fatalx", "OTHER"),
-            ("xERROR failed", "OTHER"),
-            ("prefix [ERROR] issue", "ERROR"),
-            ("\tW", "WARN"),
-            (" WARN", "OTHER"),
-            ("x\nWARN", "WARN"),
-            ("plain", "OTHER"),
-            ("[E] x", "ERROR"),
-            ("warn: INFO x", "WARN"),
-        ] {
-            assert_eq!(
-                super::explicit_level(line).unwrap_or("OTHER"),
-                expected,
-                "{line:?}"
-            );
+    fn rotated_log_requires_exact_name() {
+        for path in ["run/main.log.1", "main.log", "data.tsv", "report.txt"] {
+            assert!(super::visible_log(std::path::Path::new(path)));
+        }
+        for path in ["keys.1", "othermain.log.1", "main.log.10"] {
+            assert!(!super::visible_log(std::path::Path::new(path)));
+        }
+    }
+    #[test]
+    fn only_real_headers_are_levels() {
+        for word in ["ERROR", "WARN", "INFO", "DEBUG", "TRACE", "FATAL", "VERBOSE",
+            "E", "W", "I", "D", "V", "F", "warn", "fatal"] {
+            for suffix in ["", ":", "/", " ", "]", "x"] {
+                assert_eq!(super::main_level(&format!("{word}{suffix}")), None);
+            }
+            let expected = matches!(word, "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE").then_some(word);
+            assert_eq!(super::main_level(&format!("[{word}] record")), expected);
+        }
+        for line in ["xERROR failed", "prefix [ERROR] issue", "\tW", " WARN",
+            "x\nWARN", "plain", "[E] x", "warn: INFO x"] {
+            assert_eq!(super::main_level(line), None);
         }
     }
 }

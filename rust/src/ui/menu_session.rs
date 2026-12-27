@@ -244,6 +244,10 @@ fn manifest(args: &[String]) -> io::Result<(String, usize)> {
                 ))
             }
         }
+        let affinity = crate::cpu_affinity::preview_spec();
+        if !affinity.is_empty() {
+            row(format!("INFOID\tcpu-affinity\t核心排程\t{affinity}"));
+        }
     }
     Ok((out, labels.len()))
 }
@@ -271,6 +275,7 @@ fn validate(receipt: &str, info: &str, n: usize) -> io::Result<()> {
                 && choice.split_ascii_whitespace().next().is_some()
                 && choice.split_ascii_whitespace().all(valid)
         }
+        "1" if choice == "otg" => lines.next().is_some_and(|id| (id=="off" || (id.len()==64 && id.bytes().all(|v|v.is_ascii_hexdigit()))) && lines.next().is_none()),
         "1" if choice == "terminal" => true,
         _ => valid(choice),
     };
@@ -316,16 +321,15 @@ fn run(args: &[String]) -> io::Result<i32> {
     Ok(rc)
 }
 pub(crate) fn choose(root: &Path, title: &str, items: &[String]) -> io::Result<Option<usize>> {
-    use crate::native_ui::env;
     if items.is_empty()
         || items
             .iter()
             .any(|s| s.trim().is_empty() || s.contains(['\n', '\r', '\t']))
-        || !env("SPEEDBACKUP_SCHEDULE_ID").is_empty()
+        || !crate::session_config::current().schedule_id.is_empty()
     {
         return Err(err("invalid interactive selection"));
     }
-    let mode = env("_menu_mode");
+    let mode = crate::session_config::options().opt_menu_mode().to_owned();
     let inputs = [
         if mode.is_empty() {
             "backup".into()
@@ -339,8 +343,8 @@ pub(crate) fn choose(root: &Path, title: &str, items: &[String]) -> io::Result<O
         String::new(),
         String::new(),
         "action".into(),
-        env("_SPEEDBACKUP_WEB_DESCRIPTION"),
-        env("conf_path"),
+        crate::session_config::options().opt_speedbackup_web_description().to_owned(),
+        crate::session_config::current().conf_path.clone(),
     ];
     let prefix = root.join("web-menu");
     super::ui_event("menu-open", "begin");
@@ -392,7 +396,7 @@ fn open(prefix: &str, inputs: &[String], announce: bool) -> io::Result<(i32, Str
     let input = format!("{name}/input");
     let result = format!("{name}/result");
     fs::write(&input, body)?;
-    let rc = serve_menu(&[input, result.clone(), "--open".into()], announce)?;
+    let rc = serve_menu(Path::new(&input), Path::new(&result), "--open", announce, &[])?;
     if rc == 0 {
         let receipt = super::read(Path::new(&result))?.0;
         validate(&receipt, &inputs[4], count)?;
@@ -482,7 +486,12 @@ mod tests {
                 .lines()
                 .filter(|line| line.starts_with("INFOID\t"))
                 .collect();
-            assert_eq!(rows.len(), 16);
+            // CPU affinity preview is optional on devices with eligible fast cores.
+            if let Some(extra) = rows.get(16) {
+                assert!(extra.starts_with("INFOID\tcpu-affinity\t核心排程\t"));
+                assert!(!extra.ends_with('\t'));
+            }
+            assert!(matches!(rows.len(), 16 | 17));
             assert_eq!(rows[9], "INFOID\tandroid\tAndroid\tapi");
             assert_eq!(rows[10], "INFOID\tkernel\t核心\tlinux");
             assert_eq!(rows[11], "INFOID\tselinux\tSELinux\tenforcing");

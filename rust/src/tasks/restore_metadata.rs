@@ -70,7 +70,7 @@ pub(super) fn unavailable(dir: &Path, label: &str) -> Result {
         ),
     };
     ui_raw("0", &format!("{label}{}", tr(detail)))?;
-    log(&format!(
+    log(log::Level::Warn, &format!(
         "RESTORE_METADATA_UNAVAILABLE app={label} reason={reason} file={} action=skip-unchanged",
         file.display()
     ))

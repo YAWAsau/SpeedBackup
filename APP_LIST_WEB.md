@@ -1,3 +1,7 @@
+# 應用清單與路徑選擇
+
+原生清單可選 APK、完整應用、簡訊、通話紀錄與媒體。檔案選擇器在有可見 OTG 時提供儲存區捷徑，選為備份位置時也會核對外置別名和 vfat 限制。使用者操作見[指南](docs/USER_GUIDE.md)。
+
 # 原生 APK 操作介面
 
 v1079 將隱藏 WebView 與 JavaScript 操作層移除。APK 使用 Kotlin／Compose 呈現清單、設定、檔案選擇、主選單、授權頁與日誌，透過帶有工作權杖的本機 Rust API 交換資料。Rust 不再提供 HTML、CSS 或 JavaScript 頁面；瀏覽器不再是操作入口。

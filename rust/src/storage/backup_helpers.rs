@@ -59,12 +59,15 @@ pub(crate) fn run(args: &[String]) -> i32 {
     }
 }
 
-use speedbackup_native_rs::{walk_no_follow, ScanResult, O_NOFOLLOW_NATIVE, O_NONBLOCK};
+#[path = "backup_inventory.rs"]
+pub(crate) mod inventory;
+use speedbackup_native_rs::{O_NOFOLLOW_NATIVE, O_NONBLOCK};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 
 #[derive(Default)]
 pub(super) struct BackupStats {
+    pub bad: Vec<String>,
     pub apps: usize,
     pub media: usize,
     pub custom: usize,
@@ -72,6 +75,9 @@ pub(super) struct BackupStats {
     pub ssaid: usize,
     pub files: u64,
     pub bytes: u64,
+    pub app_bytes: u64,
+    pub custom_bytes: u64,
+    pub size_incomplete: bool,
 }
 
 pub(super) fn stats_output(f: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> i32 {
@@ -87,6 +93,13 @@ pub(super) fn stats_output(f: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> 
 
 // Only the public CLI serializes rows. In-process consumers retain field boundaries.
 pub(super) trait ReportSink {
+    fn incomplete_size(&mut self, message: std::fmt::Arguments<'_>) -> io::Result<()> {
+        self.row("0", message)
+    }
+    // Legacy CLI consumers expect the original two-column log row.
+    fn diagnostic(&mut self, _level: log::Level, message: std::fmt::Arguments<'_>) -> io::Result<()> {
+        self.row("log", message)
+    }
     fn row(&mut self, tag: &'static str, message: std::fmt::Arguments<'_>) -> io::Result<()>;
 }
 impl<W: Write + ?Sized> ReportSink for W {
@@ -99,8 +112,11 @@ impl BackupStats {
         crate::speedscan::applist_web::tool_result(
             "Stats_Dispatch",
             serde_json::json!({
-             "apps":self.apps,"media":self.custom.max(self.media),"files":self.files,"bytes":self.bytes,"size":super::shell_helpers::format_human_bytes(self.bytes as f64),
-             "ssaid":self.ssaid,"valid":self.valid,"total":self.apps+if remote{0}else{self.media}
+             "apps":self.apps,"media":self.custom,"files":self.files,"bytes":self.bytes,"size":super::shell_helpers::format_human_bytes(self.bytes as f64),
+             "appBytes":self.app_bytes,"customBytes":self.custom_bytes,
+             "appSize":super::shell_helpers::format_human_bytes(self.app_bytes as f64),
+             "customSize":super::shell_helpers::format_human_bytes(self.custom_bytes as f64),
+             "sizeIncomplete":self.size_incomplete,"ssaid":self.ssaid,"valid":self.valid,"total":self.apps+if remote{0}else{self.media}
             }),
         );
     }
@@ -110,18 +126,27 @@ impl BackupStats {
         out: &mut (impl ReportSink + ?Sized),
         remote: bool,
     ) -> io::Result<()> {
-        if self.apps == 0 && self.media == 0 {
+        if self.apps == 0 && self.media == 0 && self.custom == 0 {
             return Ok(());
         }
         let total = self.apps + if remote { 0 } else { self.media };
         let size = super::shell_helpers::format_human_bytes(self.bytes as f64);
         out.row("2", format_args!("應用數量: {} 個", self.apps))?;
-        if self.media > 0 {
-            out.row("2", format_args!("媒體/自訂資料夾: {} 個", self.media))?;
+        if self.custom > 0 {
+            out.row("2", format_args!("媒體/自訂資料夾: {} 個", self.custom))?;
         }
         out.row("2", format_args!("檔案總數: {} 個", self.files))?;
         out.row("2", format_args!("備份總大小: {size}"))?;
+        if self.size_incomplete {
+            out.incomplete_size(format_args!("部分檔案大小未知，僅加總已知容量。"))?;
+        }
         out.row("2", format_args!("含SSAID的應用: {} 個", self.ssaid))?;
+        for name in &self.bad {
+            out.row(
+                "0",
+                format_args!("{}: app_details.json", name.escape_default()),
+            )?;
+        }
         let valid = self.valid;
         if total == 0 {
             out.row(
@@ -158,61 +183,46 @@ pub(super) fn read_details(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn local_stats(root: &Path) -> io::Result<BackupStats> {
-    if !root.symlink_metadata()?.is_dir() {
-        return Err(io::Error::other("invalid backup directory"));
-    }
-    let mut scan = ScanResult::default();
+    let inv = inventory::local(root, None)?;
     let mut stats = BackupStats::default();
-    // Index depth 2, file count depth 3, logical bytes at every depth.
-    walk_no_follow(
-        root,
-        root,
-        0,
-        None,
-        &mut scan,
-        &mut |path, meta, depth, _| {
-            if !meta.is_file() || depth > 3 {
-                return Ok(());
-            }
-            stats.files += 1;
-            if path
-                .strip_prefix(root)
-                .is_ok_and(|p| p.starts_with("Media"))
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(super::applist_web::is_custom_archive_name)
-            {
-                stats.custom += 1;
-            }
-            if depth > 2 || !path.file_name().is_some_and(|n| n == "app_details.json") {
-                return Ok(());
-            }
-            if path
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|n| n == "Media")
-            {
-                stats.media += 1;
-            } else {
-                stats.apps += 1;
-            }
-            let body = read_details(path)?;
-            if let Some(has_ssaid) = std::str::from_utf8(&body)
-                .ok()
-                .and_then(super::profile::local_stats_ssaid)
-            {
-                stats.valid += 1;
-                stats.ssaid += usize::from(has_ssaid);
-            }
-            Ok(())
-        },
-    )?;
-    if scan.errors != 0 {
-        return Err(io::Error::other("incomplete backup scan"));
+    stats.apply(&inv);
+    stats.media = usize::from(inv.media_index);
+    for name in inv
+        .apps
+        .iter()
+        .map(String::as_str)
+        .chain(inv.media_index.then_some("Media"))
+    {
+        let path = root.join(name).join("app_details.json");
+        let body = match read_details(&path) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        if let Some(has_ssaid) = std::str::from_utf8(&body)
+            .ok()
+            .and_then(super::profile::local_stats_ssaid)
+        {
+            stats.valid += 1;
+            stats.ssaid += usize::from(name != "Media" && has_ssaid);
+        } else {
+            stats.bad.push(name.to_owned());
+        }
     }
-    stats.bytes = scan.bytes;
+    stats.bad.sort_unstable();
     Ok(stats)
+}
+
+impl BackupStats {
+    pub(super) fn apply(&mut self, inv: &inventory::Inventory) {
+        self.apps = inv.summary.app_count as usize;
+        self.custom = inv.summary.custom_count as usize;
+        self.files = inv.files;
+        self.bytes = inv.summary.total_bytes;
+        self.app_bytes = inv.summary.app_bytes;
+        self.custom_bytes = inv.summary.custom_bytes;
+        self.size_incomplete = inv.summary.size_incomplete;
+    }
 }
 
 fn read_lines_lossy(path: &Path) -> Result<Vec<String>, std::io::Error> {
@@ -314,22 +324,11 @@ fn cmd_backup_entry_fast_batch(args: &[String]) -> i32 {
     append_fast_batch(args, false)
 }
 
-pub(crate) fn append_fast_batch(args: &[String], existing: bool) -> i32 {
-    use std::os::unix::fs::MetadataExt;
+fn append_fast_batch(args: &[String], existing: bool) -> i32 {
     if args.len() < 10 {
         return 2;
     }
     let skipped_path = Path::new(&args[0]);
-    let black_path = Path::new(&args[1]);
-    let selected_path = Path::new(&args[2]);
-    let events_path = Path::new(&args[3]);
-    let normal = &args[4];
-    let nodata = &args[5];
-    let blocked = &args[6];
-    let codec = &args[7];
-    let source = &args[8];
-    let now = &args[9];
-
     let skipped_lines = match read_lines_lossy(skipped_path) {
         Ok(v) => v,
         Err(_) => return 1,
@@ -344,8 +343,22 @@ pub(crate) fn append_fast_batch(args: &[String], existing: bool) -> i32 {
         }
     }
 
+    let batch=FastBatch{
+        black_path:Path::new(&args[1]), selected_path:Path::new(&args[2]),events_path:Path::new(&args[3]),
+        normal:&args[4],nodata:&args[5],blocked:&args[6],codec:&args[7],source:&args[8],now:&args[9],existing,
+    };
+    i32::from(batch.append(skipped).is_err())
+}
+pub(crate) struct FastBatch<'a>{
+    pub black_path:&'a Path,pub selected_path:&'a Path,pub events_path:&'a Path,
+    pub normal:&'a str,pub nodata:&'a str,pub blocked:&'a str,pub codec:&'a str,pub source:&'a str,pub now:&'a str,pub existing:bool,
+}
+impl FastBatch<'_>{
+pub(crate) fn append(self,skipped:HashMap<String,String>)->io::Result<()>{
+    use std::os::unix::fs::MetadataExt;
+    let Self{black_path,selected_path,events_path,normal,nodata,blocked,codec,source,now,existing}=self;
     let mut black: HashSet<String> = HashSet::new();
-    if args[1] != "/dev/null" && args[1] != "-" {
+    if black_path != Path::new("/dev/null") && black_path != Path::new("-") {
         if let Ok(lines) = read_lines_lossy(black_path) {
             for line in lines {
                 let c0 = line.split('\t').next().unwrap_or("");
@@ -356,11 +369,7 @@ pub(crate) fn append_fast_batch(args: &[String], existing: bool) -> i32 {
         }
     }
 
-    let selected_lines = match read_lines_lossy(selected_path) {
-        Ok(v) => v,
-        Err(_) => return 1,
-    };
-
+    let selected_lines = read_lines_lossy(selected_path)?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out_rows: Vec<String> = Vec::new();
     for line in &selected_lines {
@@ -375,11 +384,11 @@ pub(crate) fn append_fast_batch(args: &[String], existing: bool) -> i32 {
             continue;
         }
         let mask = if black.contains(pkg) {
-            blocked.as_str()
+            blocked
         } else if nodata_flag == "1" || pkg == "bin.mt.plus" {
-            nodata.as_str()
+            nodata
         } else {
-            normal.as_str()
+            normal
         };
         for kind in mask.split('|') {
             if kind.is_empty() {
@@ -404,18 +413,13 @@ pub(crate) fn append_fast_batch(args: &[String], existing: bool) -> i32 {
             .open(events_path)
         {
             Ok(f) if f.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) => BufWriter::new(f),
-            _ => return 1,
+            _ => return Err(io::Error::other("invalid event file")),
         };
-        for row in &out_rows {
-            if out.write_all(row.as_bytes()).is_err() {
-                return 1;
-            }
-        }
-        if out.flush().is_err() {
-            return 1;
-        }
+        for row in &out_rows {out.write_all(row.as_bytes())?;}
+        out.flush()?;
     }
-    0
+    Ok(())
+}
 }
 
 /// Replaces `_backup_payload_plan_differences_log` awk.
@@ -1503,7 +1507,7 @@ mod tests {
             (stats.apps, stats.media, stats.valid, stats.ssaid),
             (4, 1, 3, 2)
         );
-        assert_eq!((stats.files, stats.bytes), (6, bytes));
+        assert_eq!((stats.files, stats.bytes), (7, bytes));
         stats.report(&mut out, false)?;
         assert!(String::from_utf8(out)
             .unwrap()

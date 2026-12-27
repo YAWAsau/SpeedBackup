@@ -109,7 +109,7 @@ fn direct_package_command() -> bool {
     if file.take(128).read_to_end(&mut contents).is_err() || !is_plain_pm_wrapper(&contents) {
         return false;
     }
-    let Some(path) = std::env::var_os("PATH") else {
+    let Some(path) = crate::session_config::inputs().os_path() else {
         return false;
     };
     for directory in std::env::split_paths(&path) {

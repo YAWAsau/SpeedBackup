@@ -64,7 +64,7 @@ def check_diagnostic_capabilities():
 def check_device_keys():
     source = (ROOT / 'rust/src/android/device_model_db.rs').read_text(encoding='utf-8')
     keys = []
-    for table, count in [('MODELS', 4427), ('EXTRA', 152)]:
+    for table, count in [('MODELS', 4427), ('EXTRA', 162)]:
         body = source.split('static ' + table + ':', 1)[1].split('];', 1)[0]
         rows = re.findall(r'^    \("([A-Z0-9]+)", "([^"]+)", ', body, re.M)
         require(len(rows) == count and rows == sorted(rows), f'Bad {table} length or order')
@@ -122,8 +122,14 @@ def check_owned_source_inventory():
     with tempfile.TemporaryDirectory(prefix='sb-verification-policy-') as work:
         subprocess.run(['javac', '-encoding', 'UTF-8', '-d', work,
                         str(ROOT / 'dex/app/src/main/java/com/xayah/dex/InstallVerificationPolicy.java'),
-                        str(ROOT / 'ci/tests/InstallVerificationPolicyTest.java')], check=True)
+                        str(ROOT / 'ci/tests/InstallVerificationPolicyTest.java'),
+                        str(ROOT / 'dex/app/src/main/java/com/xayah/dex/StopPolicy.java'),
+                        str(ROOT / 'ci/tests/StopPolicyTest.java'),
+                        str(ROOT / 'dex/app/src/main/java/com/xayah/dex/AppOpModePolicy.java'),
+                        str(ROOT / 'ci/tests/AppOpModePolicyTest.java')], check=True)
         subprocess.run(['java', '-cp', work, 'com.xayah.dex.InstallVerificationPolicyTest'], check=True)
+        subprocess.run(['java', '-cp', work, 'com.xayah.dex.StopPolicyTest'], check=True)
+        subprocess.run(['java', '-cp', work, 'com.xayah.dex.AppOpModePolicyTest'], check=True)
     print(f'Owned runtime source inventory: {len(owned)} files covered')
 
 
@@ -292,7 +298,20 @@ def package():
                  if n.startswith('assets/backend/') and not n.endswith('/')]
         packed = {name: name for name in expected}
         packed['tools/classes.dex'] = 'tools/classes.dex.payload'
-        require(sorted(names) == sorted(packed.values()), 'Unexpected APK payload inventory')
+        require(sorted(names) == sorted([*packed.values(), 'components.json']), 'Unexpected APK payload inventory')
+        components = json.loads(archive.read('assets/backend/components.json'))
+        tools = {'speednative': 'speednative', 'dex': 'classes.dex', 'zstd': 'zstd', 'tar': 'tar', 'smbclient': 'smbclient'}
+        require(isinstance(components, list) and len(components) == len(tools), 'Invalid APK component list')
+        for entry in components:
+            require(isinstance(entry, dict) and isinstance(entry.get('id'), str), 'Invalid APK component entry')
+            key = entry['id']
+            name = tools.pop(key, None)
+            require(name is not None and entry.get('name') == name, 'Unknown or duplicate APK component')
+            data = archive.read('assets/backend/' + packed['tools/' + name])
+            require(entry.get('bytes') == len(data) and entry.get('sha8') == sha256(data)[:8],
+                    f'Stale APK component metadata: {name}')
+            if key in ('speednative', 'dex'):
+                require(entry.get('version') == versions['dex' if key == 'dex' else 'build'], f'Stale APK component version: {name}')
         dex_entry = archive.getinfo('assets/backend/' + packed['tools/classes.dex'])
         require(dex_entry.compress_type == zipfile.ZIP_DEFLATED, 'Backend Dex must be compressed')
         for name, asset in packed.items():

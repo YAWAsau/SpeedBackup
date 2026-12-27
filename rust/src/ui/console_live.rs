@@ -9,12 +9,14 @@ pub(super) struct Live {
     pub background: bool,
     pub guardian_ready: bool,
     pub mode: String,
+    pub success_mode: Option<String>,
     pub generation: u64,
     pub pill_job: String,
 }
 impl Live {
     pub fn begin(&mut self, kind: Option<&&str>) {
         self.background = false;
+        self.success_mode = None;
         // Stable across Publisher replacement, fresh even when the same daemon is reused.
         self.pill_job = random_hex().unwrap_or_else(|_| format!("{:016x}{:016x}",
             std::process::id(), std::time::SystemTime::now()
@@ -22,10 +24,19 @@ impl Live {
         self.generation = self.generation.wrapping_add(1);
         self.mode = kind.copied().unwrap_or("").to_owned();
     }
+
+    pub fn retire(&mut self) {
+        // The guard-wait subscription (guardian_ready) belongs to the console,
+        // not to one job. Keep that subscription and the review's job ID.
+        // Clearing a review's outcome must never re-enable its publisher.
+        self.mode.clear();
+        self.socket.clear();
+        self.background = false;
+    }
 }
 
 pub(super) fn endpoint_suffix() -> String {
-    std::env::var("SB_ROOT_SOCKET").ok()
+    crate::session_config::inputs().text_sb_root_socket().ok()
         .filter(|s| !s.is_empty() && !s.contains(['\t', '\r', '\n']))
         .map(|s| format!("\t{s}")).unwrap_or_default()
 }
@@ -106,8 +117,12 @@ fn key(o: &Output) -> (u64, u64, Option<i32>) {
 }
 
 pub(super) fn run(state: Arc<Shared>) {
-    let schedule_live = std::env::var_os("SPEEDBACKUP_SCHEDULE_ID").is_none()
-        || std::env::var("SPEEDBACKUP_SCHEDULE_LIVE").as_deref() != Ok("0");
+    run_with(state, Publisher::start)
+}
+
+fn run_with(state: Arc<Shared>, mut start: impl FnMut(&str) -> io::Result<Publisher>) {
+    let schedule_live = crate::session_config::inputs().os_speedbackup_schedule_id().is_none()
+        || crate::session_config::inputs().text_speedbackup_schedule_live().as_deref() != Ok("0");
     let mut seen = None;
     let mut generation = 0;
     let mut publisher: Option<Publisher> = None;
@@ -126,13 +141,29 @@ pub(super) fn run(state: Arc<Shared>) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         let end = o.rc.is_some();
-        if generation != o.live.generation || end || !o.operation_outcome.is_empty() {
+        let active = o.live_active();
+        if generation != o.live.generation || !active {
+            // Finish only a stream that actually published this job. A late
+            // handshake, a terminal page, or a new generation cannot create one.
+            let completed = o.live.success_mode.as_ref().filter(|_| {
+                generation == o.live.generation && !active && !end && !previous.is_empty()
+            }).map(|mode| format!(
+                r#"{{"pillJob":"{}","mode":{},"completed":true,"data":{{"pct":100}}}}"#,
+                o.live.pill_job, json(mode)
+            ));
             generation = o.live.generation;
-            let inactive = o.live.mode.is_empty() || !o.operation_outcome.is_empty();
-            if inactive {
-                seen = Some(key(&o));
-            }
+            seen = (!active).then(|| key(&o));
             drop(o);
+            if let (Some(current), Some(frame)) = (&mut publisher, completed) {
+                if current.send(&frame).is_ok() {
+                    // Keep only the publisher open. The task, guard and UI never
+                    // wait here. Handoff and console shutdown interrupt the dwell.
+                    let o = state.output.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    drop(state.wake.wait_timeout_while(o, Duration::from_millis(1500), |x| {
+                        x.rc.is_none() && x.live.generation == generation && x.live.success_mode.is_some()
+                    }).unwrap_or_else(std::sync::PoisonError::into_inner));
+                }
+            }
             publisher = None;
             previous.clear();
             last = None;
@@ -140,14 +171,6 @@ pub(super) fn run(state: Arc<Shared>) {
             if end {
                 return;
             }
-            if inactive {
-                continue;
-            }
-            seen = None;
-            continue;
-        }
-        if !o.live.guardian_ready || o.live.mode.is_empty() {
-            seen = Some(key(&o));
             continue;
         }
         // Leading edge is immediate. Coalesce a burst into its latest value,
@@ -159,9 +182,7 @@ pub(super) fn run(state: Arc<Shared>) {
                     state
                         .wake
                         .wait_timeout_while(o, remaining, |x| {
-                            x.rc.is_none()
-                                && x.operation_outcome.is_empty()
-                                && x.live.generation == generation
+                            x.live_active() && x.live.generation == generation
                         })
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                 );
@@ -169,13 +190,30 @@ pub(super) fn run(state: Arc<Shared>) {
             }
         }
         seen = Some(key(&o));
+        let Some(current) = publisher.as_mut() else {
+            let endpoint = o.live.socket.clone();
+            drop(o);
+            match start(&endpoint) {
+                Ok(p) => {
+                    publisher = Some(p);
+                    // A handshake or process launch can outlive the job. Recheck
+                    // ownership and visibility before sending the first frame.
+                    seen = None;
+                }
+                Err(e) => {
+                    console_diagnostic(format_args!("LIVE_UPDATE_WRITE {e}"));
+                    last = Some(Instant::now());
+                }
+            }
+            continue;
+        };
         let current_icon = o.tracker.icon_revision;
         let telemetry = o.tracker.snapshot_json(
             console_progress::proc_uptime_secs(),
             icon != Some(current_icon),
         );
-        let remote = matches!(std::env::var("remote_type").as_deref(), Ok("webdav" | "smb"))
-            && std::env::var("backup_location").as_deref() != Ok("local");
+        let remote = matches!(crate::session_config::inputs().text_remote_type().as_deref(), Ok("webdav" | "smb"))
+            && crate::session_config::inputs().text_backup_location().as_deref() != Ok("local");
         let frame = format!(
             r#"{{"pillJob":"{}","mode":{},"remote":{remote},"scheduleLive":{schedule_live},"detached":{},"pillBackground":{},"stopping":{},"data":{telemetry}}}"#,
             o.live.pill_job,
@@ -184,22 +222,12 @@ pub(super) fn run(state: Arc<Shared>) {
             o.live.background,
             o.stop_status == "stopping"
         );
-        let endpoint = publisher.is_none().then(|| o.live.socket.clone());
         drop(o);
         if previous == frame {
             continue;
         }
         last = Some(Instant::now());
-        let result = (|| -> io::Result<()> {
-            if publisher.is_none() {
-                publisher = Some(Publisher::start(endpoint.as_deref().unwrap_or_default())?);
-            }
-            publisher
-                .as_mut()
-                .ok_or(std::io::ErrorKind::InvalidData)?
-                .send(&frame)
-        })();
-        match result {
+        match current.send(&frame) {
             Ok(()) => {
                 previous = frame;
                 icon = Some(current_icon);
@@ -242,6 +270,87 @@ mod tests {
         let mut bytes = Vec::new();
         rx.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"\0\0\0\x03a\nb\0\0\0\x02ok");
+    }
+
+    #[test]
+    fn live_late_handshake_cannot_publish_after_a_fast_job_switch() {
+        use super::super::notification_tests::{rpc, state};
+        let s = state();
+        s.output.lock().unwrap().live.guardian_ready = true;
+        assert_eq!(rpc(&s, "RESULT\tbegin\tbackup\told"), "OK");
+        let worker = s.clone();
+        let (tx, rx) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        let handle = std::thread::spawn(move || {
+            run_with(worker.clone(), |endpoint| {
+                let (stream, peer) = UnixStream::pair()?;
+                peer.set_read_timeout(Some(timeout))?;
+                tx.send((endpoint.to_owned(), peer)).unwrap();
+                if endpoint == "old" {
+                    assert_eq!(rpc(&worker, "RESULT\tsuccess"), "OK");
+                    assert_eq!(rpc(&worker, "RESULT\tbegin\trestore\tnew"), "OK");
+                }
+                Ok(Publisher::Resident(stream))
+            });
+        });
+        let (endpoint, mut old) = rx.recv_timeout(timeout).unwrap();
+        assert_eq!(endpoint, "old");
+        assert_eq!(old.read(&mut [0]).unwrap(), 0);
+        let (endpoint, mut new) = rx.recv_timeout(timeout).unwrap();
+        assert_eq!(endpoint, "new");
+        let mut size = [0; 4];
+        new.read_exact(&mut size).unwrap();
+        let mut frame = vec![0; u32::from_be_bytes(size) as usize];
+        new.read_exact(&mut frame).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(data["mode"], "restore");
+        assert_eq!(data["pillJob"], s.output.lock().unwrap().live.pill_job);
+        assert_eq!(rpc(&s, "RESULT\tpartial\t74\tguard"), "OK");
+        assert_eq!(new.read(&mut [0]).unwrap(), 0);
+        s.output.lock().unwrap().rc = Some(0);
+        s.wake.notify_all();
+        handle.join().unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn live_success_finishes_only_the_published_job() {
+        use super::super::notification_tests::{rpc, state};
+        fn receive(peer: &mut UnixStream) -> serde_json::Value {
+            let mut size = [0; 4];
+            peer.read_exact(&mut size).unwrap();
+            let mut data = vec![0; u32::from_be_bytes(size) as usize];
+            peer.read_exact(&mut data).unwrap();
+            serde_json::from_slice(&data).unwrap()
+        }
+        let s = state();
+        s.output.lock().unwrap().live.guardian_ready = true;
+        let worker = s.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || run_with(worker, |_| {
+            let (stream, peer) = UnixStream::pair()?;
+            peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+            tx.send(peer).unwrap();
+            Ok(Publisher::Resident(stream))
+        }));
+        assert_eq!(rpc(&s, "RESULT	begin	backup"), "OK");
+        let mut first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let live = receive(&mut first);
+        assert_eq!(rpc(&s, "RESULT	success"), "OK");
+        let last = receive(&mut first);
+        assert_eq!(last["completed"], true);
+        assert_eq!(last["pillJob"], live["pillJob"]);
+        assert_eq!(last["mode"], "backup");
+        assert_eq!(last["data"]["pct"], 100);
+        assert_eq!(rpc(&s, "RESULT	begin	restore"), "OK");
+        assert_eq!(first.read(&mut [0]).unwrap(), 0);
+        let mut second = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_ne!(receive(&mut second)["pillJob"], live["pillJob"]);
+        assert_eq!(rpc(&s, "RESULT	cancelled"), "OK");
+        assert_eq!(second.read(&mut [0]).unwrap(), 0);
+        s.output.lock().unwrap().rc = Some(0);
+        s.wake.notify_all();
+        handle.join().unwrap();
     }
 
     #[test]

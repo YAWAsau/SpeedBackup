@@ -356,6 +356,26 @@ public final class TelephonyUtil {
         return out.toString();
     }
 
+    // A clone may have no telephony stack. Inspect package metadata only.
+    // Never use another profile's resolver or infer absence from a null cursor.
+    static boolean missingCloneGroup(android.content.Context context,Object info,String group) {
+        if(FIXTURE || targetUser!=999)return false;
+        try {
+            if(!"android.os.usertype.profile.CLONE".equals(info.getClass().getField("userType").get(info)))return false;
+            Object pm=context.getPackageManager();
+            java.lang.reflect.Method resolve=pm.getClass().getMethod("resolveContentProviderAsUser",String.class,int.class,int.class);
+            int flags=android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS
+                |android.content.pm.PackageManager.MATCH_DIRECT_BOOT_AWARE
+                |android.content.pm.PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
+            for(String authority:group.equals("messages")?fields("sms mms"):fields("call_log")) {
+                if(resolve.invoke(pm,authority,flags,targetUser)!=null)return false;
+            }
+            return true;
+        } catch(ReflectiveOperationException | RuntimeException unknown) {
+            return false;
+        }
+    }
+
     public static void main(String[] args) {
         int rc=0;
         try {
@@ -367,8 +387,17 @@ public final class TelephonyUtil {
                 HiddenApiBypassBridge.installExemptionsOnce();
                 android.content.Context context=HiddenApiHelper.getContext();
                 android.os.UserManager users=(android.os.UserManager)context.getSystemService(android.content.Context.USER_SERVICE);
-                if(users.getClass().getMethod("getUserInfo",int.class).invoke(users,targetUser)==null)throw new IOException("USER_NOT_FOUND");
+                Object info=users.getClass().getMethod("getUserInfo",int.class).invoke(users,targetUser);
+                if(info==null)throw new IOException("USER_NOT_FOUND");
                 if(!users.isUserUnlocked(android.os.UserHandleHidden.of(targetUser)))throw new IOException("USER_LOCKED_OR_STOPPED");
+                if(command.equals("availability")) {
+                    if(missingCloneGroup(context,info,group)) {
+                        System.err.println("TELEPHONY_CLONE_ABSENT "+group);
+                        System.exit(21);
+                        return;
+                    }
+                    return;
+                }
                 resolver=new FakeContext(context,true,targetUser,targetUser!=0).getContentResolver();
             }
             switch(command) {

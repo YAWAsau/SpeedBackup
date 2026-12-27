@@ -1,4 +1,4 @@
-//! A single attempt owner binds producer status, guard evidence and publication.
+//! Archive producer receipts and publication. The app owner manages process protection.
 use super::*;
 use crate::native_ui::env;
 use crate::speedscan::{archive_pipeline, archive_receipts};
@@ -10,8 +10,7 @@ pub(in super::super) mod diagnostics;
 pub(in super::super) fn excluded_children(policy: &str) -> &'static [&'static str] {
     match policy {
         "hma" => &[],
-        "user" | "user_de" => &[".ota", "cache", "lib", "code_cache", "no_backup"],
-        _ => &["cache", "QQ", "Telegram"],
+        _ => crate::speedscan::tar_input::excluded_children(!matches!(policy, "user" | "user_de")),
     }
 }
 // Only the Android owner CE alias is trusted. Never resolve app-controlled links.
@@ -97,6 +96,30 @@ fn private_file(path: &Path) -> Result<fs::File> {
         .create_new(true)
         .open(path)
 }
+// Only an in-process Entry with a private staging directory has a later
+// publish_local barrier. A standalone pack publishes its destination here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LocalTarget {
+    Final,
+    PendingEntry,
+}
+fn local_target(out: &Path, final_base: Option<&Path>) -> LocalTarget {
+    let Some(base) = final_base else { return LocalTarget::Final };
+    let Some(stage) = out.parent() else { return LocalTarget::Final };
+    if stage.parent() != base.parent() || out.file_name() != base.file_name() {
+        return LocalTarget::Final;
+    }
+    let Some(name) = stage.file_name().and_then(|s| s.to_str()) else { return LocalTarget::Final };
+    let id = name.strip_prefix(".apk_pending_").or_else(|| name.strip_prefix(".data_pending_"));
+    if id.is_some_and(|s| s.len() == 36 && s.bytes().enumerate().all(|(i, c)| {
+        if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
+    })) {
+        LocalTarget::PendingEntry
+    } else {
+        LocalTarget::Final
+    }
+}
+
 struct Local {
     part: Pending,
     dest: PathBuf,
@@ -120,7 +143,7 @@ impl Local {
     fn size(&self) -> Result<u64> {
         Ok(self.file.metadata()?.len())
     }
-    fn publish(&self) -> Result<u64> {
+    fn publish(&self, target: LocalTarget) -> Result<u64> {
         let bytes = self.size()?;
         if bytes == 0 {
             return Err(invalid());
@@ -129,7 +152,12 @@ impl Local {
             .set_permissions(fs::Permissions::from_mode(0o600))?;
         self.file.sync_all()?;
         fs::rename(&self.part.0, &self.dest)?;
-        fs::File::open(self.dest.parent().ok_or_else(invalid)?)?.sync_all()?;
+        // The inode is durable in both cases. A pending name is never a
+        // recovery source. The previous archive remains valid until the
+        // incomplete fence is durable and publish_local replaces it.
+        if target == LocalTarget::Final {
+            fs::File::open(self.dest.parent().ok_or_else(invalid)?)?.sync_all()?;
+        }
         Ok(bytes)
     }
 }
@@ -144,18 +172,6 @@ fn setting(name: &str, default: &str) -> String {
         value
     }
 }
-fn tainted(j: &Session) -> String {
-    let root = env("SPEEDBACKUP_RUN_TMPDIR");
-    let path = if root.is_empty() {
-        j.tmp
-    } else {
-        Path::new(&root)
-    };
-    flag(backup::tainted(
-        path,
-        !matches!(env("_GUARD_LIFECYCLE_VERIFIED_FAILURE").as_str(), "" | "0"),
-    ))
-}
 #[test]
 fn changed_as_read_retries_only_once_for_directory() {
     assert_eq!(receipt(1, 75, true, true), (1, true));
@@ -168,18 +184,33 @@ fn changed_as_read_retries_only_once_for_directory() {
         assert_eq!(receipt(rc, 75, first, dir), (rc, false));
     }
 }
-// Unfrozen tar has no freezer lease. The transport and fingerprint
-// independently validate their results; never replay a completed upload
-// solely because the menu daemon restarted.
-fn requires_backup_fence(guard: bool, frozen: bool) -> bool {
-    guard && frozen
+#[test]
+fn producer_success_and_fatal_status_are_not_warning_decisions() {
+    for decision in [0, 1, 75] {
+        assert_eq!(receipt(0, decision, true, true), (0, false));
+        assert_eq!(receipt(2, decision, true, true), (2, false));
+    }
+}
+
+fn local_changed_retry(policy: &str, stream: bool, round: usize, prior_changed: bool) -> bool {
+    !stream && round == 1 && prior_changed && matches!(policy, "data" | "obb" | "media" | "custom")
 }
 #[test]
-fn only_frozen_archive_requires_daemon_continuity() {
-    assert!(!requires_backup_fence(true, false));
-    assert!(requires_backup_fence(true, true));
-    assert!(!requires_backup_fence(false, false));
+fn changed_warning_is_only_for_repeated_local_external_changes() {
+    for policy in ["data", "obb", "media", "custom"] {
+        assert!(local_changed_retry(policy, false, 1, true));
+        assert!(!local_changed_retry(policy, true, 1, true));
+        assert!(!local_changed_retry(policy, false, 0, true));
+        assert!(!local_changed_retry(policy, false, 1, false));
+    }
+    for policy in ["user","user_de","hma","apk","unknown"] {
+        assert!(!local_changed_retry(policy, false, 1, true));
+    }
 }
+fn disabled_retry(value: &str) -> bool {
+    matches!(value, "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF" | "disable" | "DISABLE")
+}
+
 fn receipt(rc: u8, decision: i32, first: bool, dir: bool) -> (u8, bool) {
     match (rc, decision) {
         (1, 0) => (0, false),
@@ -195,11 +226,10 @@ pub(in super::super) struct Metrics {
 }
 use super::super::backup::ledger::Journal;
 struct Plan<'a> {
+    final_base: &'a Path,
     fingerprint: Option<backup::Fingerprint<'a>>,
     journal: &'a Journal<'a>,
     hint: &'a str,
-    last: bool,
-    owner: Option<&'a guard::BackupGuard<'a>>,
 }
 fn attempt(
     j: &Session,
@@ -219,11 +249,8 @@ fn attempt(
         origin,
         worker: worker.as_deref(),
     });
-    let last = plan
-        .as_ref()
-        .map_or_else(|| env("SB_LAST_LOCAL_READ") == "1", |p| p.last);
     let hint = plan.as_ref().map_or_else(
-        || env("SPEEDBACKUP_ZSTD_PLAN_BYTES_RET"),
+        || crate::session_config::options().opt_speedbackup_zstd_plan_bytes_ret().to_owned(),
         |p| p.hint.to_owned(),
     );
     let tar = comp.eq_ignore_ascii_case("tar");
@@ -255,8 +282,8 @@ fn attempt(
     let enabled = setting("SPEEDBACKUP_TAR_CHANGED_XLOG_SOFT_OK", "1");
     let retry = setting("SPEEDBACKUP_TAR_CHANGED_RETRY", "1");
     let allow = dir && !matches!(policy.as_str(), "hma" | "user" | "user_de");
+    let mut prior_changed = false;
     let mut original = 125;
-    let mut observer = None;
     for round in 0..2 {
         let perf_path = j.tmp.join(format!(
             ".stream_entry_perf_{}_{}.tsv",
@@ -294,62 +321,18 @@ fn attempt(
         )?;
         let raw = log.path()?.to_owned();
         *trace = Some(log);
-        if dir && round == 0 {
-            let stage = if stream {
-                "backup-dir-stream"
-            } else {
-                "backup-dir-local"
-            };
-            observer = Some(guard::PayloadObserver::start(j, pkg, label, entry, stage));
-        }
         let start = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_millis()
             .to_string();
-        if round == 0
-            && matches!(
-                policy.as_str(),
-                "data" | "obb" | "media" | "user" | "user_de"
-            )
-            && plan.as_ref().is_some_and(|p| {
-                p.fingerprint.is_none() && p.owner.is_some_and(|owner| owner.frozen())
-            })
-        {
-            backup::frozen_entry();
-        }
-        let daemon_guard =
-            dir && !pkg.is_empty() && plan.is_some() && !env("SB_ROOT_SOCKET").is_empty();
-        let frozen = plan
-            .as_ref()
-            .and_then(|p| p.owner)
-            .is_some_and(|o| o.frozen());
-        let check = |previous, phase| {
-            crate::speedscan::daemon_health::TaskFence::check(
-                previous,
-                frozen,
-                false,
-                phase,
-                || startup::running().unwrap_or(false),
-            )
-        };
-        let fence = if requires_backup_fence(daemon_guard, frozen) {
-            match check(None, "backup_begin") {
-                Ok(f) => Some(f),
-                Err(_) => {
-                    if let Some(p) = &plan {
-                        p.journal.reason("freezer_guard_invalid");
-                    }
-                    return Ok(if startup::running()? { 74 } else { 130 });
-                }
-            }
-        } else {
-            None
-        };
         let before = plan
             .as_ref()
             .and_then(|p| p.fingerprint)
             .map(|probe| (probe, probe.timed_snapshot(entry, false, round)));
+        if policy == "custom" {
+            crate::native_ui::archive_event("WEBUI_EVENT ETA_MEDIA_IO\tbegin\n");
+        }
         original = if let Some(local) = &local {
             let log = fs::OpenOptions::new()
                 .append(true)
@@ -373,128 +356,94 @@ fn attempt(
             params.extend(settings);
             staged_upload::archive_rc(j, &params, binding).unwrap_or(125)
         };
-        // Compare before any early release, including streamed WebDAV.
         let change = before
             .and_then(|(probe, state)| probe.compare(state, pkg, entry, round).then_some(probe));
-        let guard = tainted(j);
         let ready = match &local {
             Some(file) => file.size()? > 0,
             None => true,
         };
+        // Our patched tar returns 0 for verified directory timestamp noise.
+        // Require two change-only receipts, then verify the local archive before publishing.
         let decision = if original == 1 {
-            archive_receipts::decision(&[
-                perf.clone(),
-                comp.clone(),
-                flag(stream),
-                raw.clone(),
-                pkg.clone(),
-                entry.clone(),
-                enabled.clone(),
-                flag(allow),
-                retry.clone(),
-                guard.clone(),
-                flag(ready),
-            ])
+            archive_receipts::decision_request(archive_receipts::ArchiveDecision {
+                perf: &perf,
+                comp: &comp,
+                stream: &flag(stream),
+                raw: &raw,
+                pkg: &pkg,
+                entry: &entry,
+                enabled: &enabled,
+                allow: &flag(allow),
+                retry: &retry,
+                accept_warning: local_changed_retry(policy, stream, round, prior_changed),
+                payload: &flag(ready),
+            })
             .unwrap_or(1)
         } else {
             1
         };
         let (mut result, retry_now) = receipt(original, decision, round == 0, dir);
-        let mut finalize = |mode: &str, status: u8, guard: &str| {
-            staged_upload::finalize_rc(
+        if policy == "custom" {
+            crate::native_ui::archive_event(if result == 0 {
+                "WEBUI_EVENT ETA_MEDIA_IO\tend\n"
+            } else {
+                "WEBUI_EVENT ETA_MEDIA_IO\tfailed\n"
+            });
+        }
+        let mut finalize = |mode: &str, status: u8| {
+            staged_upload::finalize_rc_request(
                 j,
-                &[
-                    mode.into(),
-                    rb.clone(),
-                    comp.clone(),
-                    raw.clone(),
-                    start.clone(),
-                    status.to_string(),
-                    perf.clone(),
-                    origin.clone(),
-                    source.clone(),
-                    pkg.clone(),
-                    label.clone(),
-                    entry.clone(),
-                    guard.into(),
-                    enabled.clone(),
-                ],
+                staged_upload::FinalizeUpload {
+                    mode,
+                    rb: &rb,
+                    comp: &comp,
+                    raw: &raw,
+                    start: &start,
+                    status: &status.to_string(),
+                    perf: &perf,
+                    origin: &origin,
+                    path: &source,
+                    pkg: &pkg,
+                    label: &label,
+                    entry: &entry,
+                    accept_warning: false,
+                    enabled: &enabled,
+                },
                 metrics,
             )
         };
-        if let Some(old) = fence.filter(|_| matches!(original, 0 | 1)) {
-            let after = check(Some(old), "backup_end");
-            if after.as_ref().ok() != Some(&old) {
-                if stream {
-                    finalize("discard", 1, &guard)?;
-                }
-                if let Some(p) = &plan {
-                    p.journal.reason("freezer_guard_invalid");
-                }
-                if let Some(active) = observer.as_mut() {
-                    active.stop(74)
-                }
-                return Ok(if startup::running()? { 74 } else { 130 });
+        let tar_error = matches!(original, 1 | 2) && result != 0
+            && round == 0 && !disabled_retry(&retry)
+            && archive_receipts::tar_failed(&perf, original, stream, !tar).unwrap_or(false);
+        if (retry_now || tar_error) && (!stream || !j.failed_transfer()?) && startup::running()? {
+            prior_changed = retry_now;
+            if stream {
+                finalize("discard", 1)?;
             }
-        }
-        if retry_now && (!stream || !j.failed_transfer()?) {
             if let Some(p) = &plan {
-                p.journal.retry()?;
+                if retry_now { p.journal.retry()?; }
+                else { p.journal.retry_reason("retry_tar_error")?; }
             }
-            if guard == "0"
-                && guard::archive_barrier(
-                    j,
-                    pkg,
-                    entry,
-                    true,
-                    plan.as_ref()
-                        .and_then(|p| p.owner)
-                        .is_some_and(|o| o.frozen()),
-                )?
-                && tainted(j) == "0"
-            {
-                if let Some(raw) = trace.take().as_mut() {
-                    raw.end(1, &format!("rb={rb} attempt=1 retry=changed-as-read"));
-                }
-                if stream {
-                    finalize("discard", 1, &guard)?;
-                }
-                continue;
+            if let Some(raw) = trace.take().as_mut() {
+                raw.end(original, &format!("rb={rb} attempt=1 retry=tar_error"));
             }
-            result = 74;
-            original = 74;
+            log::warn!("TAR_ENTRY_RETRY pkg={pkg} entry={entry} rc={original}");
+            let delay = crate::session_config::options().opt_speedbackup_tar_changed_retry_sleep()
+                .parse::<u64>().unwrap_or(1);
+            let start = std::time::Instant::now();
+            while let Some(left) = std::time::Duration::from_secs(delay).checked_sub(start.elapsed()) {
+                if !startup::running()? { return Ok(130); }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+            }
+            if !startup::running()? { return Ok(130); }
+            continue;
         }
         // Only the last attempt may notify. The existing retry/discard path
         // above owns replay. Never re-upload a successful stream for a hint.
         if let Some(probe) = change {
-            probe.warn_once(ui);
+            probe.warn_once(|color, text| ui((log::Level::Warn, color), text));
         }
-        if stream && dir && original == 0 && j.protocol == "webdav" && last {
-            let cmd = if tar { "tar" } else { "zstd" };
-            if archive_receipts::check(&["ready".into(), perf.clone(), cmd.into()]).unwrap_or(false)
-            {
-                if let Some(owner) = plan.as_ref().and_then(|p| p.owner) {
-                    let _ = super::super::log(&format!(
-                        "APP_LOCAL_READ_RELEASE_ARM package={pkg} entry={entry} producer={cmd}"
-                    ));
-                    if let Err(e) = owner.finish(true) {
-                        let _ = super::super::log(&format!(
-                            "APP_LOCAL_READ_RELEASE_PARTIAL package={pkg} kind={:?}",
-                            e.kind()
-                        ));
-                    }
-                }
-            }
-        }
-        if let Some(active) = observer.as_mut() {
-            active.stop(original)
-        }
-        let after = tainted(j);
-        let guard = if guard == "0" { after } else { guard };
         if let Some(file) = local {
-            if original == 1 && guard != "0" {
-                result = 1;
-            }
             if result == 0 && !startup::running()? {
                 result = 130;
             }
@@ -504,12 +453,12 @@ fn attempt(
                 ui_raw(
                     "1",
                     &format!(
-                        "{}{}",
+                        "{} {}",
                         tr("校驗"),
                         text(Path::new(file.dest.file_name().ok_or_else(invalid)?))?
                     ),
                 )?;
-                if archive_receipts::verify(text(&file.part.0)?, tools, &env("SPEED_DEBUG_RUN_DIR"))
+                if archive_receipts::verify(text(&file.part.0)?, tools, &crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default())
                     .is_err()
                 {
                     if let Some(p) = &plan {
@@ -520,10 +469,8 @@ fn attempt(
                 if !startup::running()? {
                     return Ok(130);
                 }
-                if original == 1 && tainted(j) != "0" {
-                    return Ok(1);
-                }
-                let stored = file.publish()?.to_string();
+                let target = local_target(base, plan.as_ref().map(|p| p.final_base));
+                let stored = file.publish(target)?.to_string();
                 let input = if tar {
                     stored.clone()
                 } else {
@@ -537,12 +484,12 @@ fn attempt(
                     input,
                     stream: false,
                 });
-                if original == 1 && change.is_none() {
-                    ui("0", "備份完成；來源檔案在讀取期間變動，已記錄為警告")?;
+                if original == 1 && local_changed_retry(policy, stream, round, prior_changed) {
+                    ui((log::Level::Warn, "0"), "備份完成；來源檔案在讀取期間變動，已記錄為警告")?;
                 }
             }
         } else {
-            result = finalize(if dir { "dir" } else { "glob" }, original, &guard)?;
+            result = finalize(if dir { "dir" } else { "glob" }, original)?;
         }
         return Ok(result);
     }
@@ -580,6 +527,49 @@ mod tests {
         }
     }
     #[test]
+    fn only_owned_entry_stages_defer_the_parent_barrier() {
+        let base = Path::new("/backup/App/apk");
+        let id = "12345678-1234-1234-1234-123456789012";
+        for kind in ["apk", "data"] {
+            let stage = Path::new("/backup/App").join(format!(".{kind}_pending_{id}/apk"));
+            assert_eq!(local_target(&stage, Some(base)), LocalTarget::PendingEntry);
+            assert_eq!(local_target(&stage, None), LocalTarget::Final);
+            for other in ["/backup/Other/apk", "/backup/App/other"] {
+                assert_eq!(local_target(&stage, Some(Path::new(other))), LocalTarget::Final);
+            }
+        }
+        for path in ["/backup/App/apk", "/backup/App/.apk_pending_x/apk", "/backup/App/tmp/apk"] {
+            assert_eq!(local_target(Path::new(path), Some(base)), LocalTarget::Final);
+        }
+    }
+
+    #[test]
+    fn interrupted_entry_never_replaces_published_archive() -> Result {
+        let tmp = Scope::child(&std::env::temp_dir(), "pending-test")?;
+        let folder = &tmp.0;
+        let stage = folder.join(".data_pending_12345678-1234-1234-1234-123456789012");
+        fs::create_dir(&stage)?;
+        let base = folder.join("user");
+        let live = folder.join("user.tar");
+        fs::write(&live, b"previous")?;
+        let dest = stage.join("user.tar");
+        {
+            let mut part = Local::open(dest.clone())?;
+            part.file.write_all(b"new")?;
+            let target = local_target(&stage.join("user"), Some(&base));
+            assert_eq!(target, LocalTarget::PendingEntry);
+            assert_eq!(part.publish(target)?, 3);
+        }
+        assert!(publish_local(&dest, &base, true, || Ok(false)).is_err());
+        assert_eq!(fs::read(&live)?, b"previous");
+        assert!(!folder.join("user.tar.incomplete").try_exists()?);
+        publish_local(&dest, &base, true, || Ok(true))?;
+        assert_eq!(fs::read(&live)?, b"new");
+        assert!(folder.join("user.tar.incomplete").is_file());
+        Ok(())
+    }
+
+    #[test]
     fn parts_and_apk_arguments_are_isolated() -> Result {
         use std::os::unix::fs::symlink;
         let tmp = Scope::child(&std::env::temp_dir(), "pack")?;
@@ -588,14 +578,14 @@ mod tests {
         fs::write(&dest, b"previous")?;
         {
             let mut part = Local::open(dest.clone())?;
-            assert!(part.publish().is_err());
+            assert!(part.publish(LocalTarget::Final).is_err());
             part.file.write_all(b"unpublished")?;
         }
         assert_eq!(fs::read(&dest)?, b"previous");
         {
             let mut part = Local::open(dest.clone())?;
             part.file.write_all(b"payload")?;
-            assert_eq!(part.publish()?, 7);
+            assert_eq!(part.publish(LocalTarget::Final)?, 7);
         }
         assert_eq!(fs::read(&dest)?, b"payload");
         assert_eq!(fs::metadata(&dest)?.permissions().mode() & 0o777, 0o600);
@@ -727,7 +717,6 @@ impl Entry<'_> {
         self,
         j: &Session,
         journal: &Journal<'_>,
-        owner: Option<&guard::BackupGuard<'_>>,
     ) -> Result<(u8, Option<Metrics>)> {
         let key = text(Path::new(self.base.file_name().ok_or_else(invalid)?))?;
         let scope = Scope::child(j.root, "entry")?;
@@ -740,6 +729,8 @@ impl Entry<'_> {
             accounting: Default::default(),
             sizes: Default::default(),
             resume: Default::default(),
+            config: crate::session_config::current(),
+            smb_reader: Default::default(),
             roots: Default::default(),
             restore_docs: Default::default(),
             dav_delete: Default::default(),
@@ -773,33 +764,22 @@ impl Entry<'_> {
         let origin = self.origin;
         let remote = if self.stream { app } else { "" };
         let progress =
-            env("SPEEDBACKUP_TAR_PROGRESS") != "0" && env("_SPEEDBACKUP_TAR_PROGRESS_READY") == "1";
-        if owner.is_some_and(|guard| !guard.owns(pkg)) {
-            return Err(invalid());
-        }
+            crate::session_config::current().progress_ready;
         if progress {
             crate::eventwait::tty_session::flush_archive()
-        }
-        if self.policy != "apk"
-            && !guard::archive_barrier(j, pkg, key, false, owner.is_some_and(|o| o.frozen()))?
-        {
-            journal.reason("guard_not_quiescent");
-            ui("0", &format!("{} {key} {}", tr("備份"), tr("數據")))?;
-            return Ok((74, None));
         }
         let mut metrics = None;
         let result = (|| -> Result<u8> {
             journal.reason("archive_failed");
             journal.begin()?;
-            let debug = if env("SPEED_DEBUG_ENABLE") == "1" {
-                env("SPEED_DEBUG_MAIN_LOG")
+            let debug = if crate::session_config::current().speed_debug_enable == "1" {
+                crate::session_config::options().opt_speed_debug_main_log().to_owned()
             } else {
                 String::new()
             };
             let hms = crate::speedscan::debug_archive::local_stamp().unwrap_or_default();
             let clock = hms.split_once(' ').map_or("unknown", |(_, time)| time);
             let hint = journal.hint();
-            let last = super::super::backup::Sizes::get(j).final_read(pkg, app, key);
             let mut fields = [
                 self.policy,
                 text(self.out)?,
@@ -818,9 +798,9 @@ impl Entry<'_> {
             ]
             .map(str::to_owned)
             .to_vec();
-            if env("SPEED_DEBUG_ENABLE") == "1" {
+            if crate::session_config::current().speed_debug_enable == "1" {
                 if !pkg.is_empty() && !hint.is_empty() && hint != "-" {
-                    log(&format!(
+                    log(log::Level::Info, &format!(
                         "PACK_PLAN_CACHE_HIT pkg={pkg} entry={key} reason=pre"
                     ))?;
                 } else {
@@ -840,11 +820,10 @@ impl Entry<'_> {
                 &task,
                 &fields,
                 Some(Plan {
+                    final_base: self.base,
                     fingerprint: self.fingerprint,
                     journal,
                     hint,
-                    last,
-                    owner,
                 }),
                 &mut metrics,
                 &mut trace,
@@ -864,15 +843,15 @@ impl Entry<'_> {
                 return Err(error("empty archive receipt"));
             }
             let summary = if self.stream {
-                archive_receipts::stream_summary(&[
-                    key.into(),
-                    comp.to_string(),
-                    identity.to_string(),
-                    m.key.clone(),
-                    m.input.clone(),
-                    m.stored.clone(),
-                    origin.to_string(),
-                ])
+                archive_receipts::stream_summary_request(archive_receipts::StreamSummary {
+                    entry: key,
+                    compression: comp,
+                    expected: &identity,
+                    actual: &m.key,
+                    input: &m.input,
+                    output: &m.stored,
+                    source: origin,
+                })
             } else {
                 let tar = comp.eq_ignore_ascii_case("tar");
                 let stage = format!(
@@ -889,7 +868,7 @@ impl Entry<'_> {
                     let _ = ui_raw("1", &message);
                 }
                 if self.stream {
-                    let _=log(&format!("STREAM_UPLOAD_SIZE_UI entry={key} originBytes={} sentBytes={} comp={comp} source={}-stream-receipt",m.input,m.stored,j.protocol));
+                    let _=log(log::Level::Info, &format!("STREAM_UPLOAD_SIZE_UI entry={key} originBytes={} sentBytes={} comp={comp} source={}-stream-receipt",m.input,m.stored,j.protocol));
                 }
             }
             Ok(0)
@@ -897,7 +876,7 @@ impl Entry<'_> {
         let rc = match result {
             Ok(status) => status,
             Err(e) => {
-                let _ = log(&format!(
+                let _ = log(log::Level::Error, &format!(
                     "BACKUP_ARCHIVE_ERROR entry={key} kind={:?} errno={:?}",
                     e.kind(),
                     e.raw_os_error()
@@ -906,7 +885,7 @@ impl Entry<'_> {
             }
         };
         if self.stream && rc != 0 && stream_interrupted(rc, startup::running().unwrap_or(false)) {
-            let _ = log(&format!(
+            let _ = log(log::Level::Error, &format!(
                 "STREAM_BACKUP_INTERRUPTED entry={key} originalRc={rc} action=stop_batch"
             ));
             j.stop_transfer(&identity, 130, "stream_interrupted")?;
@@ -939,10 +918,10 @@ impl Entry<'_> {
                 &self.names,
             );
             if let Err(e) = diagnostics::failure(j, &self, journal, key, rc, trace.as_ref()) {
-                let _ = log(&format!("TAR_ERROR_RECORD_FAILED kind={:?}", e.kind()));
+                let _ = log(log::Level::Warn, &format!("TAR_ERROR_RECORD_FAILED kind={:?}", e.kind()));
             }
         }
-        if self.policy == "custom" && !env("SPEED_DEBUG_RUN_DIR").is_empty() {
+        if self.policy == "custom" && !crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default().is_empty() {
             let end = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -974,7 +953,7 @@ impl Entry<'_> {
                     &format!("comp={comp} outSize={stored}"),
                 ],
             );
-            let _ = log(&report);
+            let _ = log(crate::sblog::outcome(rc == 0), &report);
         }
         if self.stream && rc != 0 {
             for (name, line) in [
@@ -1004,7 +983,7 @@ impl Entry<'_> {
             };
             if rc == 0 {
                 let _ = ui_raw("1", &format!("{title} · {}", tr("成功")));
-                let _ = log(&format!("OK: {title}"));
+                let _ = log(log::Level::Info, &format!("OK: {title}"));
             } else {
                 ui_raw(
                     "0",
@@ -1013,7 +992,7 @@ impl Entry<'_> {
                         tr("失敗，請檢查資料夾是否可讀及儲存位置是否可用")
                     ),
                 )?;
-                log(&format!("FAIL: {title}"))?;
+                log(log::Level::Error, &format!("FAIL: {title}"))?;
                 crate::native_ui::session_notify(
                     "info",
                     "0",

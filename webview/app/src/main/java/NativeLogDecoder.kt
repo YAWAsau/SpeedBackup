@@ -5,13 +5,15 @@ import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 
 /** Incremental UTF-8 and terminal escape parser; no HTML interpretation. */
-internal class NativeLogDecoder(private val log:(String,List<Run>)->Unit,private val progress:(String)->Unit,startOffset:Long=0,skipIconTail:Boolean=false){
+internal class NativeLogDecoder(private val log:(String,List<Run>,Int?)->Unit,private val progress:(String)->Unit,startOffset:Long=0,skipIconTail:Boolean=false){
     private val iconPrefix="WEBUI_EVENT OVERLAY_ICON\t"
     // The producer permits 64 KiB of Base64, plus the package name and envelope.
     private val maxIconRecord=65536+512
     private var iconRecord=false
     private var discardIcon=skipIconTail
     var position:Long=startOffset;private set
+    private var lineStart=startOffset
+    private var severity:Int?=null
     data class Run(var text:String,val color:Long,val weight:Int)
     private val decoder=Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPLACE).onUnmappableCharacter(CodingErrorAction.REPLACE)
     private var carry=ByteArray(0)
@@ -23,15 +25,18 @@ internal class NativeLogDecoder(private val log:(String,List<Run>)->Unit,private
     private var cr=false
     private var color=0L
     private var bold=false
-    fun reset(startOffset:Long=0){iconRecord=false;discardIcon=false;position=startOffset;decoder.reset();carry=ByteArray(0);line=StringBuilder();runs.clear();escape="";osc=false;cr=false;color=0;bold=false}
+    fun reset(startOffset:Long=0){iconRecord=false;discardIcon=false;position=startOffset;lineStart=startOffset;severity=null;decoder.reset();carry=ByteArray(0);line=StringBuilder();runs.clear();escape="";osc=false;cr=false;color=0;bold=false}
     fun bytes(bytes:ByteArray,end:Boolean=false){
         val input=ByteBuffer.wrap(carry+bytes);val out=CharBuffer.allocate(input.remaining()+2)
         decoder.decode(input,out,end);carry=ByteArray(input.remaining()).also{input.get(it)}
         if(end)decoder.flush(out)
         out.flip();consume(out.toString())
-        if(end){if(!iconRecord && !discardIcon)flush() else {line.setLength(0);iconRecord=false;discardIcon=false};decoder.reset();carry=ByteArray(0)}
+        if(end){if(!iconRecord && !discardIcon)flush() else {line.setLength(0);iconRecord=false;discardIcon=false};endLine();decoder.reset();carry=ByteArray(0)}
     }
-    private fun flush(){if(line.isNotBlank())log(line.toString(),runs.map{Run(it.text.toString(),it.color,it.weight)});line=StringBuilder();runs=mutableListOf()}
+    // A long physical line may be displayed as several bounded rows. Only
+    // a real record boundary resets its level, never a colour change or wrap.
+    private fun endLine(){severity=null;lineStart=position}
+    private fun flush(){if(line.isNotBlank())log(line.toString(),runs.map{Run(it.text.toString(),it.color,it.weight)},severity);line=StringBuilder();runs=mutableListOf()}
     private fun rgb(r:Int,g:Int,b:Int)=0xff000000L or (r.toLong() shl 16) or (g.toLong() shl 8) or b.toLong()
     private fun sgr(value:String){
         val args=value.split(';').map{it.toIntOrNull()?:0};var i=0
@@ -47,7 +52,8 @@ internal class NativeLogDecoder(private val log:(String,List<Run>)->Unit,private
         if(discardIcon || iconRecord){
             if(ch=='\n'){
                 // The event callback also advances the visible row's archive cursor.
-                log(if(discardIcon)iconPrefix else line.toString(),emptyList())
+                log(if(discardIcon)iconPrefix else line.toString(),emptyList(),null)
+                endLine()
                 discardIcon=false;iconRecord=false;line.setLength(0);cr=false
             }else if(!discardIcon && ch!='\r'){
                 if(line.length<maxIconRecord)line.append(ch) else {line.setLength(0);discardIcon=true}
@@ -57,12 +63,25 @@ internal class NativeLogDecoder(private val log:(String,List<Run>)->Unit,private
         if(osc){if(ch=='\u0007'||(escape=="\u001b"&&ch=='\\')){osc=false;escape=""}else escape=if(ch=='\u001b')ch.toString() else "";continue}
         if(escape.isNotEmpty()){
             escape+=ch
-            if(escape=="\u001b]"){osc=true;escape=""}else if(escape.length==2&&ch!='[')escape="" else if(escape.startsWith("\u001b[")&&escape.length>2&&ch in '@'..'~'){if(ch=='m')sgr(escape.substring(2,escape.length-1));escape=""}else if(escape.length>128)escape=""
+            if(escape=="\u001b]"){osc=true;escape=""}else if(escape.length==2&&ch!='[')escape="" else if(escape.startsWith("\u001b[")&&escape.length>2&&ch in '@'..'~'){
+                if(ch=='m')sgr(escape.substring(2,escape.length-1))
+                // native_ui::console_frame. Accept only the first bytes of the
+                // record, never an escape inside a package name or message.
+                if(ch=='z' && position-lineStart==escape.length.toLong()){
+                    severity=when(escape){
+                        "\u001b[>51;0z"->0
+                        "\u001b[>51;1z"->1
+                        "\u001b[>51;2z"->2
+                        else->null
+                    }
+                }
+                escape=""
+            }else if(escape.length>128)escape=""
             continue
         }
         if(ch=='\u001b'){escape=ch.toString();continue}
         if(ch=='\r'){progress(line.toString());cr=true;continue}
-        if(ch=='\n'){flush();cr=false;continue}
+        if(ch=='\n'){flush();endLine();cr=false;continue}
         if(cr){line=StringBuilder();runs=mutableListOf();cr=false}
         if(ch=='\b'){if(line.isNotEmpty())line.deleteCharAt(line.length-1);runs.lastOrNull()?.let{if(it.text.isNotEmpty())it.text.deleteCharAt(it.text.length-1);if(it.text.isEmpty())runs.removeAt(runs.lastIndex)};continue}
         if(ch=='\t'||ch>=' '){line.append(ch)

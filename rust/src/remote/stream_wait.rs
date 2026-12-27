@@ -177,6 +177,15 @@ fn monitor(
     let [mode, id, identity, rest @ ..] = args else {
         return Err(2);
     };
+    watch(mode, id, identity, rest, emit, owned_extract)
+}
+pub(crate) fn terminate(id: &str, identity: &str) -> Result<(), i32> {
+    watch("terminate-job", id, identity, &[], emit_pipeline_event, None).map(drop)
+}
+fn watch(
+    mode: &str, id: &str, identity: &str, rest: &[String],
+    emit: fn(EmitPipelineEventArgs<'_>), owned_extract: Option<&mut OwnedChild>,
+) -> Result<i32, i32> {
     let pid = parse_pid_arg_strict(id)
         .filter(|v| *v > 1 && *v != std::process::id() as i32)
         .ok_or(2)?;
@@ -187,11 +196,11 @@ fn monitor(
     if matches!(state, 'Z' | 'X') {
         return Ok(0);
     }
-    match mode.as_str() {
+    match mode {
         "terminate-job" => {
             if !identity.is_empty() {
                 let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| 75)?;
-                if boot.trim().is_empty() || *identity != format!("{}:{stamp}", boot.trim()) {
+                if boot.trim().is_empty() || identity != format!("{}:{stamp}", boot.trim()) {
                     return Err(73);
                 }
             }

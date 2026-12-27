@@ -10,6 +10,11 @@ mod installer;
 use crate::speedscan::restore_report::Trace;
 #[derive(Default)]
 pub(super) struct Run {
+    // One-based selection index in both the controller and local workers.
+    // Zero keeps unrelated extracts (including standalone media) out of app ETA.
+    // Read-only ETA hints. Never used to validate content or bound a transfer.
+    pub(super) eta_inputs: RefCell<std::collections::BTreeMap<String, u64>>,
+    pub(super) eta_index: std::cell::Cell<usize>,
     pub(super) rescue: std::cell::OnceCell<serde_json::Value>,
     pub(super) plan: std::cell::OnceCell<Projection>,
     cache: restore_metadata::Cache,
@@ -22,6 +27,7 @@ pub(super) struct Run {
     apk: RefCell<PathBuf>,
     pub(super) release_uncertain: std::cell::Cell<bool>,
     pub(super) roles: std::cell::OnceCell<[String; 2]>,
+    pub(super) ime_selection: RefCell<Option<guard::ImeSelection>>,
     verify: RefCell<String>,
 }
 #[derive(Default)]
@@ -40,6 +46,8 @@ impl Run {
         self.report_failure(label, n, reason)
     }
     fn record_failure(&self, label: &str, n: u32, active: bool) {
+        // Aggregate count is separate from the item-specific reason below.
+        let _ = log(log::Level::Error, &format!("RESTORE_INCOMPLETE items={n} active={active}"));
         let first = !active || !self.current.replace(true);
         {
             let mut f = self.failures.borrow_mut();
@@ -53,7 +61,7 @@ impl Run {
         }
     }
     fn report_failure(&self, label: &str, n: u32, reason: &str) -> Result {
-        let _ = log(&format!(
+        let _ = log(log::Level::Error, &format!(
             "RESTORE_APP_PAYLOAD_INCOMPLETE app={label} item={reason} count={n}"
         ));
         ui_raw(
@@ -115,7 +123,7 @@ fn strict_restore_label() {
     }
 }
 fn precheck(dir: &Path, label: &str) -> Result {
-    let debug = PathBuf::from(crate::native_ui::env("SPEED_DEBUG_RUN_DIR"));
+    let debug = PathBuf::from(crate::session_config::current().speed_debug_run_dir.clone());
     if !dir.is_dir() || !debug.is_absolute() || !debug.is_dir() {
         return Ok(());
     }
@@ -151,7 +159,7 @@ fn precheck(dir: &Path, label: &str) -> Result {
         &mut || Ok(()),
     )?;
     if rc == 0 {
-        log(&format!(
+        log(log::Level::Info, &format!(
             "SPEEDSCAN_RESTORE_PRECHECK_OK label={label} dir={} out={out} policy=facts-only",
             dir.display()
         ))?;
@@ -199,7 +207,7 @@ fn app_notice(job: &Session, current: usize, total: usize) -> Result {
         index,
         &tr(&format!("恢復進度 {index}/{limit} {pct}%")),
     );
-    log(&format!(
+    log(log::Level::Info, &format!(
         "RESTORE_APPCOUNT_NOTIFY tag=105 idx={index} total={limit} pct={pct}"
     ))
 }
@@ -228,7 +236,7 @@ fn summary(
 ) -> Result {
     let elapsed = row.elapsed().as_secs();
     ui_raw(
-        "2",
+        (crate::sblog::outcome(!failed), "2"),
         &backup::display::elapsed(
             &format!(
                 "{label} {}",
@@ -246,7 +254,7 @@ fn summary(
         &progress_line(
             &index.to_string(),
             &total.to_string(),
-            !crate::native_ui::env("SPEEDBACKUP_CONSOLE_DIR").is_empty(),
+            !crate::session_config::current().console_dir.is_empty(),
         )?,
     )?;
     let elapsed = backup::display::elapsed(
@@ -526,12 +534,12 @@ fn recover_config_generation(target: &Path, entry: &str, prefix: &str, replacing
         let conflict = target.join(format!(".speedbackup-conflict-{entry}-{}", id.trim()));
         crate::speedscan::renameat2_noreplace(&dir, &conflict)?;
         fs::File::open(target)?.sync_all()?;
-        eprintln!(
+        log::warn!(
             "RESTORE_CONFIG_LEGACY_PRESERVED path={}",
             conflict.display()
         );
         let _ = ui(
-            "0",
+            (log::Level::Warn, "0"),
             &format!(
                 "已保留舊版設定衝突資料於 {}，確認不再需要後可手動清理。",
                 conflict.display()
@@ -539,7 +547,8 @@ fn recover_config_generation(target: &Path, entry: &str, prefix: &str, replacing
         );
         return Ok(());
     }
-    if !withdraw.is_empty() {
+    let withdrew = !withdraw.is_empty();
+    if withdrew {
         if !failed.try_exists()? {
             fs::create_dir(&failed)?;
         }
@@ -555,10 +564,14 @@ fn recover_config_generation(target: &Path, entry: &str, prefix: &str, replacing
         fs::File::open(&failed)?.sync_all()?;
         fs::File::open(target)?.sync_all()?;
     }
-    for (source, dest) in moves {
-        crate::speedscan::renameat2_noreplace(&source, &dest)?;
+    // A withdrawal already synced target. Keep the recovery barrier if
+    // anything was subsequently moved or we inherited an earlier run.
+    if !withdrew || !moves.is_empty() {
+        for (source, dest) in moves {
+            crate::speedscan::renameat2_noreplace(&source, &dest)?;
+        }
+        fs::File::open(target)?.sync_all()?;
     }
-    fs::File::open(target)?.sync_all()?;
     retire_config(target, entry, &dir)
 }
 
@@ -588,6 +601,29 @@ fn config_rescue_recovers_missing_and_keeps_conflicting_data() -> Result {
     fs::remove_dir(root)?;
     Ok(())
 }
+#[test]
+fn config_first_install_rollback_withdraws_only_the_journaled_inode() -> Result {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let root = std::env::temp_dir().join(format!("first-config-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let _lock = config_lock(&root)?;
+    let rescue = root.join(".speedbackup-recovery-hma-12345678-1234-1234-1234-123456789012");
+    fs::DirBuilder::new().mode(0o700).create(&rescue)?;
+    let live = root.join("hide_my_applist_1");
+    let other = root.join("hide_my_applist_2");
+    fs::create_dir(&live)?;
+    fs::create_dir(&other)?;
+    let m = fs::metadata(&live)?;
+    fs::write(rescue.join(".incoming"),
+        format!("{}\t{}\thide_my_applist_1\n", m.dev(), m.ino()))?;
+    recover_config(&root, "hma", "hide_my_applist_")?;
+    assert!(!live.try_exists()? && !rescue.try_exists()? && other.is_dir());
+    recover_config(&root, "hma", "hide_my_applist_")?;
+    assert!(other.is_dir());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn config_transaction_distinguishes_rollback_commit_and_legacy_collision() -> Result {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -676,12 +712,16 @@ fn publish_config(entry: &str, stage: &Path, target: &Path) -> Result {
         fs::rename(&draft, rescue.join(".incoming"))?;
         fs::File::open(&rescue)?.sync_all()?;
         fs::File::open(target)?.sync_all()?;
-        for path in old {
-            let saved = rescue.join(path.file_name().ok_or_else(invalid)?);
-            crate::speedscan::renameat2_noreplace(&path, &saved)?;
+        // The journal and target have just been synced under config_lock.
+        // No second barrier is necessary when no old directory was moved.
+        if !old.is_empty() {
+            for path in old {
+                let saved = rescue.join(path.file_name().ok_or_else(invalid)?);
+                crate::speedscan::renameat2_noreplace(&path, &saved)?;
+            }
+            fs::File::open(&rescue)?.sync_all()?;
+            fs::File::open(target)?.sync_all()?;
         }
-        fs::File::open(&rescue)?.sync_all()?;
-        fs::File::open(target)?.sync_all()?;
         for (src, dest) in &incoming {
             crate::speedscan::renameat2_noreplace(src, dest)?;
         }
@@ -750,6 +790,7 @@ struct Payloads<'a> {
     label: &'a str,
     failures: u32,
     unsafe_app: bool,
+    attempted_data: bool,
 }
 impl<'a> Payloads<'a> {
     fn new(dir: &'a Path, pkg: &'a str, label: &'a str) -> Self {
@@ -759,11 +800,12 @@ impl<'a> Payloads<'a> {
             label,
             failures: 0,
             unsafe_app: false,
+            attempted_data: false,
         }
     }
     fn failed(&mut self, reason: &str) {
         self.failures = self.failures.saturating_add(1);
-        let _ = log(&format!(
+        let _ = log(log::Level::Error, &format!(
             "RESTORE_APP_PAYLOAD_FAILED package={} reason={reason}",
             self.pkg
         ));
@@ -786,25 +828,27 @@ impl<'a> Payloads<'a> {
         let (mut rc, reason) = admission(self.pkg, false, false, self.unsafe_app);
         let source = self.dir.join(filename);
         if rc == 0 {
-            let args = [
-                text(&source)?.into(),
-                self.label.into(),
-                self.pkg.into(),
-                job.data_roots().external.clone(),
-                job.data_roots().ce.clone(),
-                job.data_roots().de.clone(),
-                u8::from(!remote.is_empty()).to_string(),
-                remote.into(),
-                startup::user()?,
-                String::new(),
-            ];
-            let _ = log(&format!(
+            let args = PayloadRequest {
+                source: text(&source)?,
+                label: self.label,
+                pkg: self.pkg,
+                android: &job.data_roots().external,
+                user: &job.data_roots().ce,
+                de: &job.data_roots().de,
+                stream: if !remote.is_empty() { "1" } else { "0" },
+                remote,
+                user_id: &startup::user()?,
+                media_enabled: "",
+            };
+            let _ = log(log::Level::Info, &format!(
                 "RESTORE_PAYLOAD_OPEN package={} file={}",
                 self.pkg,
                 text(&source)?
             ));
-            if let Err(e) = payload(job, &args, &mut rc, tail, None, &mut self.unsafe_app) {
-                eprintln!("restore payload {filename}: {e}");
+            self.attempted_data |= matches!(filename.split('.').next(),
+                Some("user" | "user_de" | "data" | "media" | "obb"));
+            if let Err(e) = payload_request(job, args, &mut rc, tail, None, &mut self.unsafe_app) {
+                log::error!("restore payload {filename}: {e}");
                 rc = 1;
             }
         }
@@ -875,7 +919,7 @@ fn extract_outcome(job: &Session, label: &str, rel: &str, rc: u8) -> Result<u8> 
         _ if read(&job.tmp.join(".stream_download_remote_missing"))
             .is_ok_and(|s| s.lines().any(|line| line == rel)) =>
         {
-            log(&format!(
+            log(log::Level::Error, &format!(
                 "RESTORE_PAYLOAD_REMOTE_MISSING app={label} rel={rel} rc={rc}"
             ))?;
             ui_raw("0", &format!("{label}{}{rel}", tr(" 缺少遠端檔案：")))?;
@@ -905,7 +949,7 @@ fn extract_outcome(job: &Session, label: &str, rel: &str, rc: u8) -> Result<u8> 
 mod ownership;
 fn keep_detail() -> bool {
     !matches!(
-        crate::native_ui::env("SPEEDBACKUP_NATIVE_FACTS_KEEP_DETAIL").as_str(),
+        crate::session_config::options().opt_speedbackup_native_facts_keep_detail().to_owned().as_str(),
         "" | "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF" | "disabled" | "DISABLED"
     )
 }
@@ -926,7 +970,7 @@ fn verify_tree(
     };
     let path = Path::new(prefix);
     let base = path.parent().ok_or_else(invalid)?;
-    let worker = crate::native_ui::env("LOCAL_POOL_JOB_DIR");
+    let worker = job.config.local_pool_job_dir.clone();
     let index = Path::new(&worker)
         .file_name()
         .and_then(|s| s.to_str())
@@ -949,18 +993,18 @@ fn verify_tree(
         .and_then(|s| s.split_once('_'))
         .map_or("", |p| p.0);
     let keep = if keep_detail() { "1" } else { "0" };
-    let result = crate::speedscan::restore_report::verify(&[
+    let result = crate::speedscan::restore_report::verify_request(crate::speedscan::restore_report::Verification {
         target,
         prefix,
         mode,
         owner,
         mtime,
-        if reuse { "1" } else { "0" },
-        text(base)?,
+        reuse: if reuse { "1" } else { "0" },
+        base: text(base)?,
         pid,
         keep,
-    ]);
-    log(&format!(
+    });
+    log(match result { "ok" => log::Level::Info, "limited" => log::Level::Warn, _ => log::Level::Error }, &format!(
         "RESTORE_SOURCE_VERIFY state={result} source={prefix}"
     ))?;
     verification_status(result)
@@ -1040,18 +1084,39 @@ fn external_plan_binds_user_and_mount() -> Result {
     Ok(())
 }
 
-fn payload(
+#[derive(Clone, Copy)]
+struct PayloadRequest<'a> {
+    source: &'a str,
+    label: &'a str,
+    pkg: &'a str,
+    android: &'a str,
+    user: &'a str,
+    de: &'a str,
+    stream: &'a str,
+    remote: &'a str,
+    user_id: &'a str,
+    media_enabled: &'a str,
+}
+fn payload_request(
     job: &Session,
-    args: &[String],
+    request: PayloadRequest<'_>,
     exit: &mut u8,
     tail: Option<&mut external::Tail>,
     media: Option<&mut MediaRun>,
     unsafe_app: &mut bool,
 ) -> Result {
-    let [source, label, pkg, android, user, de, stream, remote, user_id, media_enabled] = args
-    else {
-        return Err(invalid());
-    };
+    let PayloadRequest {
+        source,
+        label,
+        pkg,
+        android,
+        user,
+        de,
+        stream,
+        remote,
+        user_id,
+        media_enabled,
+    } = request;
     let mut trace = Trace::new("payload", source.rsplit('/').next().unwrap_or(source), pkg);
     let streaming = stream == "1";
     let network = streaming && !remote.is_empty();
@@ -1118,7 +1183,7 @@ fn payload(
     }
     let mut display = String::new();
     let mut actual = String::new();
-    let mut top = pkg.clone();
+    let mut top = pkg.to_owned();
     let target = if custom {
         if media_enabled != "1" {
             return Err(invalid());
@@ -1126,7 +1191,7 @@ fn payload(
         let Ok(path) = checked_path(&raw) else {
             return fail("Media 恢復路徑不安全，已略過");
         };
-        let target_user = crate::native_ui::env("SB_ROOT_USER");
+        let target_user = job.config.sb_root_user.clone();
         if target_user != *user_id {
             return Err(invalid());
         }
@@ -1178,7 +1243,7 @@ fn payload(
             )?;
         } else if entry == "user" && keystore == "true" {
             ui_raw(
-                "0",
+                (log::Level::Warn, "0"),
                 &format!("{label}{text0}", text0 = tr("存在keystore 恢復可能閃退")),
             )?;
         }
@@ -1203,9 +1268,10 @@ fn payload(
         &format!("{} {entry} · {}: {amount}", tr("恢復"), tr("大小")),
     )?;
     if network
-        && crate::speedscan::workflow::stream_query(
+        && crate::speedscan::workflow::check_source(
             job.tmp,
-            &["CHECK", &job.protocol, &format!("{parent}/{filename}")],
+            &job.protocol,
+            &format!("{parent}/{filename}"),
         )
         .as_deref()
         .is_ok_and(|v| v == "missing")
@@ -1220,7 +1286,7 @@ fn payload(
         if let Err(e) = media_capacity(&actual, user_id, max_size(&size, &bytes)) {
             media.ok_or_else(invalid)?.space = true;
             operation_problem("restore_media_space_insufficient")?;
-            log(&format!(
+            log(log::Level::Warn, &format!(
                 "MEDIA_RESTORE_SPACE_SKIP_RECORD file={filename} payload={entry} need={size}"
             ))?;
             return Err(e);
@@ -1271,7 +1337,7 @@ fn payload(
         if !gated {
             // Keep special configuration cleanup confined to the two supported packages.
             if !matches!(
-                (entry, pkg.as_str()),
+                (entry, pkg),
                 ("thanox", "github.tornaco.android.thanos") | ("hma", "org.frknkrc44.hma_oss")
             ) {
                 return Err(invalid());
@@ -1305,11 +1371,10 @@ fn payload(
     };
     let seq = installer::next_seq();
     let prefix = base.join(format!("restore_source_{}_{seq}", std::process::id()));
-    let progress = crate::native_ui::env("SPEEDBACKUP_TAR_PROGRESS") != "0"
-        && crate::native_ui::env("_SPEEDBACKUP_TAR_PROGRESS_READY") == "1";
+    let progress = crate::session_config::current().progress_ready;
     let estimate = if plain && number(&raw_size).is_some_and(|v| v != "0") {
         &raw_size
-    } else if bytes.is_empty() && crate::native_ui::env("SPEEDBACKUP_TAR_WORKER").is_empty() {
+    } else if bytes.is_empty() && crate::session_config::options().opt_speedbackup_tar_worker().is_empty() {
         &size
     } else {
         &bytes
@@ -1372,15 +1437,24 @@ fn payload(
     if network {
         trace.mark("stream_setup");
     }
+    let media_output = custom && job.restore_docs.eta_index.get() == 0;
+    if media_output { crate::native_ui::archive_event("WEBUI_EVENT ETA_MEDIA_IO\tbegin\n"); }
     let outcome = if network {
         item.stream(job, &receipt, &size)
     } else {
         item.local(job, &receipt)
     };
+    if media_output {
+        crate::native_ui::archive_event(if matches!(outcome, Ok(0)) {
+            "WEBUI_EVENT ETA_MEDIA_IO\tend\n"
+        } else {
+            "WEBUI_EVENT ETA_MEDIA_IO\tfailed\n"
+        });
+    }
     let mut rc = match outcome {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("restore data: {e}");
+            log::error!("restore data: {e}");
             if gated {
                 74
             } else {
@@ -1409,7 +1483,7 @@ fn payload(
                 "restore-failed",
             );
         }
-        let _ = log(&format!("RESTORE_WRITE_UNSAFE package={pkg} entry={entry}"));
+        let _ = log(log::Level::Error, &format!("RESTORE_WRITE_UNSAFE package={pkg} entry={entry}"));
         ui_raw(
             "0",
             &format!(
@@ -1477,13 +1551,21 @@ fn payload(
         return Ok(());
     }
     let mut policy = None;
+    let mut verified = false;
     if rc == 0 {
         if private {
             let dest = target.join(pkg);
             if !dest.symlink_metadata()?.is_dir() {
                 return Err(invalid());
             }
-            let prefix = if streaming {
+            // Local and streaming extractions use the same verifier only
+            // when Dex can authenticate the per-attempt evidence directory.
+            let inputs = crate::session_config::inputs();
+            let trusted = [inputs.text_speed_debug_run_dir(), inputs.text_speedbackup_run_tmpdir()]
+                .into_iter().flatten().any(|dir| Path::new(&dir) == base);
+            verified = streaming || (trusted
+                && Path::new(&format!("{}.created", text(&prefix)?)).is_file());
+            let prefix = if verified {
                 Some(receipt.split('\x1d').next().ok_or_else(invalid)?)
             } else {
                 None
@@ -1500,12 +1582,12 @@ fn payload(
             let prefix = receipt.split('\x1d').next().ok_or_else(invalid)?;
             let (count, skipped) =
                 crate::speedscan::tar_source::remap_media_dirs(&target, prefix, pkg, uid)?;
-            log(&format!(
+            log(crate::sblog::optional(skipped == 0), &format!(
                 "RESTORE_MEDIA_OWNER package={pkg} directoriesRemapped={count} ownerMismatches={skipped}"
             ))?;
             if skipped > 0 {
                 ui_raw(
-                    "0",
+                    (log::Level::Warn, "0"),
                     &format!(
                         "{label} Android/media {}{skipped}",
                         tr("目錄擁有者不符，已略過變更數量：")
@@ -1520,13 +1602,13 @@ fn payload(
                 &receipt,
                 if private { "keep" } else { "ignore" },
                 if custom && plain { "keep" } else { "ignore" },
-                private && streaming,
+                private && verified,
                 policy.as_deref(),
             )?;
         }
         if let Some(stage) = config_stage.as_ref() {
             publish_config(entry, &stage.0, &target)?;
-            ui("0", "設定已還原，請重新啟動裝置使設定生效")?;
+            ui((log::Level::Info, "0"), "設定已還原，請重新啟動裝置使設定生效")?;
         }
     }
     trace.mark("payload_cleanup");
@@ -1562,7 +1644,7 @@ fn install(
         internal
             && allow_data
             && matches!(
-                crate::native_ui::env("SPEEDBACKUP_INSTALL_AUTO_RESTORE_GUARD").as_str(),
+                crate::session_config::options().opt_speedbackup_install_auto_restore_guard().to_owned().as_str(),
                 "" | "1"
             ),
     );
@@ -1615,7 +1697,7 @@ fn install(
                 let rc = match item.stream(job, receipt, &bytes) {
                     Ok(code) => code,
                     Err(e) => {
-                        eprintln!("restore APK: {e}");
+                        log::error!("restore APK: {e}");
                         1
                     }
                 };
@@ -1657,7 +1739,7 @@ fn install(
                 let code = match item.local(job, receipt) {
                     Ok(rc) => rc,
                     Err(e) => {
-                        eprintln!("restore apk: {e}");
+                        log::error!("restore apk: {e}");
                         1
                     }
                 };
@@ -1699,13 +1781,15 @@ fn install(
     let count = apks.len();
     let install_start = Instant::now();
     timing.bytes = bytes;
+    let selected = guard::ime_selected(job, pkg);
     let rc = match installer::execute(job, policy, pkg, &stage, count, timing) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("install {pkg}: {e}");
+            log::error!("install {pkg}: {e}");
             75
         }
     };
+    if selected && rc == 0 { guard::record_ime_stop(job, None); }
     policy.remember(pkg, rc);
     timing.install = install_start.elapsed().as_millis();
     timing.total = start.elapsed().as_millis();
@@ -1763,17 +1847,9 @@ pub(super) fn projected(
     messages: &str,
     calls: &str,
 ) -> Result<u8> {
-    use crate::native_ui::env;
     let (list, subdir) = remote.unwrap_or_default();
     let stream = remote.is_some();
     let mode = if stream { "1" } else { "0" };
-    let mut args = vec![
-        "custom".to_string(),
-        base.into(),
-        mode.into(),
-        list.into(),
-        subdir.into(),
-    ];
     if apps {
         job.restore_docs
             .plan
@@ -1789,38 +1865,50 @@ pub(super) fn projected(
                 calls: calls.into(),
             })
             .map_err(|_| invalid())?;
-        let target = env("Backup");
-        args = vec![
-            "workflow".into(),
-            base.into(),
-            if stream {
-                env("SPEEDBACKUP_ENTRY_DIR")
-            } else {
-                base.into()
+        let target = crate::session_config::options().opt_backup().to_owned();
+        let options = crate::session_config::options();
+        run_workflow(job, batch::Workflow {
+            selection: restore_selection::SelectionRequest {
+                base: &base.into(),
+                entry: &if stream { options.opt_speedbackup_entry_dir().to_owned() } else { base.into() },
+                mode: &mode.into(), configured: &list.into(), subdir: &subdir.into(),
+                user: &startup::user()?, ssaid_mode: &job.config.ssaid_mode,
+                exec_list: &options.opt_selection_exec_list().to_owned(),
+                projected: &if stream { "0" } else { "1" }.into(),
+                extras: &job.config.picker_confirmed_extras,
             },
-            mode.into(),
-            list.into(),
-            subdir.into(),
-            startup::user()?,
-            env("ssaid_mode"),
-            env("_SELECTION_EXEC_LIST"),
-            if stream { "0" } else { "1" }.into(),
-            env("_PICKER_CONFIRMED_EXTRAS"),
-            if target.is_empty() {
-                base.into()
-            } else {
-                target
+            target: &if target.is_empty() { base.into() } else { target },
+            owner: &options.opt_speedbackup_restore_install_existing_for_owner().to_owned(),
+            pool: &options.opt_local_parallel_apps().to_owned(),
+            wifi: &options.opt_recover_wifi().to_owned(),
+            messages: &job.config.backup_messages, calls: &job.config.backup_calllogs,
+        })?;
+    } else {
+        admission::battery()?;
+        custom_media(
+            job,
+            CustomRequest {
+                base: &base.into(),
+                mode: &mode.into(),
+                configured: &list.into(),
+                subdir: &subdir.into(),
             },
-            env("SPEEDBACKUP_RESTORE_INSTALL_EXISTING_FOR_OWNER"),
-            env("local_parallel_apps"),
-            env("recover_wifi"),
-            env("backup_messages"),
-            env("backup_calllogs"),
-        ];
+        )?;
     }
-    run(job, &args)?;
     Ok(take_code(false))
 }
+fn run_workflow(job: &Session, request: batch::Workflow<'_>) -> Result {
+    crate::cpu_affinity::follow_console(affinity_update);
+    let affinity = crate::cpu_affinity::console_summary();
+    let _ = ui_raw("1", &format!(" {}: {affinity}", tr("核心排程")));
+    let _ = log(log::Level::Info, &format!(
+        "CPU_AFFINITY_SUMMARY decision={} summary={affinity}",
+        crate::cpu_affinity::worker_decision()
+    ));
+    let result = batch::workflow(job, request);
+    result.and(job.accounting.audio_summary())
+}
+
 pub(super) fn run(_job: &Session, args: &[String]) -> Result {
     match args.split_first() {
         Some((name, rest)) => match name.as_str() {
@@ -1828,29 +1916,31 @@ pub(super) fn run(_job: &Session, args: &[String]) -> Result {
             "states" => restore_selection::states(_job, rest),
             "custom" => {
                 admission::battery()?;
-                custom_media(_job, rest)
+                custom_media(_job, CustomRequest::parse(rest)?)
             }
-            "select" => restore_selection::select(_job, rest, |selected| {
-                if selected.single.is_none() {
-                    list_session::send_selected(
-                        &selected.raw.lines().map(str::to_owned).collect::<Vec<_>>(),
-                        selected.count,
-                    )?;
-                }
-                Ok(())
-            }),
-            "workflow" => {
-                let result = batch::workflow(_job, rest);
-                result.and(_job.accounting.audio_summary())
-            }
+            "select" => restore_selection::select(
+                _job,
+                restore_selection::SelectionRequest::parse(rest)?,
+                |selected| {
+                    if selected.single.is_none() {
+                        list_session::send_selected(
+                            &selected.raw.lines().map(str::to_owned).collect::<Vec<_>>(),
+                            selected.count,
+                        )?;
+                    }
+                    Ok(())
+                },
+            ),
+            "workflow" => run_workflow(_job, batch::Workflow::parse(rest)?),
             "report" => report(rest),
-            "media" => media(_job, rest, &mut MediaRun::default()),
+            "media" => media(_job, MediaRequest::parse(rest)?, &mut MediaRun::default()),
             "media-prepare" => media_prepare(_job, rest),
             "local-worker" => pool::work(_job, rest),
             "apps" => apps(
                 _job,
-                rest,
+                Apps::parse(rest)?,
                 &descriptor_lines(SessionInput::Selection)?,
+                &[],
                 &[],
                 None,
             ),
@@ -2015,13 +2105,13 @@ fn refresh_installed(
     match result {
         Ok(facts) => {
             job.restore_docs.visible.set(true);
-            log(&format!(
+            log(log::Level::Info, &format!(
                 "RESTORE_INVENTORY phase=after package={pkg} elapsedMs={elapsed}"
             ))?;
             Ok(Some(facts))
         }
         Err(code) => {
-            log(&format!(
+            log(log::Level::Error, &format!(
                 "RESTORE_INVENTORY phase=after package={pkg} rc={code}"
             ))?;
             if code == 125 {
@@ -2045,7 +2135,7 @@ fn enable_existing(job: &Session, pkg: &str, label: &str, backup: &str) -> Resul
         "pm_install_existing_try",
         &format!("user={user} backupVersion={backup}"),
     );
-    log(&format!("RESTORE_INSTALL_METHOD method=pm_install_existing_try package={pkg} user={user} backupVersion={backup}"))?;
+    log(log::Level::Info, &format!("RESTORE_INSTALL_METHOD method=pm_install_existing_try package={pkg} user={user} backupVersion={backup}"))?;
     let status = crate::speedscan::pm_install::existing_logged(&user, pkg, Path::new(&evidence));
     if status == 75 {
         job.restore_docs
@@ -2077,13 +2167,13 @@ fn package_ready(
     backup: String,
     source: &str,
     allow_data: bool,
-) -> Result<bool> {
+) -> Result<(bool, AppOutcome)> {
     if issues.policy.blocked(pkg).is_some() {
         ui(
             "0",
             "此 App 前次安裝未確認或版本不相容，本輪不再自動安裝或寫入資料",
         )?;
-        return Ok(false);
+        return Ok((false, AppOutcome::Failed));
     }
     let mut timing = installer::Timing::default();
     let installed = before.installed;
@@ -2104,8 +2194,8 @@ fn package_ready(
                 "2",
                 &format!("{}{display}{}", tr("已安裝版本"), tr("，跳過APK安裝")),
             )?;
-            timing.record(job, pkg, label, &current, &backup, why, note);
-            return Ok(true);
+            timing.record(log::Level::Info, job, pkg, label, &current, &backup, why, note);
+            return Ok((true, AppOutcome::Skipped));
         }
         ("update", current)
     } else if try_existing {
@@ -2136,7 +2226,7 @@ fn package_ready(
         ) {
             Ok(rc) => rc,
             Err(e) => {
-                eprintln!("install controller {pkg}: {e}");
+                log::error!("install controller {pkg}: {e}");
                 75
             }
         };
@@ -2217,6 +2307,7 @@ fn package_ready(
         "new_install"
     };
     timing.record(
+        crate::sblog::outcome(ok),
         job,
         pkg,
         label,
@@ -2225,7 +2316,9 @@ fn package_ready(
         action,
         &format!("{prefix}_result_{code}"),
     );
-    Ok(ok)
+    // An unsuccessful upgrade can leave the existing package usable for
+    // data restore. Keep its installation failure in the app result.
+    Ok((ok, AppOutcome::completed(ok && code == 0)))
 }
 fn apk_path_result(code: i32, complete: bool, out: &[u8], err: &[u8]) -> Result<bool> {
     // Distinguish an absent APK from an interrupted or malformed PM query.
@@ -2267,21 +2360,20 @@ fn pm_query_failure_must_not_retire_a_restore_receipt() -> Result {
 }
 fn resumed_app(job: &Session, user: &str, pkg: &str, label: &str, meta: &Path) -> Result<bool> {
     use crate::speedscan::workflow;
-    let env = crate::native_ui::env;
     let dir = job.resume_dir();
     if dir.is_empty() {
         return Ok(false);
     }
     let dir = Path::new(&dir);
-    let root = Path::new(&env("SPEEDBACKUP_FILES")).join(".speedbackup/resume");
+    let root = Path::new(&job.config.files).join(".speedbackup/resume");
     if workflow::restored(&root, dir, pkg, meta, user)? {
         if !apk_installed(pkg, user)? {
-            log(&format!(
+            log(log::Level::Warn, &format!(
                 "OPERATION_RESUME_INVALID package={pkg} reason=missing-live-apk"
             ))?;
         } else {
             finish::queue(job, pkg, label, meta)?;
-            log(&format!("OPERATION_RESUME_APP package={pkg} kind=restore action=skip-payloads-queue-appstate"))?;
+            log(log::Level::Info, &format!("OPERATION_RESUME_APP package={pkg} kind=restore action=skip-payloads-queue-appstate"))?;
             ui_raw(
                 "2",
                 &format!("{label} {}", tr("已還原資料，繼續批次套用應用設定")),
@@ -2340,6 +2432,57 @@ fn only_prefetch_known_stream_installs_and_keep_first_plan() {
         assert!(!plan.allows(pkg, true));
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppOutcome {
+    Pending,
+    Skipped,
+    Succeeded,
+    Failed,
+    Rejected,
+}
+
+impl AppOutcome {
+    fn completed(ok: bool) -> Self {
+        if ok { Self::Succeeded } else { Self::Failed }
+    }
+    fn failed(self) -> bool {
+        matches!(self, Self::Failed | Self::Rejected)
+    }
+}
+
+// A selection index identifies a row even when two labels refer to the
+// same package. Pending rows have no success receipt, including on abort.
+struct AppResults(Vec<AppOutcome>);
+impl AppResults {
+    fn new(total: usize) -> Self {
+        Self(vec![AppOutcome::Pending; total])
+    }
+
+    fn record(&mut self, index: usize, result: AppOutcome) {
+        let slot = &mut self.0[index - 1];
+        if !slot.failed() {
+            *slot = result;
+        }
+    }
+
+    fn event(&self, start: usize) -> Option<String> {
+        let selected = self.0.get(start.checked_sub(1)?..)?;
+        let total = selected.len();
+        let (mut succeeded, mut failed, mut skipped) = (0usize, 0usize, 0usize);
+        for outcome in selected {
+            match outcome {
+                AppOutcome::Succeeded => succeeded += 1,
+                AppOutcome::Rejected | AppOutcome::Failed => failed += 1,
+                AppOutcome::Skipped => skipped += 1,
+                AppOutcome::Pending => (),
+            }
+        }
+        (total > 0).then(|| format!(
+            "WEBUI_EVENT RUN_SUMMARY succeeded={succeeded} failed={failed} skipped={skipped} total={total}\n"
+        ))
+    }
+}
+
 struct RestoreApps<'a> {
     started: Instant,
     prefetch: PrefetchIndex,
@@ -2362,14 +2505,14 @@ impl RestoreApps<'_> {
         }
         if self.stream
             && !matches!(
-                crate::native_ui::env("SPEEDBACKUP_STREAM_APK_PREFETCH").as_str(),
+                crate::session_config::options().opt_speedbackup_stream_apk_prefetch().to_owned().as_str(),
                 "" | "1"
             )
         {
             return Err(invalid());
         }
         let stage = installer::workspace(job)?;
-        let subdir = crate::native_ui::env("_RESTORE_SUBDIR")
+        let subdir = job.config.restore_subdir.clone()
             .trim_end_matches('/')
             .to_owned();
         let dir = self.root.join(label);
@@ -2422,13 +2565,14 @@ impl RestoreApps<'_> {
     fn one(
         &mut self,
         job: &Session,
-        index: usize,
+        eta: AppEta,
         total: usize,
         trace: &mut Trace,
         pool: &mut pool::Pool,
         current: &RestoreRow<'_>,
         next: Option<&RestoreRow<'_>>,
-    ) -> Result<&'static str> {
+    ) -> Result<AppOutcome> {
+        let index = eta.index;
         let (label, package, no_data) = current;
         let (label, package, no_data) = (label.clone(), *package, *no_data);
         if label.is_empty() || label.contains('/') || matches!(label.as_str(), "." | "..") {
@@ -2442,18 +2586,18 @@ impl RestoreApps<'_> {
         job.restore_docs.begin();
         if no_data {
             ui_raw(
-                "0",
+                (log::Level::Info, "0"),
                 &format!("{}{label}{}", tr("跳過恢復"), tr(" 所有數據")),
             )?;
         }
         if !safe_label(&label) {
-            log(&format!("RESTORE_LABEL_STRICT_GATE_FAIL package={package} stage=restore_loop reason=unsafe_path_component"))?;
+            log(log::Level::Error, &format!("RESTORE_LABEL_STRICT_GATE_FAIL package={package} stage=restore_loop reason=unsafe_path_component"))?;
             ui_raw(
                 "0",
                 &format!("{label}{}", tr(" 路徑名稱不安全，已拒絕恢復此項")),
             )?;
             job.restore_docs.reject(&label)?;
-            return Ok("1");
+            return Ok(AppOutcome::Rejected);
         }
         if !self.stream {
             let _ = precheck(&dir, &label);
@@ -2464,7 +2608,7 @@ impl RestoreApps<'_> {
         }
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             job.restore_docs.reject(&label)?;
-            return Ok("1");
+            return Ok(AppOutcome::Rejected);
         }
         let (pkg, version) = match restore_metadata::restore_identity(
             &job.restore_docs.cache,
@@ -2476,7 +2620,7 @@ impl RestoreApps<'_> {
             Err(_) => {
                 restore_metadata::unavailable(&dir, &label)?;
                 self.reject(job, &label, &dir)?;
-                return Ok("1");
+                return Ok(AppOutcome::Rejected);
             }
         };
         if pkg.is_empty()
@@ -2486,34 +2630,36 @@ impl RestoreApps<'_> {
             || pkg.split('.').any(str::is_empty)
         {
             self.reject(job, &label, &dir)?;
-            return Ok("1");
+            return Ok(AppOutcome::Rejected);
         }
+        let _scope = crate::sblog::scope(&pkg, "restore");
+        log::debug!("restore metadata selected");
         trace.package(&pkg);
         trace.mark("metadata_select");
         if !self.stream && marked(&dir.join("apk.tar.incomplete")) {
             ui_raw("0", &format!("{}{label}/apk", tr("備份未完成，跳過恢復：")))?;
             job.restore_docs
                 .failed(&label, 1, "apk_uncommitted", true)?;
-            return Ok("1");
+            return Ok(AppOutcome::Rejected);
         }
         if self.audio.blocks(&pkg)? {
             guard::skip_playing(job, &pkg, &label, "restore")?;
-            return Ok("0");
+            return Ok(AppOutcome::Skipped);
         }
         trace.mark("strict_gate");
         if resumed_app(job, self.user, &pkg, &label, &dir.join("app_details.json"))? {
-            return Ok("0");
+            return Ok(AppOutcome::Skipped);
         }
         ui_raw("2", &format!("{} {label}", tr("恢復")))?;
         overlay(index, total, &pkg, &label, &dir.join("app_details.json"));
         trace.mark("background_check");
-        let protect = backup::switch(&crate::native_ui::env("Background_apps_ignore"), false)?;
+        let protect = backup::switch(crate::session_config::options().opt_background_apps_ignore(), false)?;
         if appstate_run::protect_active(job, &pkg, protect)? {
             ui_raw(
-                "0",
+                (log::Level::Info, "0"),
                 &format!("{label}{}", tr(" 依前台／後台保護設定略過恢復")),
             )?;
-            return Ok("");
+            return Ok(AppOutcome::Skipped);
         }
         let suffix = if self.stream {
             apk_suffix(job, &label, false)?
@@ -2536,21 +2682,25 @@ impl RestoreApps<'_> {
             && number(&before.version).is_some()
             && skip_version(&version, before.version.trim()).is_some();
         let mut keys = pool.admit(job, &dir, &pkg, if stable { &before.uid } else { "" })?;
-        log(&format!(
+        log(log::Level::Info, &format!(
             "RESTORE_PERF_TIMING tag=pm_pre_status package={pkg} installed={previous} elapsedMs={}",
             started.elapsed().as_millis()
         ))?;
         let source = if self.stream {
             format!(
                 "{}/{label}/apk.{suffix}",
-                crate::native_ui::env("_RESTORE_SUBDIR").trim_end_matches('/')
+                job.config.restore_subdir.clone().trim_end_matches('/')
             )
         } else {
             String::new()
         };
         let allow_state = restore_state_selected(no_data, self.only_new, previous);
         let allow_data = allow_state && pkg != "bin.mt.plus";
-        let ok = package_ready(
+        // PM installation itself can stop the selected IME before the
+        // restore guard gets to stop_for_prepare. Capture before either.
+        // APK-only updates may also stop the active input service.
+        let selection = guard::pin_ime(job, &pkg)?;
+        let (ok, install_result) = package_ready(
             &dir,
             self.stream,
             &before,
@@ -2563,12 +2713,13 @@ impl RestoreApps<'_> {
             &source,
             allow_data,
         )?;
+        let mut completed = true;
         if self.stream && job.failed_transfer()? {
             return Err(error("transfer interrupted"));
         }
         if !ok {
             job.restore_docs.record_failure(&label, 1, true);
-            log(&format!(
+            log(log::Level::Error, &format!(
                 "RESTORE_APP_INSTALL_INCOMPLETE package={pkg} dataSkipped=true"
             ))?;
         }
@@ -2576,7 +2727,7 @@ impl RestoreApps<'_> {
         // retain the backed-up AppState on an explicit full restore.
         if ok && allow_state && !allow_data {
             let queued = finish::queue(job, &pkg, &label, &dir.join("app_details.json")).is_ok();
-            log(&format!(
+            log(crate::sblog::outcome(queued), &format!(
                 "RESTORE_STATE_ONLY package={pkg} reason=protected_data queued={queued}"
             ))?;
             if !queued {
@@ -2605,7 +2756,7 @@ impl RestoreApps<'_> {
             let lease = match admission {
                 Ok(v) => v,
                 Err(e) => {
-                    log(&format!(
+                    log(log::Level::Error, &format!(
                         "RESTORE_GUARD_UNSAFE pkg={pkg} kind={:?}",
                         e.kind()
                     ))?;
@@ -2627,7 +2778,7 @@ impl RestoreApps<'_> {
                         job.restore_docs.current.get(),
                         self.started,
                     )?;
-                    return Ok("0");
+                    return Ok(AppOutcome::Failed);
                 }
             };
             if !stable && pool.empty() {
@@ -2635,8 +2786,8 @@ impl RestoreApps<'_> {
                 keys = pool.admit(job, &dir, &pkg, &uid)?;
             }
             if let Some(keys) = keys.filter(|_| lease.independent()) {
-                pool.submit(index, &pkg, &label, &dir, keys, lease.trimmed, started_row)?;
-                return Ok("");
+                pool.submit(eta, &pkg, &label, &dir, keys, lease.trimmed, started_row)?;
+                return Ok(if install_result.failed() { AppOutcome::Failed } else { AppOutcome::Pending });
             }
             pool.flush(job)?;
             let mut items = Payloads::new(&dir, &pkg, &label);
@@ -2644,10 +2795,14 @@ impl RestoreApps<'_> {
                 let overlap = lease.covered()?
                     && !lease.protected()
                     && matches!(
-                        crate::native_ui::env("SPEEDBACKUP_RESTORE_STREAM_TAIL_OVERLAP").as_str(),
+                        crate::session_config::options().opt_speedbackup_restore_stream_tail_overlap().to_owned().as_str(),
                         "" | "1"
                     );
-                stream_data(job, &mut items, overlap)?;
+                let result = stream_data(job, &mut items, overlap);
+                if items.attempted_data && lease.payload_stop(&pkg).is_err() {
+                    items.failed("payload_stop_unconfirmed");
+                }
+                result?;
                 if job.failed_transfer()? {
                     operation_problem("restore_entry_failed")?;
                     return Err(error("restore stream interrupted"));
@@ -2658,10 +2813,14 @@ impl RestoreApps<'_> {
                 pending
             } else {
                 self.issues.pending = pending.and_then(|plan| plan.start(job).ok());
-                local_items(job, &mut items, None)?;
+                let result = local_items(job, &mut items, None);
+                if items.attempted_data && lease.payload_stop(&pkg).is_err() {
+                    items.failed("payload_stop_unconfirmed");
+                }
+                result?;
                 None
             };
-            finish::complete(
+            completed = finish::complete(
                 job,
                 &lease,
                 &items,
@@ -2670,28 +2829,93 @@ impl RestoreApps<'_> {
                 false,
             )?;
         }
+        if selection.is_some() { guard::finish_ime(job, false)?; }
+        let failed = job.restore_docs.current.get() || install_result.failed() || !completed;
         summary(
             &label,
             total,
             index,
             started_row,
-            job.restore_docs.current.get(),
+            failed,
             self.started,
         )?;
-        Ok("0")
+        Ok(if failed { AppOutcome::Failed } else if allow_state { AppOutcome::Succeeded } else { install_result })
     }
 }
-fn apps(
-    job: &Session,
-    args: &[String],
-    raw: &str,
-    remaining: &[u128],
-    limit: Option<&str>,
-) -> Result {
-    let [start, end, base, entry, remote, recovery, user, owner, single_label, single_pkg] = args
-    else {
-        return Err(invalid());
+#[derive(Clone, Copy)]
+pub(super) struct Apps<'a> {
+    pub(super) start: &'a String,
+    pub(super) end: &'a String,
+    pub(super) base: &'a String,
+    pub(super) entry: &'a String,
+    pub(super) remote: &'a String,
+    pub(super) recovery: &'a String,
+    pub(super) user: &'a String,
+    pub(super) owner: &'a String,
+    pub(super) single_label: &'a String,
+    pub(super) single_pkg: &'a String,
+}
+impl<'a> Apps<'a> {
+    pub(super) fn parse(args: &'a [String]) -> Result<Self> {
+        let [start, end, base, entry, remote, recovery, user, owner, single_label, single_pkg] = args else { return Err(invalid()) };
+        Ok(Self { start, end, base, entry, remote, recovery, user, owner, single_label, single_pkg })
+    }
+}
+fn eta_bytes(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "-".into(), |n| n.to_string())
+}
+
+fn eta_plan(sizes: &[Option<u64>], start: usize, end: usize, remote: &str) -> String {
+    let first = start.saturating_sub(1);
+    let count = end.saturating_sub(first);
+    let bytes = sizes.get(first..end).and_then(|selected| {
+        selected.iter().try_fold(0u64, |sum, &size| sum.checked_add(size?))
+    });
+    let location = match remote {
+        "0" => "\tlocal",
+        "1" => "\tremote",
+        _ => "",
     };
+    format!("WEBUI_EVENT ETA_PLAN\trestore\t{count}\t{}{location}\n", eta_bytes(bytes))
+}
+
+// Move the completion event into the pool with the work. Early returns and
+// skipped rows still retire one selection, without inventing I/O samples.
+struct AppEta {
+    index: usize,
+    bytes: Option<u64>,
+}
+impl AppEta {
+    fn begin(index: usize, bytes: Option<u64>) -> Self {
+        let row = Self { index, bytes };
+        crate::native_ui::archive_event(&row.line("begin"));
+        row
+    }
+    fn line(&self, phase: &str) -> String {
+        format!("WEBUI_EVENT ETA_ITEM\trestore\t{}\t{}\t{phase}\n", self.index, eta_bytes(self.bytes))
+    }
+}
+impl Drop for AppEta {
+    fn drop(&mut self) {
+        crate::native_ui::archive_event(&self.line("end"));
+    }
+}
+
+#[test]
+fn restore_eta_uses_selected_range_and_never_sums_partial_sizes() {
+    let sizes = [None, Some(7), Some(13)];
+    assert_eq!(eta_plan(&sizes, 2, 3, "0"), "WEBUI_EVENT ETA_PLAN\trestore\t2\t20\tlocal\n");
+    assert_eq!(eta_plan(&sizes, 2, 3, "1"), "WEBUI_EVENT ETA_PLAN\trestore\t2\t20\tremote\n");
+    assert_eq!(eta_plan(&sizes, 1, 3, "0"), "WEBUI_EVENT ETA_PLAN\trestore\t3\t-\tlocal\n");
+    assert_eq!(eta_plan(&[], 1, 1, ""), "WEBUI_EVENT ETA_PLAN\trestore\t1\t-\n");
+    assert_eq!(eta_plan(&[Some(u64::MAX), Some(1)], 1, 2, "1"), "WEBUI_EVENT ETA_PLAN\trestore\t2\t-\tremote\n");
+    let row = AppEta { index: 2, bytes: sizes[1] };
+    assert_eq!(row.line("begin"), "WEBUI_EVENT ETA_ITEM\trestore\t2\t7\tbegin\n");
+    assert_eq!(row.line("end"), "WEBUI_EVENT ETA_ITEM\trestore\t2\t7\tend\n");
+}
+
+fn apps(job: &Session, request: Apps<'_>, raw: &str, remaining: &[u128], compressed: &[Option<u64>], limit: Option<&str>) -> Result {
+    let Apps { start, end, base, entry, remote, recovery, user, owner, single_label, single_pkg } = request;
     let start = start.parse::<usize>().map_err(io::Error::other)?;
     let end = end.parse::<usize>().map_err(io::Error::other)?;
     let stream = remote == "1";
@@ -2722,6 +2946,8 @@ fn apps(
         }
         batch_rows(raw, end, stream)?
     };
+    let compressed = if compressed.len() == end { compressed } else { &[] };
+    crate::native_ui::archive_event(&eta_plan(compressed, start, end, remote));
     let mut pool = pool::Pool::new(job, end, limit)?;
     let mut plan = RestoreApps {
         started: Instant::now(),
@@ -2740,6 +2966,7 @@ fn apps(
     };
     let result = (|| -> Result {
         for index in start..=end {
+            crate::cpu_affinity::work_event();
             pool.before(job, index)?;
             plan.issues.current = plan.issues.pending.take();
             if let Some(slot) = &mut plan.issues.current {
@@ -2759,7 +2986,7 @@ fn apps(
                 }
             }
             if stream && job.failed_transfer()? {
-                log(&format!(
+                log(log::Level::Error, &format!(
                     "REMOTE_STREAM_FATAL_ABORT_APP_LOOP i={index} total={end} reason={}",
                     job.transfer_reason()
                 ))?;
@@ -2772,18 +2999,23 @@ fn apps(
             let current = rows.get(index - 1).ok_or_else(invalid)?;
             let mut timing =
                 Trace::new("app-transition-head", &format!("{index}/{end}"), current.1);
+            let eta = AppEta::begin(index, compressed.get(index - 1).copied().flatten());
+            job.restore_docs.eta_index.set(index);
             let trace = plan.one(
                 job,
-                index,
+                eta,
                 end,
                 &mut timing,
                 &mut pool,
                 current,
                 rows.get(index),
-            )?;
+            );
+            job.restore_docs.eta_index.set(0);
+            pool.results.record(index, trace.as_ref().copied().unwrap_or(AppOutcome::Failed));
+            let trace = trace?;
             timing.mark("app_transition_tail");
-            timing.outcome(u8::from(trace == "1"));
-            if trace == "1" {
+            timing.outcome(u8::from(trace.failed()));
+            if trace == AppOutcome::Rejected {
                 operation_problem("restore_entry_failed")?;
             }
             plan.issues.current = None;
@@ -2792,6 +3024,9 @@ fn apps(
     })();
     let flushed = pool.flush(job);
     pool.end(result.is_ok() && flushed.is_ok())?;
+    if let Some(event) = pool.results.event(start) {
+        crate::native_ui::archive_event(&event);
+    }
     result.and(flushed)
 }
 #[cfg(test)]
@@ -2946,15 +3181,35 @@ fn media_rows(data: &str) -> Result<std::collections::BTreeSet<&str>> {
         })
         .collect()
 }
-fn custom_media(job: &Session, args: &[String]) -> Result {
-    let [base, mode, configured, subdir] = args else {
-        return Err(invalid());
-    };
+#[derive(Clone, Copy)]
+pub(super) struct CustomRequest<'a> {
+    pub(super) base: &'a String,
+    pub(super) mode: &'a String,
+    pub(super) configured: &'a String,
+    pub(super) subdir: &'a String,
+}
+impl<'a> CustomRequest<'a> {
+    pub(super) fn parse(args: &'a [String]) -> Result<Self> {
+        let [base, mode, configured, subdir] = args else { return Err(invalid()) };
+        Ok(Self { base, mode, configured, subdir })
+    }
+}
+fn custom_media(job: &Session, request: CustomRequest<'_>) -> Result {
+    let CustomRequest {
+        base,
+        mode,
+        configured,
+        subdir,
+    } = request;
     ui(
         "2",
         "目前為恢復自定義資料夾模式，若要恢復應用請改選「恢復備份」",
     )?;
-    ui("0", "需要中止時，請在工作畫面點選「停止工作」")?;
+    ui((log::Level::Info, "0"), "需要中止時，請在工作畫面點選「停止工作」")?;
+    crate::cpu_affinity::follow_console(affinity_update);
+    let affinity = crate::cpu_affinity::console_summary();
+    let _ = ui_raw("1", &format!(" {}: {affinity}", tr("核心排程")));
+    let _ = log(log::Level::Info, &format!("CPU_AFFINITY_SUMMARY decision={} summary={affinity}", crate::cpu_affinity::worker_decision()));
     if !confirm("繼續恢復自定義資料夾?", "恢復自定義資料夾", "取消還原")? {
         return Ok(());
     }
@@ -2968,7 +3223,16 @@ fn custom_media(job: &Session, args: &[String]) -> Result {
         }
     }
     let root = if mode == "1" {
-        if media_prepare(job, &[base.clone(), configured.clone(), subdir.clone()]).is_err() {
+        if media_prepare_request(
+            job,
+            MediaPrepare {
+                base: &base,
+                configured: &configured,
+                remote: &subdir,
+            },
+        )
+        .is_err()
+        {
             return fail("串流 Media metadata 準備失敗，無法恢復自定義資料夾");
         }
         job.tmp.join(".restore_stage")
@@ -2977,17 +3241,17 @@ fn custom_media(job: &Session, args: &[String]) -> Result {
     };
     media(
         job,
-        &[
-            base.clone(),
-            text(&root.join("Media"))?.into(),
-            mode.clone(),
-            if mode == "0" {
+        MediaRequest {
+            base,
+            dir: &text(&root.join("Media"))?.into(),
+            remote: mode,
+            list: &if mode == "0" {
                 configured.clone()
             } else {
                 text(&root.join("mediaList.txt"))?.into()
             },
-            "108".into(),
-        ],
+            tag: &"108".into(),
+        },
         &mut MediaRun::default(),
     )
 }
@@ -3014,31 +3278,30 @@ struct MediaRun {
 }
 impl MediaRun {
     fn item(&mut self, job: &Session, root: &Path, name: &str, stream: bool) -> Result<u8> {
-        use crate::native_ui::env;
         let source = root.join(name);
         let remote = if stream {
             format!(
                 "{}/Media/{name}",
-                env("_RESTORE_SUBDIR").trim_end_matches('/')
+                job.config.restore_subdir.clone().trim_end_matches('/')
             )
         } else {
             String::new()
         };
         let mut rc = 1;
-        let args = [
-            text(&source)?.into(),
-            name.into(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            u8::from(stream).to_string(),
-            remote,
-            startup::user()?,
-            "1".into(),
-        ];
-        if let Err(e) = payload(job, &args, &mut rc, None, Some(self), &mut false) {
-            log(&format!(
+        let args = PayloadRequest {
+            source: text(&source)?,
+            label: name,
+            pkg: "",
+            android: "",
+            user: "",
+            de: "",
+            stream: if stream { "1" } else { "0" },
+            remote: &remote,
+            user_id: &startup::user()?,
+            media_enabled: "1",
+        };
+        if let Err(e) = payload_request(job, args, &mut rc, None, Some(self), &mut false) {
+            log(log::Level::Error, &format!(
                 "MEDIA_PAYLOAD_FAILED index={} error={e}",
                 self.index
             ))?;
@@ -3047,10 +3310,28 @@ impl MediaRun {
         Ok(rc)
     }
 }
-fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
-    let [base, dir, remote, list, tag] = args else {
-        return Err(invalid());
-    };
+#[derive(Clone, Copy)]
+pub(super) struct MediaRequest<'a> {
+    pub(super) base: &'a String,
+    pub(super) dir: &'a String,
+    pub(super) remote: &'a String,
+    pub(super) list: &'a String,
+    pub(super) tag: &'a String,
+}
+impl<'a> MediaRequest<'a> {
+    pub(super) fn parse(args: &'a [String]) -> Result<Self> {
+        let [base, dir, remote, list, tag] = args else { return Err(invalid()) };
+        Ok(Self { base, dir, remote, list, tag })
+    }
+}
+fn media(job: &Session, request: MediaRequest<'_>, run: &mut MediaRun) -> Result {
+    let MediaRequest {
+        base,
+        dir,
+        remote,
+        list,
+        tag,
+    } = request;
     let standalone = tag == "108";
     let stream = remote == "1";
     let root = Path::new(dir);
@@ -3095,9 +3376,9 @@ fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
         let capacity = [
             if stream { "remote" } else { "local" }.into(),
             text(parent)?.into(),
-            crate::native_ui::env("_RESTORE_SUBDIR"),
+            job.config.restore_subdir.clone(),
             "0".into(),
-            crate::native_ui::env("recovery_mode"),
+            crate::session_config::options().opt_recovery_mode().to_owned(),
             startup::user()?,
             "true".into(),
             if stream || manual {
@@ -3117,14 +3398,45 @@ fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
             );
         }
     }
-    use crate::native_ui::{env, session_notify};
+    use crate::native_ui::session_notify;
     let _screen = standalone.then(|| backup::runtime::Screen::start(job.tmp, false, "restore"));
     let start = Instant::now();
     let media_start = crate::native_ui::boot_ms();
     run.total = rows.len();
     let total = run.total.to_string();
     session_notify("info", &total, "0", &tr("Media恢復開始"));
+    // Reuse the staged document and the same selected order as MediaRun.
+    // Rescue metadata has only stored lengths, not the input byte count.
+    let details = if job.restore_docs.rescue.get().is_none() {
+        job.restore_docs.cache.read(root).ok().flatten()
+    } else {
+        None
+    };
+    let expanded: Vec<_> = rows.iter().map(|name| {
+        let key = restore_item::downloadable_media_stem(name)?;
+        let [size, _, _, input] = details.as_ref()?.restore_payload(key).ok()?;
+        backup::media_eta::restore_size(&size, &input)
+    }).collect();
+    // Use one unit for the whole phase. Rescue files and listing-only
+    // selections can use decoder input instead of tar's expanded output.
+    let packed = expanded.iter().any(Option::is_none);
+    let eta = if packed {
+        let inventory = stream.then(|| Endpoint::current().ok().map(|e| e.media_index))
+            .flatten().and_then(|path: String| fs::read_to_string(path).ok()).unwrap_or_default();
+        let sizes = backup::media_eta::stored_sizes(&inventory);
+        backup::media_eta::Plan::start("media_input", stream, rows.iter().map(|name| {
+            if stream {
+                sizes.get(*name).copied().flatten()
+            } else {
+                let file = root.join(name).symlink_metadata().ok()?;
+                (file.is_file() && file.len() > 0).then_some(file.len())
+            }
+        }))
+    } else {
+        backup::media_eta::Plan::start("media_restore", stream, expanded.into_iter())
+    };
     for (i, name) in rows.into_iter().enumerate() {
+        crate::cpu_affinity::work_event();
         if !startup::running()? {
             run.cancelled = true;
             return status(130);
@@ -3139,8 +3451,12 @@ fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
             ),
         )?;
         backup::display::overlay("media", run.index, run.total, "-", name);
+        let _eta_item = eta.begin(run.index);
         let timer = Instant::now();
-        let rc = run.item(job, root, name, stream)?;
+        if packed { job.restore_docs.eta_index.set(run.index); }
+        let result = run.item(job, root, name, stream);
+        job.restore_docs.eta_index.set(0);
+        let rc = result?;
         if rc != 0 {
             run.failures += 1;
             operation_problem("restore_media_incomplete")?;
@@ -3152,7 +3468,7 @@ fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
                     tr("（已略過或處理失敗，請查看前方原因）")
                 ),
             )?;
-            log(&format!(
+            log(log::Level::Error, &format!(
                 "MEDIA_RESTORE_INCOMPLETE file={dir}/{name} rc={rc} count={}",
                 run.failures
             ))?;
@@ -3165,7 +3481,7 @@ fn media(job: &Session, args: &[String], run: &mut MediaRun) -> Result {
             return status(rc);
         }
         let pct = run.index * 100 / run.total;
-        let line = progress_line(&index, &total, !env("SPEEDBACKUP_CONSOLE_DIR").is_empty())?;
+        let line = progress_line(&index, &total, !job.config.console_dir.is_empty())?;
         ui_raw(
             "2",
             &backup::display::elapsed(&format!("{name} {}", tr("恢復")), timer.elapsed().as_secs()),
@@ -3228,6 +3544,27 @@ pub(super) fn media_prepare(job: &Session, args: &[String]) -> Result {
     let [base, configured, remote] = args else {
         return Err(invalid());
     };
+    media_prepare_request(
+        job,
+        MediaPrepare {
+            base,
+            configured,
+            remote,
+        },
+    )
+}
+#[derive(Clone, Copy)]
+pub(super) struct MediaPrepare<'a> {
+    pub(super) base: &'a str,
+    pub(super) configured: &'a str,
+    pub(super) remote: &'a str,
+}
+pub(super) fn media_prepare_request(job: &Session, request: MediaPrepare<'_>) -> Result {
+    let MediaPrepare {
+        base,
+        configured,
+        remote,
+    } = request;
     let mut list = if configured.is_empty() {
         Path::new(base).join("appList_network.json")
     } else {
@@ -3315,11 +3652,13 @@ fn codec_choice_preserves_index_preference() {
     }
 }
 fn apk_suffix(job: &Session, label: &str, prefetch: bool) -> Result<String> {
-    let codec = archive_codec(&crate::native_ui::env("Compression_method"));
+    let codec = archive_codec(&job.config.compression_method);
     let preferred = if codec == "tar" { "tar" } else { "tar.zst" };
-    let suffix = crate::speedscan::workflow::stream_query(
+    let suffix = crate::speedscan::workflow::stream_source(
         job.tmp,
-        &["SOURCE", &job.protocol, &codec, &format!("{label}/apk")],
+        &job.protocol,
+        &codec,
+        &format!("{label}/apk"),
     )?;
     if suffix == "missing" {
         return Ok(if prefetch {
@@ -3332,7 +3671,7 @@ fn apk_suffix(job: &Session, label: &str, prefetch: bool) -> Result<String> {
         return Err(invalid());
     }
     if suffix != preferred {
-        log(&format!("RESTORE_PAYLOAD_CODEC_FROM_INDEX preferred={label}/apk.{preferred} selected={label}/apk.{suffix}"))?;
+        log(log::Level::Info, &format!("RESTORE_PAYLOAD_CODEC_FROM_INDEX preferred={label}/apk.{preferred} selected={label}/apk.{suffix}"))?;
     }
     Ok(suffix)
 }
@@ -3343,24 +3682,22 @@ fn stream_plan(job: &Session, dir: &Path, overlap: &str) -> Result<String> {
         .read(dir)?
         .ok_or_else(invalid)?
         .restore_mask()?;
-    crate::speedscan::workflow::stream_query(
-        job.tmp,
-        &["PLAN", &mask, if exact { overlap } else { "0" }],
-    )
+    crate::speedscan::workflow::stream_schedule(&mask, if exact { overlap } else { "0" })
 }
 fn stream_data(job: &Session, items: &mut Payloads, overlap: bool) -> Result {
     let label = items.label;
     let dir = items.dir;
-    use super::super::super::workflow::stream_query;
+    use super::super::super::workflow::stream_source;
     let overlap = u8::from(overlap).to_string();
     let Ok(plan) = stream_plan(job, dir, &overlap) else {
         items.failed("stream_plan_unavailable");
         return Ok(());
     };
-    let codec = archive_codec(&crate::native_ui::env("Compression_method"));
+    let codec = archive_codec(&job.config.compression_method);
     let mut pending = external::Tail::default();
     let result = (|| -> Result {
         for step in plan.split(',').filter(|s| *s != "-") {
+            crate::cpu_affinity::work_event();
             let mut fields = step.split(':');
             let (Some(key), Some(pct), Some(tail), None) =
                 (fields.next(), fields.next(), fields.next(), fields.next())
@@ -3378,10 +3715,7 @@ fn stream_data(job: &Session, items: &mut Payloads, overlap: bool) -> Result {
             if job.failed_transfer()? {
                 break;
             }
-            let suffix = stream_query(
-                job.tmp,
-                &["SOURCE", &job.protocol, &codec, &format!("{label}/{key}")],
-            );
+            let suffix = stream_source(job.tmp, &job.protocol, &codec, &format!("{label}/{key}"));
             let problem = match suffix.as_deref() {
                 Ok("missing") => {
                     ui_raw(
@@ -3398,7 +3732,7 @@ fn stream_data(job: &Session, items: &mut Payloads, overlap: bool) -> Result {
                     let filename = format!("{key}.{ext}");
                     let remote = format!(
                         "{}/{label}/{filename}",
-                        crate::native_ui::env("_RESTORE_SUBDIR").trim_end_matches('/')
+                        job.config.restore_subdir.clone().trim_end_matches('/')
                     );
                     let outcome = items.item(
                         job,

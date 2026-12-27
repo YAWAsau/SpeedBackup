@@ -43,6 +43,11 @@ use crate::signal::{Signal, SyncSignal};
 #[cfg(feature = "spin")]
 use spin1::{Mutex as Spinlock, MutexGuard as SpinlockGuard};
 use std::fmt::Formatter;
+#[cfg(any(
+    feature = "select",
+    all(feature = "spin", any(target_family = "unix", target_family = "windows"))
+))]
+use std::thread;
 use std::{
     collections::VecDeque,
     fmt,
@@ -51,7 +56,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Weak,
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -314,6 +318,7 @@ impl<T, S: ?Sized + Signal> Hook<T, S> {
         (ret, self.signal())
     }
 
+    #[cfg(any(feature = "async", feature = "select"))]
     pub fn is_empty(&self) -> bool {
         self.lock().map(|s| s.is_none()).unwrap_or(true)
     }
@@ -322,6 +327,7 @@ impl<T, S: ?Sized + Signal> Hook<T, S> {
         self.lock().unwrap().take()
     }
 
+    #[cfg(any(feature = "async", feature = "select"))]
     pub fn trigger(signal: S) -> Arc<Self>
     where
         S: Sized,
@@ -333,6 +339,7 @@ impl<T, S: ?Sized + Signal> Hook<T, S> {
         &self.1
     }
 
+    #[cfg(any(feature = "async", feature = "select"))]
     pub fn fire_nothing(&self) -> bool {
         self.signal().fire()
     }
@@ -461,6 +468,7 @@ impl<T> Chan<T> {
         }
     }
 
+    #[cfg(any(feature = "async", feature = "select"))]
     fn try_wake_receiver_if_pending(&mut self) {
         if !self.queue.is_empty() {
             while Some(false) == self.waiting.pop_front().map(|s| s.fire_nothing()) {}

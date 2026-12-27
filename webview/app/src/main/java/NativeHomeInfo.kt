@@ -2,7 +2,9 @@ package io.github.yawasau.speedbackup.webview
 
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
@@ -12,8 +14,12 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -25,6 +31,10 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+private val homeModelSuffix=Regex("""^(.+?)\s*[(（]([^()（）]+)[)）]\s*$""")
+private val homeSdkSuffix=Regex("""\s+SDK[:：]\s*[0-9]+""",RegexOption.IGNORE_CASE)
+private val homeSleepPercent=Regex("""(\d+(?:\.\d+)?)\s*%""")
+
 internal val nativeHomeIconLabels=mapOf(
     "品牌" to "brand",
     "型號" to "model",
@@ -34,6 +44,7 @@ internal val nativeHomeIconLabels=mapOf(
     "硬盘" to "storage",
     "存儲" to "storage",
     "處理器" to "processor",
+    "核心排程" to "cpu-affinity",
     "記憶體" to "memory",
     "Android" to "android",
     "系統" to "system",
@@ -58,11 +69,12 @@ internal val nativeHomeIconLabels=mapOf(
     "作者" to "author",
     "支援" to "support")
 @Composable internal fun NativeHomeInfoGroup(infoRows:List<JSONObject>,card:Color,text:Color,appRootAuthorization:Boolean=false){
+    val context=androidx.compose.ui.platform.LocalContext.current
     // App-owned state stays reactive in Compose, not in the backend info snapshot.
     val rows=if(appRootAuthorization)infoRows+JSONObject()
-        .put("label",AppRootAuthorization.title()).put("value",AppRootAuthorization.value())
+        .put("label",NativeLanguage.text(context,"App Root 授權"))
+        .put("value",NativeLanguage.text(context,AppRootAuthorization.value()))
         .put("iconKey","selinux") else infoRows
-    val context=androidx.compose.ui.platform.LocalContext.current
     val material=LocalNativeMaterial.current
     val scale=LocalNativeUiScale.current
     fun action(index:Int): (() -> Unit)? = if(appRootAuthorization&&index==infoRows.size) ({
@@ -78,6 +90,7 @@ internal val nativeHomeIconLabels=mapOf(
         val androidRow=byKey["android"]
         val systemRow=byKey["system"]
         val processorRow=byKey["processor"]
+        val cpuAffinityRow=byKey["cpu-affinity"]
         val memoryRow=byKey["memory"]
         val storageRow=byKey["storage"]
 
@@ -98,7 +111,7 @@ internal val nativeHomeIconLabels=mapOf(
         val busyboxPathRow=byKey["busybox-path"]?:rows.firstOrNull{val l=it.optString("label").trim();l.equals("busybox路徑",ignoreCase=true)||l.equals("busybox路径",ignoreCase=true)}
 
         val consumed=setOfNotNull(
-            brandRow,modelRow,androidRow,systemRow,processorRow,memoryRow,storageRow,
+            brandRow,modelRow,androidRow,systemRow,processorRow,cpuAffinityRow,memoryRow,storageRow,
             kernelRow,selinuxRow,managerRow,mountRow,userRow,rootRow,
             runtimeRow,uptimeRow,sleepRow,
             versionRow,busyboxVerRow,scriptPathRow,busyboxPathRow
@@ -138,7 +151,7 @@ internal val nativeHomeIconLabels=mapOf(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         val cm=context.getSystemService(android.content.ClipboardManager::class.java)
                         cm?.setPrimaryClip(android.content.ClipData.newPlainText(label,value))
-                        android.widget.Toast.makeText(context,NativeLanguage.text(context,"已複製 %s").format(label),android.widget.Toast.LENGTH_SHORT).show()
+                        NativeToastBus.show(context,NativeLanguage.text(context,"已複製 %s").format(label))
                     }
                     .heightIn(min=44.dp).padding(horizontal=12.dp,vertical=9.dp),
                 verticalArrangement=Arrangement.spacedBy(4.dp)
@@ -167,7 +180,7 @@ internal val nativeHomeIconLabels=mapOf(
                         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Top,horizontalArrangement=Arrangement.spacedBy(10.dp)){
                             Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
                                 val rawModel=modelRow?.optString("value").orEmpty()
-                                val match=Regex("""^(.+?)\s*[(（]([^()（）]+)[)）]\s*$""").matchEntire(rawModel.trim())
+                                val match=homeModelSuffix.matchEntire(rawModel.trim())
                                 val displayModel=match?.groupValues?.get(1)?.trim()?.ifEmpty{rawModel}?:rawModel
                                 val codename=match?.groupValues?.get(2)?.trim().orEmpty()
                                 val brandText=brandRow?.optString("value")?.trim().orEmpty().uppercase(java.util.Locale.ROOT)
@@ -186,7 +199,7 @@ internal val nativeHomeIconLabels=mapOf(
                                 }
                             }
                             androidRow?.optString("value")?.takeIf{it.isNotBlank()}?.let{ raw ->
-                                val shortVer=raw.trim().replace(Regex("""\s+SDK[:：]\s*[0-9]+""",RegexOption.IGNORE_CASE),"").trim()
+                                val shortVer=raw.trim().replace(homeSdkSuffix,"").trim()
                                 val badgeText=if(shortVer.startsWith("Android",ignoreCase=true))shortVer else "Android $shortVer"
                                 Box(Modifier.clip(RoundedCornerShape(999.dp)).background(okBg).padding(horizontal=10.dp,vertical=4.dp)){
                                     BasicText(badgeText,style=nativeTextStyle(color=okFg,fontSize=12.sp,fontWeight=FontWeight.SemiBold,scale=scale),maxLines=1)
@@ -213,6 +226,149 @@ internal val nativeHomeIconLabels=mapOf(
                                 }
                             }
                         }
+                        val cpuAffinitySpec=remember(cpuAffinityRow?.optString("value")) {
+                            parseCpuAffinitySpec(cpuAffinityRow?.optString("value")) ?: readLocalCpuAffinitySpec()
+                        }
+                        cpuAffinitySpec?.let { spec ->
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(dividerColor))
+                            val warnFg=if(isDark)Color(0xFFFBBF24) else Color(0xFFB45309)
+                            val primeFg=if(isDark)Color(0xFFC084FC) else Color(0xFF7C3AED)
+                            val isHomogeneous=spec.reason=="homogeneous"
+                            val isLowBattery=spec.reason=="low_battery"
+                            val statusText=when {
+                                isLowBattery -> NativeLanguage.text(context,"已暫停（低電量模式）")
+                                spec.transfer.isNotEmpty() && spec.guard==spec.transfer ->
+                                    "${NativeLanguage.text(context,"自動")} · ${NativeLanguage.text(context,"核心")} ${formatCpuRanges(spec.transfer)}（${spec.transfer.size} ${NativeLanguage.text(context,"核")}）"
+                                spec.guard.isNotEmpty() && spec.transfer.isEmpty() ->
+                                    "${NativeLanguage.text(context,"凍結")} ${formatCpuRanges(spec.guard)} · ${NativeLanguage.text(context,"傳輸")} ${NativeLanguage.text(context,"全核")}"
+                                spec.guard.isNotEmpty() && spec.transfer.isNotEmpty() ->
+                                    "${NativeLanguage.text(context,"凍結")} ${formatCpuRanges(spec.guard)} · ${NativeLanguage.text(context,"傳輸")} ${formatCpuRanges(spec.transfer)}"
+                                isHomogeneous -> NativeLanguage.text(context,"全核（均質架構）")
+                                else -> NativeLanguage.text(context,"全核（系統預設）")
+                            }
+                            fun coreColor(cpuId:Int,tier:Char):Triple<Color,Color,Color> {
+                                val inTransfer=cpuId in spec.transfer
+                                val inGuard=cpuId in spec.guard
+                                val activeAll=isHomogeneous && !isLowBattery
+                                return when {
+                                    isLowBattery -> Triple(ink.copy(alpha=.06f),ink.copy(alpha=.12f),muted)
+                                    (inTransfer || activeAll) && tier=='P' -> Triple(primeFg.copy(alpha=if(isDark).28f else .18f),primeFg.copy(alpha=.82f),if(isDark)Color(0xFFEDE9FE) else primeFg)
+                                    inTransfer || activeAll -> Triple(brandFg.copy(alpha=if(isDark).24f else .14f),brandFg.copy(alpha=.74f),if(isDark)Color(0xFFBAE6FD) else brandFg)
+                                    inGuard -> Triple(okFg.copy(alpha=if(isDark).22f else .14f),okFg.copy(alpha=.74f),if(isDark)Color(0xFFD1FAE5) else okFg)
+                                    else -> Triple(ink.copy(alpha=if(isDark).06f else .045f),ink.copy(alpha=if(isDark).10f else .08f),muted.copy(alpha=.65f))
+                                }
+                            }
+                            val legendItems=remember(spec,isDark,material,context) {
+                                val list=mutableListOf<Pair<Color,String>>()
+                                val sCount=spec.cores.count{it.second=='S'}
+                                val bCount=spec.cores.count{it.second=='B'||it.second=='A'}
+                                val pCount=spec.cores.count{it.second=='P'}
+                                val guardOnly=spec.guard.isNotEmpty() && spec.transfer.isEmpty()
+                                if(sCount>0) list += (if(isLowBattery) warnFg else muted.copy(alpha=.65f)) to "${sCount}× ${NativeLanguage.text(context,"小核")}"
+                                if(bCount>0) list += (if(isLowBattery) muted.copy(alpha=.65f) else if(guardOnly) okFg else brandFg) to "${bCount}× ${NativeLanguage.text(context,if(isHomogeneous)"效能核" else "大核")}"
+                                if(pCount>0) list += (if(isLowBattery) muted.copy(alpha=.65f) else if(guardOnly) okFg else primeFg) to "${pCount}× ${NativeLanguage.text(context,"超大核")}"
+                                list
+                            }
+                            val descText=when {
+                                isLowBattery -> NativeLanguage.text(context,"低電量暫停綁核，維持預設")
+                                spec.transfer.isNotEmpty() && spec.guard==spec.transfer -> NativeLanguage.text(context,"凍結與傳輸自動避開小核")
+                                spec.guard.isNotEmpty() && spec.transfer.isEmpty() -> NativeLanguage.text(context,"凍結走大核，傳輸保留全核")
+                                spec.guard.isNotEmpty() && spec.transfer.isNotEmpty() -> NativeLanguage.text(context,"凍結與傳輸自動避開小核")
+                                isHomogeneous -> NativeLanguage.text(context,"全高效能架構，無需避讓小核")
+                                else -> NativeLanguage.text(context,"維持系統預設核心排程")
+                            }
+                            Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)) {
+                                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.5.dp)) {
+                                    BasicText(NativeLanguage.text(context,"核心排程"),style=nativeTextStyle(color=muted,fontSize=12.sp,fontWeight=FontWeight.Medium,scale=scale),maxLines=1)
+                                    BasicText(statusText,style=nativeTextStyle(color=ink,fontSize=14.sp,fontWeight=FontWeight.SemiBold,scale=scale),maxLines=2,overflow=TextOverflow.Ellipsis)
+                                    BasicText(descText,style=nativeTextStyle(color=muted,fontSize=12.sp,fontWeight=FontWeight.Normal,scale=scale),maxLines=1,overflow=TextOverflow.Ellipsis)
+                                    if(legendItems.isNotEmpty()) {
+                                        Row(Modifier.fillMaxWidth().padding(top=1.dp),horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically) {
+                                            legendItems.forEach { (dotColor,label) ->
+                                                Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                                                    Box(Modifier.size(6.5.dp).clip(androidx.compose.foundation.shape.CircleShape).background(dotColor))
+                                                    BasicText(label,style=nativeTextStyle(color=muted,fontSize=11.5.sp,fontWeight=FontWeight.Medium,scale=scale),maxLines=1,overflow=TextOverflow.Ellipsis)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Compact 72dp QFN CPU Package (4-side metallic pins + PCB substrate + Pin-1 gold triangle + inner core matrix)
+                                val pinColor=ink.copy(alpha=if(isDark).26f else .20f)
+                                val substrateTop=if(isDark)Color(0xFF1A1F29) else Color(0xFFE7ECF4)
+                                val substrateBot=if(isDark)Color(0xFF101319) else Color(0xFFD8E0EC)
+                                val substrateBorder=ink.copy(alpha=if(isDark).18f else .15f)
+                                val dieWellBg=if(isDark)Color(0x7A000000) else Color(0x14000000)
+                                val pin1Gold=Color(0xFFFBBF24)
+                                val coreRows=spec.cores.chunked(4)
+                                val extraHeight=(coreRows.size-3).coerceAtLeast(0)*13
+                                Box(Modifier.size(72.dp,(72+extraHeight).dp),contentAlignment=Alignment.Center) {
+                                    Canvas(Modifier.fillMaxSize()) {
+                                        val pinCount=6
+                                        val pinLen=4.dp.toPx()
+                                        val pinThick=2.2.dp.toPx()
+                                        val pinRad=CornerRadius(1.dp.toPx())
+                                        val margin=13.dp.toPx()
+                                        val span=size.width-margin*2f
+                                        val step=if(pinCount>1)(span-pinThick)/(pinCount-1) else 0f
+                                        for(i in 0 until pinCount) {
+                                            val pos=margin+step*i
+                                            val sidePos=pos+(size.height-size.width)*i/(pinCount-1)
+                                            drawRoundRect(pinColor,Offset(pos,1.dp.toPx()),Size(pinThick,pinLen),pinRad)
+                                            drawRoundRect(pinColor,Offset(pos,size.height-pinLen-1.dp.toPx()),Size(pinThick,pinLen),pinRad)
+                                            drawRoundRect(pinColor,Offset(1.dp.toPx(),sidePos),Size(pinLen,pinThick),pinRad)
+                                            drawRoundRect(pinColor,Offset(size.width-pinLen-1.dp.toPx(),sidePos),Size(pinLen,pinThick),pinRad)
+                                        }
+                                    }
+                                    Box(
+                                        Modifier.size(58.dp,(58+extraHeight).dp)
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(Brush.linearGradient(listOf(substrateTop,substrateBot)))
+                                            .border(1.dp,substrateBorder,RoundedCornerShape(9.dp))
+                                            .padding(5.dp)
+                                    ) {
+                                        Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.SpaceBetween) {
+                                            BasicText("SOC",Modifier.align(Alignment.End),style=nativeTextStyle(color=ink.copy(alpha=.38f),fontSize=6.sp,fontWeight=FontWeight.SemiBold,scale=1f).copy(fontFamily=FontFamily.Monospace),maxLines=1)
+                                            Column(
+                                                Modifier.fillMaxWidth()
+                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .background(dieWellBg)
+                                                    .border(.8.dp,ink.copy(alpha=.10f),RoundedCornerShape(5.dp))
+                                                    .padding(2.5.dp),
+                                                verticalArrangement=Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                coreRows.forEach { rowCores ->
+                                                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(2.dp)) {
+                                                        rowCores.forEach { (cpuId,tier) ->
+                                                            val (bg,bd,fg)=coreColor(cpuId,tier)
+                                                            Box(
+                                                                Modifier.weight(1f).height(11.dp)
+                                                                    .clip(RoundedCornerShape(2.5.dp))
+                                                                    .background(bg)
+                                                                    .border(.8.dp,bd,RoundedCornerShape(2.5.dp)),
+                                                                contentAlignment=Alignment.Center
+                                                            ) {
+                                                                BasicText(cpuId.toString(),style=nativeTextStyle(color=fg,fontSize=7.sp,fontWeight=FontWeight.Bold,scale=1f).copy(fontFamily=FontFamily.Monospace),maxLines=1)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Spacer(Modifier.height(1.5.dp))
+                                        }
+                                        Canvas(Modifier.align(Alignment.BottomStart).size(4.5.dp)) {
+                                            val p=Path().apply {
+                                                moveTo(0f,size.height)
+                                                lineTo(size.width,size.height)
+                                                lineTo(0f,0f)
+                                                close()
+                                            }
+                                            drawPath(p,pin1Gold.copy(alpha=.90f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         storageRow?.let{ row ->
                             Box(Modifier.fillMaxWidth().height(1.dp).background(dividerColor))
                             Column(verticalArrangement=Arrangement.spacedBy(5.dp)){
@@ -228,10 +384,10 @@ internal val nativeHomeIconLabels=mapOf(
             val hasEngineeringDetails=selinuxRow!=null||userRow!=null||mountRow!=null||managerRow!=null||kernelRow!=null||busyboxVerRow!=null||runtimeRow!=null
             if(uptimeRow!=null||sleepRow!=null||versionRow!=null||hasEngineeringDetails){
                 val sleepPct=sleepRow?.optString("value")?.let{ v ->
-                    Regex("""(\d+(?:\.\d+)?)\s*%""").find(v)?.groupValues?.get(1)?.toFloatOrNull()?.div(100f)?.coerceIn(0f,1f)
+                    homeSleepPercent.find(v)?.groupValues?.get(1)?.toFloatOrNull()?.div(100f)?.coerceIn(0f,1f)
                 }
                 val sleepPctLabel=sleepRow?.optString("value")?.let{ v ->
-                    Regex("""(\d+(?:\.\d+)?)\s*%""").find(v)?.groupValues?.get(1)?.let{"$it%"}
+                    homeSleepPercent.find(v)?.groupValues?.get(1)?.let{"$it%"}
                 }
                 val shortVersion="v${BuildConfig.PROJECT_BUILD}"
                 val updateScope=rememberCoroutineScope()
@@ -397,4 +553,99 @@ internal val nativeHomeIconLabels=mapOf(
             }
         }
     }
+}
+
+private data class CpuAffinitySpec(
+    val guard:Set<Int>,
+    val transfer:Set<Int>,
+    val cores:List<Pair<Int,Char>>,
+    val reason:String,
+)
+
+private fun parseCpuAffinitySpec(raw:String?):CpuAffinitySpec? {
+    val s=raw?.trim().orEmpty()
+    if(!s.startsWith("v1|"))return null
+    val map=LinkedHashMap<String,String>()
+    for(part in s.substring(3).split('|')) {
+        val idx=part.indexOf('=')
+        if(idx>0) map[part.substring(0,idx)]=part.substring(idx+1)
+    }
+    fun parseSet(v:String?):Set<Int> = v.orEmpty().split(',').mapNotNull{it.trim().toIntOrNull()}.toSet()
+    val cores=map["cores"].orEmpty().split(',').mapNotNull { entry ->
+        val p=entry.split(':')
+        val id=p.getOrNull(0)?.trim()?.toIntOrNull()?:return@mapNotNull null
+        val tier=p.getOrNull(1)?.trim()?.firstOrNull()?:'A'
+        id to tier
+    }
+    if(cores.isEmpty())return null
+    return CpuAffinitySpec(
+        guard=parseSet(map["guard"]),
+        transfer=parseSet(map["transfer"]),
+        cores=cores,
+        reason=map["reason"].orEmpty()
+    )
+}
+
+private fun readLocalCpuAffinitySpec():CpuAffinitySpec? {
+    val count=Runtime.getRuntime().availableProcessors().coerceIn(0,64)
+    if(count<2)return null
+    val allowed=(0 until count).toList()
+    fun readScores(file:String):List<Long>? {
+        val out=ArrayList<Long>(allowed.size)
+        for(i in allowed) {
+            val v=runCatching{java.io.File("/sys/devices/system/cpu/cpu$i/$file").readText().trim().toLong()}.getOrNull()
+            if(v==null||v<=0L)return null
+            out.add(v)
+        }
+        return out
+    }
+    val (scores,threshold)=(readScores("cpu_capacity")?.let{it to 65L})
+        ?: (readScores("cpufreq/cpuinfo_max_freq")?.let{it to 85L})
+        ?: return CpuAffinitySpec(emptySet(),emptySet(),allowed.map{it to 'A'},"sysfs")
+    val min=scores.min()
+    val max=scores.max()
+    val homogeneous=min*100L >= max*threshold
+    if(homogeneous) {
+        val hasPrime=max*100L > min*110L
+        val cores=allowed.zip(scores).map { (cpu,score) ->
+            cpu to if(hasPrime && score*100L >= max*95L) 'P' else 'B'
+        }
+        return CpuAffinitySpec(emptySet(),emptySet(),cores,"homogeneous")
+    }
+    val selected=allowed.zip(scores).filter{(_,v)->v*100L > min*110L}.map{it.first}.toSet()
+    val hasPrime=scores.any{v -> v*100L > min*110L && v*100L < max*95L}
+    val cores=allowed.zip(scores).map { (cpu,score) ->
+        val tier=when {
+            score*100L <= min*110L -> 'S'
+            hasPrime && score*100L >= max*95L -> 'P'
+            else -> 'B'
+        }
+        cpu to tier
+    }
+    val guard=if(selected.size>=2) selected else emptySet()
+    val transfer=if(selected.size>=4) selected else emptySet()
+    val reason=when {
+        guard.isEmpty() -> "too_few"
+        transfer.isEmpty() -> "too_few"
+        else -> ""
+    }
+    return CpuAffinitySpec(guard,transfer,cores,reason)
+}
+
+private fun formatCpuRanges(cpus:Set<Int>):String {
+    val sorted=cpus.sorted()
+    if(sorted.isEmpty())return ""
+    val parts=ArrayList<String>()
+    var start=sorted[0]
+    var prev=sorted[0]
+    for(i in 1 until sorted.size) {
+        val c=sorted[i]
+        if(c==prev+1) prev=c
+        else {
+            parts.add(if(start==prev)"$start" else "$start–$prev")
+            start=c;prev=c
+        }
+    }
+    parts.add(if(start==prev)"$start" else "$start–$prev")
+    return parts.joinToString(",")
 }

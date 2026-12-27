@@ -12,6 +12,16 @@ final class AppOpModePolicy {
         return packageMode == 3 ? platformDefault : packageMode;
     }
 
+    // A legacy shared location switch can report ALLOW while the
+    // independently stored UID mode remains FOREGROUND. Never convert
+    // this observation to an unconditional UID grant.
+    static boolean sharedLocationRow(int op, boolean denied, Integer effective,
+                                     Integer pkg, Integer uid, Integer stored) {
+        return (op == 0 || op == 1) && denied && Integer.valueOf(0).equals(effective)
+                && (Integer.valueOf(3).equals(pkg) || (op == 0 && Integer.valueOf(0).equals(pkg)))
+                && Integer.valueOf(4).equals(uid) && uid.equals(stored);
+    }
+
     static boolean locationDisabledMatches(int expected, int effective, Integer stored,
                                             Boolean locationEnabled, boolean granted) {
         return granted && (expected == 0 || expected == 4) && effective == 1

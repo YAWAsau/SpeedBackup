@@ -537,12 +537,12 @@ pub(super) fn start() {
         h.available = result.is_ok();
         if let Err(e) = result {
             h.partial = true;
-            eprintln!("PROCESS_MONITOR events unavailable; no polling fallback: {e}");
+            log::warn!("PROCESS_MONITOR events unavailable; no polling fallback: {e}");
         }
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
-        let run = std::env::var_os("SPEEDBACKUP_RUN_TMPDIR");
-        let health = std::env::var_os("SPEEDBACKUP_REMOTE_HEALTH_DIR");
+        let run = crate::session_config::inputs().os_speedbackup_run_tmpdir();
+        let health = crate::session_config::inputs().os_speedbackup_remote_health_dir();
         registry_rows(
             &mut rows,
             &mut seen,
@@ -605,7 +605,7 @@ fn bootstrap(history: &mut History, rows: &mut Vec<Value>, seen: &mut BTreeSet<K
     let own = std::process::id();
     // An inherited owner PID is a hint, not authority. Accept it only when
     // it is an actual, fully rechecked root ancestor of this controller.
-    if let Some(owner) = std::env::var("SPEEDBACKUP_CONSOLE_OWNER")
+    if let Some(owner) = crate::session_config::inputs().text_speedbackup_console_owner()
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
     {

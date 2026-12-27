@@ -150,23 +150,8 @@ pub(super) fn prepare(c: &Context, id: &str, origin: &str) -> Result {
     Ok(())
 }
 
-fn log(dir: &Path, text: &str) {
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW_NATIVE | O_NONBLOCK)
-        .open(dir.join("ui.log"))
-    {
-        if f.metadata()
-            .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.uid() == 0 && m.mode() & 0o7077 == 0)
-        {
-            let _ = f.write_all(text.as_bytes());
-        }
-    }
-}
 fn ui(c: &Context, dir: &Path, text: &str) {
-    log(dir, text);
+    crate::sblog::at(&dir.join("ui.log"),true,||log::info!("{text}"));
     let output = text
         .split('\n')
         .map(|s| localized(c, s))

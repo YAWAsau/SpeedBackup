@@ -17,6 +17,8 @@ use std::{
 };
 #[path = "coord_actions.rs"]
 mod actions;
+#[path = "coord_v1_watch.rs"]
+mod v1_watch;
 #[path = "coord_events.rs"]
 mod events;
 #[path = "coord_lifecycle.rs"]
@@ -188,10 +190,16 @@ struct Session {
     observed_uid: i32,
     submitted: bool,
     native_uid: bool,
+    opaque_stop: bool,
     v1: bool,
     v2: bool,
+    // The v2 leaf watcher flag is deliberately unset on PARENT. This
+    // remembers admission only. It cannot attest current kernel ownership.
+    bound_parent: bool,
     guard: bool,
+    observer_failed: bool,
     events: std::sync::Arc<events::Observer>,
+    v1_watch: Option<std::sync::Arc<v1_watch::Watch>>,
 }
 // s.primary()->bool owner only; s.leaf_events()->bool; s.needs_end()->bool
 #[derive(Default)]
@@ -200,6 +208,9 @@ struct State {
     // A force-stop crosses Binder. Never hold the session lock across it.
     observer_stops: std::collections::BTreeSet<(i32, String)>,
     poisoned: bool,
+    // Only the coordinator that durably created a local observer fault may
+    // recognize it for another package's read-only backup admission.
+    observer_marker: Option<(i32, String, String)>,
 }
 // state.active(user:i32,pkg:&str,skip:i32)->Vec<i32> active primary tokens; state.poison(user:i32,pkg:&str,reason:&str) -> (); state.warn(user:i32,pkg:&str,reason:&str)->()
 
@@ -265,6 +276,24 @@ impl Session {
             "backup_app_scope" | "restore_app_scope"
         )
     }
+    fn arm_idle_writer(&mut self) {
+        // Without a live PID the first UID parent cannot be authenticated.
+        // Bind a restart observer instead. Only a verified empty UID can
+        // then use the quiet protocol, never an unproven frozen write.
+        if self.guard && self.owner == "restore_app_scope" {
+            self.respawn = true;
+        }
+    }
+    fn bound_observer(&mut self, policy: &str, reply: &str) {
+        // Keep the live role's original bind mode on the wire. Only after
+        // admission may it observe the same restart events as an idle role.
+        if policy == "exclusive-role-live" {
+            self.respawn = true;
+        }
+        self.bound_parent = reply == "PARENT" && policy == "exclusive-backup";
+        self.native_uid = reply == "PARENT" || matches!(policy,
+            "exclusive-backup" | "exclusive-respawn" | "exclusive-role" | "exclusive-role-live");
+    }
     fn leaf_events(&self) -> bool {
         self.owner == "backup_app_scope" || self.respawn && self.owner == "restore_app_scope"
     }
@@ -286,7 +315,7 @@ fn locked() -> io::Result<MutexGuard<'static, State>> {
         .lock()
         .map_err(|_| invalid())
 }
-fn mark(user: i32, pkg: &str, reason: &str, warning: bool) {
+fn mark(user: i32, pkg: &str, reason: &str, warning: bool) -> Option<String> {
     let path = run_dir().join(if warning {
         ".cgroup_freezer_warning"
     } else {
@@ -298,22 +327,51 @@ fn mark(user: i32, pkg: &str, reason: &str, warning: bool) {
         .mode(0o600)
         .open(path)
     {
-        let _ = writeln!(
-            f,
-            "primary_freezer_failure\nreason={}\nuser={user}\npackage={}",
+        let text = format!(
+            "primary_freezer_failure\nreason={}\nuser={user}\npackage={}\n",
             safe_word(reason),
             safe_word(pkg)
-        )
-        .and_then(|_| f.sync_all());
+        );
+        f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).ok()?;
+        return Some(text);
     }
+    None
+}
+fn backup_read_marker(st: &State, args: &[&str]) -> bool {
+    let ["backup-read", user, pkg] = args else { return false; };
+    let Some((source, failed, text)) = &st.observer_marker else { return false; };
+    let Ok(id) = user.parse::<i32>() else { return false; };
+    if id < 0 || !valid_pkg(pkg) || (id == *source && *pkg == failed.as_str()) {
+        return false;
+    }
+    let dir = run_dir();
+    let path = dir.join(".cgroup_freezer_tainted");
+    matches!(fs::symlink_metadata(dir.join(".cgroup_attempt_failed")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound)
+        && path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == text.len() as u64)
+        && fs::read(path).is_ok_and(|bytes| bytes == text.as_bytes())
 }
 impl State {
     fn poison(&mut self, user: i32, pkg: &str, reason: &str) {
         self.poisoned = true;
-        mark(user, pkg, reason, false)
+        let _ = mark(user, pkg, reason, false);
+    }
+    // Keep a failed scope active for release and fallback exclusion. Only
+    // this session loses authority. The run-wide warning remains durable.
+    fn fail_observer(&mut self, user: i32, pkg: &str, reason: &str, token: Option<i32>) {
+        for s in self.sessions.values_mut() {
+            if s.active && s.primary() && s.user == user && s.pkg == pkg
+                && token.is_none_or(|id| id == s.token)
+            {
+                s.observer_failed = true;
+            }
+        }
+        if let Some(text) = mark(user, pkg, reason, false) {
+            self.observer_marker = Some((user, pkg.to_owned(), text));
+        }
     }
     fn warn(&self, user: i32, pkg: &str, reason: &str) {
-        mark(user, pkg, reason, true)
+        let _ = mark(user, pkg, reason, true);
     }
     fn active(&self, user: i32, pkg: &str, skip: i32) -> Vec<i32> {
         self.sessions
@@ -327,7 +385,7 @@ impl State {
     fn unique(&self, user: i32, pkg: &str) -> Option<&Session> {
         let ids = self.active(user, pkg, -1);
         if let [token] = ids.as_slice() {
-            self.sessions.get(token)
+            self.sessions.get(token).filter(|s| !s.observer_failed)
         } else {
             None
         }
@@ -374,10 +432,17 @@ fn bind(s: &mut Session, out: &mut String, preflight: Option<&str>) -> io::Resul
         )?;
     }
     let policy = match kind {
+        "opaque" if s.respawn && !s.guard && s.owner == "restore_app_scope"
+            && uid >= 0 && uid / 100000 == s.user && (10000..=19999).contains(&(uid % 100000))
+            => "opaque-stop",
         "opaque" => "opaque",
         "leaf" => "leaf",
         "exclusive" if s.owner == "backup_app_scope" => "exclusive-backup",
+        // Only protect-writes starts with guard=true before bind. Ordinary
+        // respawn observers (including a legacy IME) remain read-only.
+        "exclusive" if s.respawn && s.guard && s.owner == "restore_app_scope" => "exclusive-role",
         "exclusive" if s.respawn => "exclusive-respawn",
+        "exclusive" if s.guard && s.owner == "restore_app_scope" => "exclusive-role-live",
         "exclusive" => "exclusive",
         _ => return Err(invalid()),
     };
@@ -387,13 +452,70 @@ fn bind(s: &mut Session, out: &mut String, preflight: Option<&str>) -> io::Resul
     let reply = scope::begin(&socket, s.user, &s.pkg, uid, s.token, policy)?;
     let _=writeln!(out,"CGROUP_FREEZE_SCOPE command=SCOPE_BEGIN uid={uid} token={} policy={policy} reply=CGFREEZER_SCOPE_result={reply}",s.token);
     s.observed_uid = uid;
-    s.native_uid = reply == "PARENT" || matches!(policy, "exclusive-backup" | "exclusive-respawn");
-    if reply == "LEAF" && s.native_uid && s.leaf_events() && !s.entries.is_empty() {
-        s.v1 = s.entries.iter().all(Entry::legacy);
-        s.v2 = s.entries.iter().all(|e| !e.legacy());
+    s.bound_observer(policy, &reply);
+    s.opaque_stop = policy == "opaque-stop" && reply == "LEAF";
+    if reply == "LEAF" && s.native_uid && s.leaf_events() {
+        if s.entries.is_empty() {
+            // An idle session has no receipt paths. Select an observer mode
+            // only. admit_observer_refresh still checks the actual PID backend.
+            if let Ok(probe) = native("BACKEND_PROBE", 2000) {
+                (s.v1, s.v2) = idle_observer_mode(&probe);
+            }
+        } else {
+            s.v1 = s.entries.iter().all(Entry::legacy);
+            s.v2 = s.entries.iter().all(|e| !e.legacy());
+        }
     }
     Ok(())
 }
+#[test]
+fn live_role_keeps_its_observer_after_binding_even_without_a_parent() {
+    for reply in ["LEAF", "PARENT"] {
+        let mut s = Session { owner: "restore_app_scope".into(), guard: true, ..Default::default() };
+        assert!(!s.leaf_events());
+        s.bound_observer("exclusive-role-live", reply);
+        assert!(s.native_uid && s.leaf_events() && s.respawn);
+    }
+    for policy in ["opaque", "leaf", "exclusive"] {
+        let mut s = Session { owner: "restore_app_scope".into(), guard: true, ..Default::default() };
+        s.bound_observer(policy, "LEAF");
+        assert!(!s.native_uid && !s.leaf_events() && !s.respawn);
+    }
+}
+#[test]
+fn idle_protected_restore_requires_native_scope() {
+    let mut s = Session { owner: "restore_app_scope".into(), guard: true, ..Default::default() };
+    assert!(s.entries.is_empty() && s.primary() && s.needs_guard());
+    assert!(!s.respawn && !s.leaf_events());
+    s.arm_idle_writer();
+    assert!(s.respawn && s.leaf_events());
+    s.respawn = false;
+    s.guard = false;
+    s.arm_idle_writer();
+    assert!(!s.needs_guard());
+    s.respawn = true;
+    assert!(s.needs_guard() && s.leaf_events());
+}
+fn idle_observer_mode(probe: &str) -> (bool, bool) {
+    let Some(row) = probe.lines().find(|l| l.starts_with("CGFREEZER_BACKEND_PROBE ok=true ")) else {
+        return (false, false);
+    };
+    match field(row, "preferred") {
+        "v1" => (true, false),
+        "v2" => (false, true),
+        _ => (false, false),
+    }
+}
+
+#[test]
+fn idle_leaf_mode_is_only_a_backend_hint() {
+    for (mode, expected) in [("v1", (true, false)), ("v2", (false, true)), ("none", (false, false))] {
+        let row = format!("CGFREEZER_BACKEND_PROBE ok=true preferred={mode}");
+        assert_eq!(idle_observer_mode(&row), expected);
+        assert_eq!(idle_observer_mode(&row.replace("true", "false")), (false, false));
+    }
+}
+
 // Only report the backends in the validated native session receipt.
 // Idle observation and failed/rolled-back binds are not successful freezes.
 fn start_backend<'a>(paths: impl Iterator<Item = &'a str>) -> &'static str {
@@ -523,10 +645,13 @@ fn start(
         }
         let combined =
             service::streaming() && matches!(owner, "backup_app_scope" | "restore_app_scope");
+        let audio_at = Instant::now();
         if !combined && audio(user, pkg).unwrap_or(true) {
             done(&mut out, "audio_playback_guard", -1, 0, 0, 0);
             return Ok(out);
         }
+        let audio_us = audio_at.elapsed().as_micros();
+        let open_at = Instant::now();
         let opened = journal("OPEN", &[])?;
         let (n, check) = opened.split_once('\t').ok_or_else(invalid)?;
         let token = int(n)?;
@@ -556,6 +681,8 @@ fn start(
             observed_uid: -1,
             ..Default::default()
         };
+        let open_us = open_at.elapsed().as_micros();
+        let pre_at = Instant::now();
         let mut pending = PendingCpuLock::default();
         let mut preflight = None;
         if combined {
@@ -589,7 +716,15 @@ fn start(
         }
         let command =
             format!("FREEZE_SESSION {pkg} {user} {timeout} {pid} {owner} {started} {token}");
+        let pre_us = pre_at.elapsed().as_micros();
+        let native_at = Instant::now();
         let r = frame(&command, &[], 30000).and_then(|raw| {
+            if raw.lines().any(|l| l == "CGFREEZER_RESTORE_RENAME verified=true") {
+                out.push_str("RESTORE_INITIAL_RENAME verified=true\n");
+            }
+            for row in raw.lines().filter(|l| l.starts_with("CGFREEZER_PHASES ") || l.starts_with("CGFREEZER_JOURNAL ")) {
+                let _ = writeln!(out, "{row}");
+            }
             let _ = writeln!(
                 out,
                 "CGROUP_FREEZE_NATIVE_PACKAGE package={pkg} user={user} viaDaemon=true output={}",
@@ -626,9 +761,15 @@ fn start(
             );
             return Ok(out);
         }
+        let native_us = native_at.elapsed().as_micros();
+        let bind_at = Instant::now();
         let keep = !idle || s.primary() || owner == "timeline";
         if keep {
-            if (if idle { s.respawn } else { s.needs_guard() })
+            if idle { s.arm_idle_writer(); }
+            // A verified force-stop commonly leaves protect-writes idle.
+            // Its native scope must exist before QuietIme or FrozenWrite.
+            let scope_at = Instant::now();
+            if s.needs_guard()
                 && bind(&mut s, &mut out, preflight.as_deref()).is_err()
             {
                 // The rollback owns both wake restoration and lock release.
@@ -659,16 +800,21 @@ fn start(
                 );
                 return Ok(out);
             }
+            let scope_us = scope_at.elapsed().as_micros();
+            let watch_at = Instant::now();
             if !idle {
                 let backend = start_backend(s.entries.iter().map(|e| e.path.as_str()));
                 let _ = writeln!(out, "CGROUP_FREEZER_SUMMARY stage=start ok=true token={token} user={user} package={pkg} checked={checked} frozenCount={frozen} alreadyFrozen={already} failed={failed} backend={backend}");
             }
             s.active = s.primary();
-            if s.active && s.leaf_events() && (!idle || s.respawn) {
+            v1_watch::arm(&mut s);
+            if s.active && s.leaf_events() {
                 events::start_events(&s, &mut out, pending.0.take().is_some())
             }
             state.sessions.insert(token, s);
+            let _ = writeln!(out, "CGROUP_BIND_PHASES scopeUs={scope_us} watchUs={}", watch_at.elapsed().as_micros());
         }
+        let _ = writeln!(out, "CGROUP_START_PHASES combined={combined} audioUs={audio_us} openUs={open_us} preflightUs={pre_us} nativeUs={native_us} bindWatchUs={} totalUs={}",bind_at.elapsed().as_micros(), clock.elapsed().as_micros());
         if idle && keep {
             out.push_str("CGROUP_FREEZE_IDLE_SESSION stateWritten=true\n")
         }
@@ -687,6 +833,116 @@ fn start(
     }
     Err(invalid())
 }
+// This is only a pre-payload stop route. It neither promotes an opaque
+// session to a UID owner nor hands out a frozen-write receipt.
+fn v1_prepare_session<'a>(state: &'a State, user: i32, pkg: &str, token: i32) -> io::Result<&'a Session> {
+    let s = state.unique(user, pkg).ok_or_else(invalid)?;
+    require(!state.poisoned && s.token == token && token > 0 && s.owner == "restore_app_scope"
+        && s.respawn && s.guard && s.submitted && s.observed_uid / 100000 == user
+        && (10000..=19999).contains(&(s.observed_uid % 100000)))?;
+    Ok(s)
+}
+
+fn v1_prepare_route(s: &Session) -> bool {
+    s.native_uid && s.v1 && !s.v2 && !s.opaque_stop && s.entries.iter().all(Entry::legacy)
+}
+
+#[test]
+fn v1_prepare_only_routes_a_submitted_unique_restore_session() {
+    let s = Session {
+        token: 17, pkg: "pkg.app".into(), observed_uid: 10111, owner: "restore_app_scope".into(),
+        active: true, guard: true, submitted: true, respawn: true, native_uid: true, v1: true,
+        ..Session::default()
+    };
+    let mut state = State::default();
+    let admit = |state: &State| v1_prepare_session(state, 0, "pkg.app", 17).is_ok();
+    for bad in [
+        Session { active: false, ..s.clone() }, Session { guard: false, ..s.clone() },
+        Session { submitted: false, ..s.clone() }, Session { respawn: false, ..s.clone() },
+        Session { observed_uid: 110111, ..s.clone() }, Session { owner: "backup_app_scope".into(), ..s.clone() },
+    ] {
+        state.sessions.insert(17, bad);
+        assert!(!admit(&state));
+    }
+    state.sessions.insert(17, s.clone());
+    assert!(admit(&state));
+    assert!(v1_prepare_session(&state, 0, "pkg.app", 18).is_err());
+    assert!(v1_prepare_route(&s));
+    state.poisoned = true;
+    assert!(!admit(&state));
+    state.poisoned = false;
+    state.sessions.insert(18, Session { token: 18, ..s.clone() });
+    assert!(!admit(&state));
+    assert!(!v1_prepare_route(&Session { v2: true, ..s.clone() }));
+    let mut opaque = Session { native_uid: false, opaque_stop: true, v1: false, ..s.clone() };
+    assert!(!v1_prepare_route(&opaque));
+    opaque.entries.push(Entry { path: "/old/cgroup.procs".into(), ..Entry::default() });
+    assert!(!v1_prepare_route(&opaque));
+    assert!(!v1_prepare_route(&Session {
+        entries: vec![Entry { path: "/new/cgroup.freeze".into(), ..Entry::default() }], ..s
+    }));
+}
+
+fn v1_finish_idle(audit: &str, pkg: &str) -> bool {
+    let mut confirmed = audit.lines().filter(|line| line.starts_with("PROCESS_OBSERVER_INVENTORY_CONFIRMED "));
+    let expected = format!("PROCESS_OBSERVER_INVENTORY_CONFIRMED package={pkg} observations=2 idle=true");
+    audit.lines().next() == Some("SAFE") && confirmed.next() == Some(expected.as_str())
+        && confirmed.next().is_none()
+}
+#[test]
+fn finish_requires_two_empty_inventories() {
+    let ok = "SAFE\nPROCESS_OBSERVER_INVENTORY_CONFIRMED package=pkg.app observations=2 idle=true";
+    assert!(v1_finish_idle(ok, "pkg.app"));
+    assert!(!v1_finish_idle(ok, "pkg.other"));
+    for bad in ["SAFE".to_owned(), ok.replace("SAFE", "HARD"), ok.replace("true", "false"),
+        ok.replace("=2", "=1"), format!("{ok}\n{ok}")] {
+        assert!(!v1_finish_idle(&bad, "pkg.app"));
+    }
+}
+fn prepare_v1_respawn(user: i32, pkg: &str, token: i32, stage: &str, expected: &str) -> Out {
+    require(user >= 0 && valid_pkg(pkg) && matches!(stage, "begin" | "accepted" | "finish"))?;
+    let s = {
+        let state = locked()?;
+        v1_prepare_session(&state, user, pkg, token)?.clone()
+    };
+    require(v1_prepare_route(&s))?;
+    let uid = s.observed_uid;
+    let kind = "exclusive";
+    let stamp = format!("{token}:{uid}:{}:{kind}", s.started);
+    require(if stage == "begin" { expected == "-" } else { expected == stamp })?;
+    let current = || -> io::Result<()> {
+        let state = locked()?;
+        let now = v1_prepare_session(&state, user, pkg, token)?;
+        require(std::sync::Arc::ptr_eq(&now.events, &s.events) && now.observed_uid == uid
+            && now.started == s.started && v1_prepare_route(now))
+    };
+    let u = user.to_string();
+    require(dex("identity", &[&u, pkg])? == format!("{uid} {kind}") && !audio(user, pkg)?)?;
+    current()?;
+    if stage == "accepted" {
+        // Only after an accepted Binder stop. The journal and native worker
+        // must still independently attest the exact fatal, owned leaf.
+        for e in &s.entries {
+            events::run("observeBackupProcessFast", &[u.clone(), pkg.into(), uid.to_string(),
+                e.pid.to_string(), "retire-killed".into(), token.to_string()])?;
+        }
+        current()?;
+        return Ok(format!("RECHECK {stamp}"));
+    }
+    // No coordinator lock across the independently pinned UID convergence.
+    let audit = events::observer_event_for(
+        &[u, pkg.into(), uid.to_string(), "-1".into(), "task".into()], token, &s.events,
+    )?;
+    if audit.lines().next() != Some("SAFE") {
+        return Ok(audit);
+    }
+    if stage == "finish" && !v1_finish_idle(&audit, pkg) {
+        return Ok(format!("NOT_EMPTY\n{audit}"));
+    }
+    current()?;
+    Ok(format!("V1 {stamp}\n{audit}"))
+}
+
 fn dispatch(op: &str, args: &[String]) -> Out {
     let a: Vec<_> = args.iter().map(String::as_str).collect();
     let p = |i: usize| a.get(i).ok_or_else(invalid).and_then(|s| int::<i32>(s));
@@ -694,18 +950,15 @@ fn dispatch(op: &str, args: &[String]) -> Out {
     match op {
         "observerPreferred" => return Ok(crate::guard_policy::hard(word(0)?, false).to_string()),
         "observerAction" => return policy::run(args),
+        "prepareV1Respawn" if a.len() == 5 =>
+            return prepare_v1_respawn(p(0)?, word(1)?, p(2)?, word(3)?, word(4)?),
+        "retireOpaqueStop" if a.len() == 3 =>
+            return events::retire_opaque_stop(p(0)?, word(1)?, p(2)?),
         "lifecycle" => return lifecycle::run(word(0)?, word(1)?),
         "observerRestored" => return Ok(actions::observer_restored(word(0)?).to_string()),
         "wchanPidList" => return actions::wchan_pids(p(0)?, word(1)?, word(2)?),
+        "observerEvent" => return events::observer_event(args),
         "observeBackupProcessFast"
-        | "reconcileBoundRename"
-        | "hintMainBirth"
-        | "observeLeafProcessHint"
-        | "observePrimaryUid"
-        | "observeDepartedBackupPid"
-        | "reconcileBackupObserverRefresh"
-        | "observePrimaryUidBound"
-        | "recordPrimaryProcessDeath"
         | "isOwnedPidFrozen" => return events::run(op, args),
         "cgroupFreezeDaemonEnsure" => {
             let hello = native("HELLO", 800)?;
@@ -720,6 +973,17 @@ fn dispatch(op: &str, args: &[String]) -> Out {
                 .filter(|_| field(&hello, "pid") == pid && field(&caps, "parentDirect") == "true")
                 .map(|(dev, ino)| format!(" boundDev={dev} boundIno={ino}"))
                 .unwrap_or_default();
+            if !proof.is_empty() && a.first() == Some(&"backup-batch") {
+                // Only prepare the run's own authenticated facts connection.
+                // No state lock, app identity, playback verdict or CPU lock.
+                static WARM: std::sync::Once = std::sync::Once::new();
+                WARM.call_once(|| {
+                    let user = root::current_user();
+                    let _ = std::thread::Builder::new().name("guard-facts".into()).spawn(move || {
+                        let _ = dex("warmPreflight", &[&user]);
+                    });
+                });
+            }
             return Ok(format!("CGROUP_FREEZE_DAEMON_ENSURE ok=true reason={} viaDaemon=true persistent=true pinned=true{proof}\n{caps}\n{}",sanitize(a.first().unwrap_or(&"batch")),result("cgroup-daemon-ensure",true,-1,[-1;5],None,None)));
         }
         _ => (),
@@ -766,15 +1030,22 @@ fn dispatch(op: &str, args: &[String]) -> Out {
         ),
         "primaryIntegrityFailed" => Ok(st.poisoned.to_string()),
         "markPrimaryIntegrityFailure" => {
-            st.poison(p(0)?, word(1)?, word(2)?);
+            let (user, pkg, reason) = (p(0)?, word(1)?, word(2)?);
+            // Java also reports HARD (including connection failures).
+            if (reason.starts_with("observer-") || reason == "audio-guard-primary")
+                && user >= 0 && valid_pkg(pkg)
+            {
+                st.fail_observer(user, pkg, reason, None);
+            } else {
+                st.poison(user, pkg, reason);
+            }
             Ok("OK".into())
         }
         "cgroupFreezeIntegrity" => Ok(
             if st.poisoned
-                || run_dir()
-                    .join(".cgroup_freezer_tainted")
-                    .try_exists()
-                    .unwrap_or(true)
+                || (!matches!(fs::symlink_metadata(run_dir().join(".cgroup_freezer_tainted")),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound)
+                    && !backup_read_marker(st, &a))
             {
                 "CGROUP_INTEGRITY_FAILED\n".into()
             } else {

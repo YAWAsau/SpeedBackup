@@ -17,32 +17,30 @@ enum Action {
     Frozen,
     Ordinary(bool),
 }
-fn action(p: &str, roles: &Roles, fast_list: &str, risk_list: &str) -> Result<Action> {
+fn action(p: &str, roles: &Roles, fast_list: &str, risk_list: &str, owned: bool) -> Result<Action> {
     if !process_helpers::is_valid_android_pkg(p) {
         return Err(invalid());
     }
-    if roles.guarded(p) || guard_policy::critical(p) {
+    if roles.guarded(p) || roles.target(p) || guard_policy::never(p) {
         return Ok(Action::Skip);
     }
-    let flags = guard_policy::classify(
-        &[
-            p,
-            "1",
-            &roles.home,
-            &roles.ime,
-            "1",
-            "1",
-            fast_list,
-            risk_list,
-            "auto",
-            "1",
-            "smart",
-        ]
-        .map(String::from),
+    let flags = guard_policy::classify_request(guard_policy::PolicyInput {
+        pkg: p,
+        restore: "1",
+        home: &roles.home,
+        ime: &roles.ime,
+        use_home: "1",
+        use_ime: "1",
+        extra_fast: fast_list,
+        extra_risk: risk_list,
+        freeze: "auto",
+        net: "1",
+        net_policy: "smart",
+    },
     )
     .ok_or_else(invalid)?;
     let has = |key: &str| flags.split_ascii_whitespace().any(|s| s == key);
-    if !has("fast") && !has("risk") {
+    if !has("fast") && !has("risk") && !owned {
         return Ok(Action::Skip);
     }
     if (p.starts_with("com.android.launcher")
@@ -82,36 +80,36 @@ fn stop(
     let fast_settle = match action {
         Action::Skip => return Ok(()),
         Action::Frozen => {
-            let dir = env_value("SPEEDBACKUP_RUN_TMPDIR");
+            let dir = crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default();
             if Path::new(&dir)
                 .join(".restore_frozen_uid_dirty")
                 .try_exists()?
             {
-                check(process_helpers::frozen(&[dir, user, pkg.into()]) == 0)?;
+                check(process_helpers::frozen_marker(std::path::Path::new(&dir), &user, pkg, None).is_ok())?;
             }
             return Ok(());
         }
         Action::Ordinary(settle) => settle,
     };
-    if !env_value("_AUDIO_PLAYBACK_FILE").is_empty() && playback.blocks(pkg)? {
+    if !crate::session_config::current().audio_playback_file.is_empty() && playback.blocks(pkg)? {
         return Ok(());
     }
     let id = user.parse::<u32>().map_err(|_| invalid())?;
     if id > i32::MAX as u32 {
         return Err(invalid());
     }
-    let socket = env_value("SB_ROOT_SOCKET");
+    let socket = crate::session_config::current().sb_root_socket.clone();
     if socket.is_empty() {
         return Err(invalid());
     }
-    let verify = env_value("SPEEDBACKUP_FORCE_STOP_VERIFY_TIMEOUT_MS");
+    let verify = crate::session_config::current().force_stop_verify_timeout_ms.clone();
     let app = Package {
         client: root::Client { socket: &socket },
         user: &user,
         name: pkg,
         verify: if verify.is_empty() { "700" } else { &verify },
     };
-    let fast = !disabled(&env_value("SPEEDBACKUP_RESTORE_GUARD_FASTPATH"));
+    let fast = !disabled(&crate::session_config::current().restore_guard_fastpath.clone());
     if !fast {
         let delay = env_value(if fast_settle {
             "SPEEDBACKUP_CGROUP_FAST_SETTLE_BARRIER_MS"
@@ -121,7 +119,7 @@ fn stop(
         let _ = app.barrier(
             &format!("restore_post_state_kill_{reason}"),
             job.debug,
-            env_value("SPEED_DEBUG_DEEP") == "1",
+            crate::session_config::options().opt_speed_debug_deep() == "1",
             barrier_delay(fast_settle, &delay),
         );
     }
@@ -133,33 +131,33 @@ fn stop(
         [
             "auto",
             if fast { "1" } else { "0" },
-            &env_value("SPEEDBACKUP_RESTORE_GUARD_FASTPATH_RECHECK_MS"),
-            &env_value("SPEEDBACKUP_RESTORE_LIVE_GUARD_RECHECK_MS"),
-            &env_value("SPEEDBACKUP_RESTORE_LIVE_GUARD_PROCWAIT_TIMEOUT_MS"),
-            &env_value("SPEEDBACKUP_NATIVE_KILL_TIMEOUT_MS"),
+            crate::session_config::options().opt_speedbackup_restore_guard_fastpath_recheck_ms(),
+            crate::session_config::options().opt_speedbackup_restore_live_guard_recheck_ms(),
+            crate::session_config::options().opt_speedbackup_restore_live_guard_procwait_timeout_ms(),
+            crate::session_config::options().opt_speedbackup_native_kill_timeout_ms(),
         ],
         &mut scan,
         &mut kills,
     );
-    if let Ok(mut out) = fs::OpenOptions::new()
-        .append(true)
-        .open(env_value("SPEED_DEBUG_CMD_LOG"))
-    {
-        let _ = out.write_all(&scan).and_then(|_| out.write_all(&kills));
-    }
+    crate::sblog::at(std::path::Path::new(&crate::session_config::current().speed_debug_cmd_log.clone()),false,||{
+        for data in [&scan,&kills] {
+            if !data.is_empty() {log::info!("{}",String::from_utf8_lossy(data));}
+        }
+    });
     check(rc == 0)
 }
 fn sweep(job: &Session, rows: BTreeSet<(String, String)>, reason: &str) -> Result {
     let roles = Roles::load(job, true)?;
     let fast_list = setting("hard")?;
-    let high = env_value("SPEEDBACKUP_PROCESS_OBSERVER_HIGH_RISK_PACKAGES");
+    let high = crate::session_config::current().process_observer_high_risk_packages.clone();
+    let leases = optional(&job.tmp.join(CG))?;
     let mut targets = Vec::new();
     let mut seen = BTreeSet::new();
     for (pkg, label) in rows {
         if !seen.insert(pkg.clone()) || self_package(&pkg)? {
             continue;
         }
-        let op = action(&pkg, &roles, &fast_list, &high)?;
+        let op = action(&pkg, &roles, &fast_list, &high, restore_token(&leases, &pkg)?.is_some())?;
         if op != Action::Skip {
             targets.push((pkg, label, op));
         }
@@ -169,17 +167,17 @@ fn sweep(job: &Session, rows: BTreeSet<(String, String)>, reason: &str) -> Resul
     let mut playback = audio_playback::Playback::default();
     let mut failed = false;
     for (n, (pkg, label, op)) in targets.into_iter().enumerate() {
-        let _ = progress(n, total, &format!("正在終止高風險 App 舊進程 {label}"), tag);
+        let _ = progress(n, total, &format!("正在終止App 舊進程 {label}"), tag);
         if let Err(e) = stop(job, &pkg, op, reason, &mut playback) {
             failed = true;
-            let _ = log(&format!(
+            let _ = log(log::Level::Error, &format!(
                 "RESTORE_POST_STATE_KILL_FAILED package={pkg} reason={reason} error={e}"
             ));
         }
         let _ = progress(
             n + 1,
             total,
-            &format!("高風險 App 舊進程處理完成 {label}"),
+            &format!("App 舊進程處理完成 {label}"),
             tag,
         );
     }
@@ -196,7 +194,7 @@ pub(in super::super) fn after_state(job: &Session, final_pass: bool) -> Result<b
     } else {
         "restore_post_appstate_done"
     };
-    let switch = env_value("SPEEDBACKUP_RESTORE_POST_STATE_GUARD");
+    let switch = crate::session_config::options().opt_speedbackup_restore_post_state_guard().to_owned();
     let enabled = !disabled(&switch) && switch != "none";
     let rows = pending(job.tmp);
     let release = present(&job.tmp.join(BATCH))
@@ -205,7 +203,7 @@ pub(in super::super) fn after_state(job: &Session, final_pass: bool) -> Result<b
     let mut success = rows.is_ok();
     if release {
         let _ = ui("3", "正在釋放恢復守護，AppState/SSAID 已處理完成");
-        let _ = log(&format!(
+        let _ = log(log::Level::Info, &format!(
             "PROGRESS_HINT tag=restore_guard_release msg={}",
             tr("正在釋放恢復守護，AppState/SSAID 已處理完成")
         ));
@@ -251,38 +249,41 @@ fn ambiguous_batch_reply_is_not_replayed() -> Result {
 fn finish(job: &Session, reason: &str) -> Result {
     startup::start(job.tmp)?;
     let tmp = text(job.tmp)?;
-    let args = [
-        tmp.into(),
-        env_value("SB_ROOT_SOCKET"),
-        startup::user()?,
-        env_value("_ROOT_DAEMON_PID_FILE"),
-        connection::tool("classes.dex")?,
-        env_value("_ROOT_DAEMON_START_LOCK"),
-        format!("{}/rootdex.pid", env_value("_DEX_WATCHDOG_DIR")),
-        "all".into(),
-        "-".into(),
-        "0".into(),
-        "0".into(),
-        "0".into(),
-        "-".into(),
-        text(&job.tmp.join(BATCH))?.into(),
-        text(&job.tmp.join(PKGS))?.into(),
-        "-".into(),
-    ];
+    let cfg = job.config;
+    let batch = job.tmp.join(BATCH);
+    let packages = job.tmp.join(PKGS);
+    let release = guard_lifecycle::Release {
+        dir: tmp,
+        socket: &cfg.sb_root_socket,
+        user: &startup::user()?,
+        pidfile: &cfg.root_daemon_pid_file,
+        dex: &connection::tool("classes.dex")?,
+        start_lock: &cfg.root_daemon_start_lock,
+        watchdog: &format!("{}/rootdex.pid", cfg.dex_watchdog_dir),
+        scope: guard_lifecycle::Scope {
+            mode: "all", pkg: "-", observer: "0", cgroup: "0", net: "0", paused: "-",
+            batch: text(&batch)?,
+            packages: text(&packages)?,
+            marker: "-",
+        },
+    };
     let rc = release_once(&job.restore_docs.release_uncertain, || {
-        guard_lifecycle::run(&args)
+        guard_lifecycle::release_guard(release).unwrap_or_else(|e| {
+            log::error!("guard lifecycle: {e}");
+            74
+        })
     })?;
     if job.tmp.join(".pause.lock").try_exists()? {
-        check(crate::cgfreezer::guard_pause::run(&["recover".into(), tmp.into()]) == 0)?;
+        check(crate::cgfreezer::guard_pause::change(std::path::Path::new(tmp), crate::cgfreezer::guard_pause::PauseAction::Recover).is_ok())?;
     }
     match rc {
         0 => Ok(()),
-        75 => super::run(job, &["recover".into(), reason.into()]),
+        75 => super::recover_guards(job, reason),
         _ => Err(invalid()),
     }
 }
 #[test]
-fn policy_skips_short_lived_roles_and_unlisted_packages() -> Result {
+fn policy_skips_protected_roles_and_checks_ordinary_packages() -> Result {
     let roles = Roles {
         home: "org.test.home".into(),
         ime: "org.test.ime".into(),
@@ -294,15 +295,16 @@ fn policy_skips_short_lived_roles_and_unlisted_packages() -> Result {
         "com.google.android.inputmethod.latin",
         "com.miui.home",
     ] {
-        assert_eq!(action(p, &roles, p, p)?, Action::Skip);
+        assert_eq!(action(p, &roles, p, p, true)?, Action::Skip);
     }
-    assert_eq!(action("org.test.other", &roles, "", "")?, Action::Skip);
+    assert_eq!(action("org.test.other", &roles, "", "", false)?, Action::Skip);
+    assert_eq!(action("org.test.other", &roles, "", "", true)?, Action::Ordinary(false));
     assert_eq!(
-        action("org.test.other", &roles, "org.test.other", "")?,
+        action("org.test.other", &roles, "org.test.other", "", false)?,
         Action::Ordinary(true)
     );
     assert_eq!(
-        action("org.test.other", &roles, "", "org.test.other")?,
+        action("org.test.other", &roles, "", "org.test.other", false)?,
         Action::Ordinary(false)
     );
     Ok(())

@@ -12,7 +12,7 @@ pub(super) mod runtime;
 
 fn stream_running() -> bool {
     startup::running().unwrap_or_else(|error| {
-        let _ = log(&format!("STREAM_CONTROL_UNAVAILABLE error={error}"));
+        let _ = log(log::Level::Error, &format!("STREAM_CONTROL_UNAVAILABLE error={error}"));
         false
     })
 }
@@ -86,7 +86,7 @@ fn seed_media(j: &Session, dest: &Path) -> Result<bool> {
     let staging = Scope::child(dest.parent().ok_or_else(invalid)?, "media-seed")?;
     let staged = staging.0.join("app_details.json");
     if transfer::single(j, &remote, &staged).is_err() {
-        log(&format!(
+        log(log::Level::Warn, &format!(
             "MEDIA_APPDETAILS_REMOTE_SEED_SKIP rel={remote} dest={}",
             dest.display()
         ))?;
@@ -109,7 +109,7 @@ fn seed_media(j: &Session, dest: &Path) -> Result<bool> {
     } else {
         crate::speedscan::local_backup_manage::move_new(&staged, dest)?;
     }
-    log(&format!(
+    log(log::Level::Info, &format!(
         "MEDIA_APPDETAILS_REMOTE_SEED_OK rel={remote} dest={}",
         dest.display()
     ))?;
@@ -153,7 +153,6 @@ fn start_accounting(j: &Session) -> Result {
 #[path = "backup_display.rs"]
 pub(super) mod display;
 fn media_only(j: &mut Session, args: &[String]) -> Result {
-    use crate::native_ui::env;
     let [scope, parent, entry, stream, manager, keep] = args else {
         return Err(invalid());
     };
@@ -164,17 +163,22 @@ fn media_only(j: &mut Session, args: &[String]) -> Result {
     admission::battery()?;
     let dest = transfer::Destination::standalone(j, parent, entry, stream == "1", keep)?;
     let root = &dest.root;
-    let args = [scope.clone(), root.clone(), stream.clone(), manager.clone()];
+    let args = MediaRequest {
+        scope: &scope,
+        backup: &root,
+        stream: &stream,
+        manager: &manager,
+    };
     start_accounting(j)?;
     runtime::config(j, None, &paths)?;
-    ui("0", "需要中止時，請在工作畫面點選「停止工作」")?;
+    ui((log::Level::Info, "0"), "需要中止時，請在工作畫面點選「停止工作」")?;
     let streaming = stream == "1" && !j.protocol.is_empty();
     let mut failed = false;
-    if let Err(e) = media(j, &args, &paths, dest.usb) {
-        log(&format!("BACKUP_MEDIA_FAILED error={e}"))?;
+    if let Err(e) = media_request(j, args, &paths, dest.usb) {
+        log(log::Level::Error, &format!("BACKUP_MEDIA_FAILED error={e}"))?;
         failed = true;
     }
-    let per_app = env("remote_upload_per_app");
+    let per_app = crate::session_config::options().opt_remote_upload_per_app().to_owned();
     let mut fatal = streaming && j.failed_transfer()?;
     if let Err(e) = finish_remote(
         j,
@@ -185,13 +189,13 @@ fn media_only(j: &mut Session, args: &[String]) -> Result {
         false,
         &dest.before,
     ) {
-        log(&format!("REMOTE_CLEANUP_FAILED error={e}"))?;
+        log(log::Level::Warn, &format!("REMOTE_CLEANUP_FAILED error={e}"))?;
         failed = true;
     }
     transfer::finish_watch(j)?;
     fatal |= streaming && j.failed_transfer()?;
     if fatal {
-        log("REMOTE_STREAM_FATAL_MEDIA_ONLY_EXIT rc=126")?;
+        log(log::Level::Error, "REMOTE_STREAM_FATAL_MEDIA_ONLY_EXIT rc=126")?;
     }
     guard::backup_warning(j)?;
     failed |= payload_report::Estimate::default().finish(j).is_err();
@@ -294,10 +298,22 @@ fn details_sdcardfs_fallback_never_clobbers() {
     fs::remove_dir_all(base).unwrap();
 }
 
-fn media(j: &Session, args: &[String], raw: &str, usb: bool) -> Result {
-    let [scope, backup, stream, manager] = args else {
-        return Err(invalid());
-    };
+#[derive(Clone, Copy)]
+struct MediaRequest<'a> {
+    scope: &'a str,
+    backup: &'a str,
+    stream: &'a str,
+    manager: &'a str,
+}
+#[path = "media_eta.rs"]
+pub(super) mod media_eta;
+fn media_request(j: &Session, request: MediaRequest<'_>, raw: &str, usb: bool) -> Result {
+    let MediaRequest {
+        scope,
+        backup,
+        stream,
+        manager,
+    } = request;
     let standalone = scope == "only";
     let remote = !j.protocol.is_empty();
     let streaming = stream == "1" && remote;
@@ -352,6 +368,12 @@ fn media(j: &Session, args: &[String], raw: &str, usb: bool) -> Result {
         "0",
         &tr("Media備份開始"),
     );
+    let sizes = Sizes::get(j);
+    let tar_rows = read(&j.tmp.join(".dir_size_tar_input_map.tsv")).unwrap_or_default();
+    let inputs = media_eta::tar_inputs(&tar_rows);
+    let eta = media_eta::Plan::start(
+        "media_backup", remote, paths.iter().map(|path| media_eta::cached_size(sizes, &inputs, path)),
+    );
     let mut created = false;
     let mut failed = false;
     for (i, path) in paths.iter().enumerate() {
@@ -371,12 +393,14 @@ fn media(j: &Session, args: &[String], raw: &str, usb: bool) -> Result {
         }
         let name = path.rsplit('/').next().ok_or_else(invalid)?;
         if matches!(name, "" | "." | "..") || name.contains(['\t', '\\']) {
+            let _skipped = eta.begin(i + 1);
             failed = true;
             continue;
         }
         let msg = format!("備份第{}/{total}個資料夾 剩下{}個", i + 1, total - i - 1);
         ui("3", &msg)?;
         display::overlay("media", i + 1, total, "-", name);
+        let _eta_item = eta.begin(i + 1);
         if !standalone {
             crate::native_ui::session_notify("progress", &count, &i.to_string(), &tr(&msg));
         }
@@ -407,7 +431,6 @@ fn media(j: &Session, args: &[String], raw: &str, usb: bool) -> Result {
                 }
                 created = true;
             }
-            let env = crate::native_ui::env;
             failed |= !entry(j, "", "Media", name, stream == "1", |journal| {
                 data(
                     j,
@@ -418,10 +441,10 @@ fn media(j: &Session, args: &[String], raw: &str, usb: bool) -> Result {
                         String::new(),
                         String::new(),
                         text(&folder)?.into(),
-                        env("path"),
-                        env("path2"),
-                        env("path3"),
-                        stream.clone(),
+                        crate::session_config::current().external.clone(),
+                        crate::session_config::current().ce.clone(),
+                        crate::session_config::current().de.clone(),
+                        stream.to_owned(),
                         String::new(),
                         String::new(),
                     ],
@@ -500,7 +523,7 @@ fn media(j: &Session, args: &[String], raw: &str, usb: bool) -> Result {
                     let _: io::Result<()> = Err(e).at("backup.media.rmdir", &folder);
                 }
             }
-            ui("0", "Media 無實際備份內容，僅移除真正空目錄；其他檔案保留")?;
+            ui((log::Level::Info, "0"), "Media 無實際備份內容，僅移除真正空目錄；其他檔案保留")?;
         } else {
             if has_list {
                 list_session::sync_list(root, &list, "media")?;
@@ -521,20 +544,8 @@ fn media(j: &Session, args: &[String], raw: &str, usb: bool) -> Result {
     Ok(())
 }
 
-#[derive(PartialEq, Debug)]
-enum Freeze {
-    Skip,
-    Normal,
-    Ordinary,
-}
-fn freeze(policy: &str, special: bool, full: bool) -> Freeze {
-    match policy {
-        "all" | "full" | "on" | "enable" | "enabled" | "1" | "true" | "TRUE" => Freeze::Normal,
-        "none" | "off" | "disable" | "disabled" | "0" | "false" | "FALSE" => Freeze::Skip,
-        _ if special => Freeze::Normal,
-        _ if full => Freeze::Ordinary,
-        _ => Freeze::Skip,
-    }
+fn freeze(global: bool, scope: bool, excluded: bool) -> bool {
+    !excluded && (global || scope)
 }
 fn net(policy: &str, high_risk: bool) -> bool {
     match policy {
@@ -662,7 +673,7 @@ fn payloads(pkg: &str) -> Vec<&'static str> {
     }
     v
 }
-use super::super::super::backup_pool::FingerprintStats;
+use super::super::super::backup_pool::{AppOutcome, FingerprintStats};
 // One serial dispatcher per thread. Pool workers return their counters in
 // backup-counts, so no per-entry logging, locks or extra files are required.
 thread_local! {
@@ -788,7 +799,7 @@ impl<'a> Fingerprint<'a> {
             "BACKUP_DIR_FINGERPRINT_UNAVAILABLE"
         };
         let detail = error.map_or_else(String::new, |e| format!(" error={e}"));
-        let _ = log(&format!(
+        let _ = log(log::Level::Warn, &format!(
             "{event} package={pkg} scope={key} attempt={} phase={phase}{detail}",
             round + 1
         ));
@@ -884,24 +895,23 @@ impl QuietScope<'_> {
             && matches!(marker.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound)
     }
     fn prepare(&mut self, j: &Session, pkg: &str, entry: &str) -> Result {
-        let env = crate::native_ui::env;
         let enabled = !matches!(
-            env("SPEEDBACKUP_APP_QUIESCE_SCOPE_CACHE").as_str(),
+            crate::session_config::options().opt_speedbackup_app_quiesce_scope_cache().to_owned().as_str(),
             "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF" | "disable" | "DISABLE"
         );
-        let ttl = env("SPEEDBACKUP_APP_QUIESCE_SCOPE_CACHE_TTL_MS")
+        let ttl = crate::session_config::options().opt_speedbackup_app_quiesce_scope_cache_ttl_ms().to_owned()
             .parse::<u64>()
             .unwrap_or(900000);
         let safe = pkg.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
         let marker = j.tmp.join(format!(".app_local_read_released_{safe}"));
         if enabled && self.fresh(ttl, &marker) {
-            return log(&format!("APP_SCOPE_QUIESCE_CACHE_HIT pkg={pkg} entry={entry} ttlMs={ttl} action=skip-kill-app"));
+            return log(log::Level::Info, &format!("APP_SCOPE_QUIESCE_CACHE_HIT pkg={pkg} entry={entry} ttlMs={ttl} action=skip-kill-app"));
         }
         self.since = None;
         if self.owner.ok_or_else(invalid)?.stop_app()? {
             self.since = Some(Instant::now());
         } else {
-            let debug = PathBuf::from(env("SPEED_DEBUG_RUN_DIR"));
+            let debug = PathBuf::from(crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default());
             if debug.is_absolute() && debug.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 use std::os::unix::fs::OpenOptionsExt;
                 if let Ok(mut f) = fs::OpenOptions::new()
@@ -913,7 +923,7 @@ impl QuietScope<'_> {
                     let _ = writeln!(f, "{pkg}");
                 }
             }
-            log(&format!(
+            log(log::Level::Warn, &format!(
                 "BACKUP_QUIESCE_UNCONFIRMED pkg={pkg} entry={entry}"
             ))?;
         }
@@ -947,22 +957,32 @@ impl Run<'_> {
         let owner = quiet.owner.ok_or_else(invalid)?;
         let policy = owner.policy(self.freezer, self.network)?;
         let flag = |key| policy.split_ascii_whitespace().any(|name| name == key);
-        let special =
-            (flag("hard") || flag("fast")) && (!flag("never") || flag("home") || flag("ime"));
-        let action = freeze(self.freezer, special, self.full);
-        if (flag("global") || flag("scope")) && !matches!(action, Freeze::Skip) {
-            if let Err(e) = owner.freeze(matches!(action, Freeze::Ordinary), flag("fast")) {
-                log(&format!(
-                    "BACKUP_FREEZER_UNAVAILABLE pkg={pkg} kind={:?}",
-                    e.kind()
+        let role = flag("role-backup");
+        if role || freeze(flag("global"), flag("scope"), flag("excluded")) {
+            if let Err(e) = owner.freeze() {
+                log(log::Level::Warn, &format!(
+                    "BACKUP_FREEZER_UNAVAILABLE pkg={pkg} risk={} kind={:?}",
+                    flag("risk"), e.kind()
                 ))?;
             }
+        }
+        if flag("excluded") {
+            if role {
+                let armed = owner.frozen();
+                log(crate::sblog::optional(armed), &format!("BACKUP_ROLE_FREEZE pkg={pkg} armed={armed}"))?;
+                if armed {
+                    if let Err(e) = owner.watch(false) {
+                        log(log::Level::Warn, &format!("BACKUP_WATCH_UNAVAILABLE pkg={pkg} kind={:?}", e.kind()))?;
+                    }
+                }
+            }
+            return Ok(());
         }
         if !owner.frozen() {
             quiet.prepare(j, pkg, "app")?;
         }
         if let Err(e) = owner.watch(net(self.network, flag("risk")) && flag("net")) {
-            log(&format!(
+            log(log::Level::Warn, &format!(
                 "BACKUP_WATCH_UNAVAILABLE pkg={pkg} kind={:?}",
                 e.kind()
             ))?;
@@ -1046,7 +1066,7 @@ impl Run<'_> {
                                     tr("後續 payload 備份")
                                 ),
                             )?;
-                            log(&format!("REMOTE_STREAM_FATAL_ABORT_APP_PAYLOADS app={label} package={pkg} where=before_{key}"))?;
+                            log(log::Level::Error, &format!("REMOTE_STREAM_FATAL_ABORT_APP_PAYLOADS app={label} package={pkg} where=before_{key}"))?;
                             break;
                         } else {
                             if key == "timeline" {
@@ -1117,21 +1137,24 @@ impl Run<'_> {
         }
         Ok(complete)
     }
-    fn one(&mut self, j: &Session, label: &str, pkg: &str, index: usize) -> Result {
+    fn one(&mut self, j: &Session, label: &str, pkg: &str, index: usize) -> Result<AppOutcome> {
+        let _scope = crate::sblog::scope(pkg, "backup");
+        log::debug!("backup start index={index}");
         let started = Instant::now();
         if label.is_empty()
             || pkg.is_empty()
             || pkg.contains(['/', '\\', '\t'])
             || matches!(pkg, "." | "..")
         {
-            return fail("警告! 應用清單（appList.json）包名獲取失敗，可能修改有問題");
+            return fail("警告! 應用清單（appList.json）包名獲取失敗，可能修改有問題")
+                .map(|_| AppOutcome::Failed);
         }
         if let Some(volume) = self.volume {
             volume.verify(self.backup)?;
         }
         let stripped = label.replace(['!', '！'], "");
         let base = safe_name(&stripped, pkg);
-        log(&format!(
+        log(log::Level::Info, &format!(
             "BACKUP_APP_START index={index} pkg={pkg} label={label}"
         ))?;
         if !self.resume.is_empty()
@@ -1145,7 +1168,7 @@ impl Run<'_> {
                 self.per_app,
             )?
         {
-            return Ok(());
+            return Ok(AppOutcome::Skipped);
         }
         if self.audio.blocks(pkg)? {
             guard::skip_playing(j, pkg, label, "backup")?;
@@ -1172,7 +1195,7 @@ impl Run<'_> {
                 Journal::new(j, &app, pkg, "app", "", String::new(), self.stream)?
                     .skipped("audio_playing")?;
             }
-            return Ok(());
+            return Ok(AppOutcome::Skipped);
         }
         let paths =
             crate::speedscan::restore_package_maps::inventory::lookup_value(j.tmp, "paths", pkg)
@@ -1191,13 +1214,13 @@ impl Run<'_> {
                 ),
             )?;
             resume::account(j, label, "blocked", "1", "apk_path_unavailable")?;
-            return Ok(());
+            return Ok(AppOutcome::Failed);
         };
         display::item_begin(index, self.total, pkg, label)?;
         let active = appstate_run::protect_active(j, pkg, self.protect_active)?;
         if active {
             ui_raw(
-                "0",
+                (log::Level::Info, "0"),
                 &format!(
                     "{label}{text0}",
                     text0 = tr(" 依前台／後台保護設定略過備份")
@@ -1209,11 +1232,11 @@ impl Run<'_> {
         let excluded = active || black && self.exclude;
         let no_data = flagged || black;
         if flagged {
-            ui("0", "跳過備份所有數據")?;
+            ui((log::Level::Info, "0"), "跳過備份所有數據")?;
         }
         if black {
             ui(
-                "0",
+                (log::Level::Info, "0"),
                 if self.exclude {
                     "黑名單應用跳過備份"
                 } else {
@@ -1326,7 +1349,7 @@ impl Run<'_> {
         } else if self.stream && !excluded && !fast {
             let finalize = || backup_metadata::finalize(j, &name, pkg, &details);
             indexed = finalize().or_else(|_| finalize()).unwrap_or_else(|e| {
-                eprintln!("profile stage {name}: {e}");
+                log::error!("profile stage {name}: {e}");
                 false
             });
             if indexed {
@@ -1359,7 +1382,7 @@ impl Run<'_> {
         )?;
         let receipt = if indexed && tracked && complete && j.accounting.valid() {
             window.finish(&name).unwrap_or_else(|e| {
-                let _ = log(&format!(
+                let _ = log(log::Level::Warn, &format!(
                     "OPERATION_RESUME_LEDGER_INVALID package={pkg} error={e}"
                 ));
                 None
@@ -1368,10 +1391,11 @@ impl Run<'_> {
             None
         };
         let per_app = !self.stream && self.remote && self.per_app;
+        let mut uploaded = true;
         if per_app && complete {
             if let Some(keys) = &receipt {
                 if let Err(err) = resume::save(j, self.resume, pkg, &name, false, &folder, keys) {
-                    log(&format!(
+                    log(log::Level::Warn, &format!(
                         "OPERATION_RESUME_RECORD_FAILED kind=backup package={pkg} error={err}"
                     ))?;
                 }
@@ -1383,8 +1407,9 @@ impl Run<'_> {
                     &name,
                     receipt.as_ref().map(|_| (pkg, Path::new(self.resume))),
                 ) {
+                    uploaded = false;
                     fs::write(j.tmp.join(".nonstream_metadata_upload_failed"), "")?;
-                    log(&format!("UPLOAD_APP_FAILED package={pkg} error={e}"))?;
+                    log(log::Level::Error, &format!("UPLOAD_APP_FAILED package={pkg} error={e}"))?;
                 }
             } else {
                 ui("2", "無備份變更，跳過上傳")?;
@@ -1396,13 +1421,13 @@ impl Run<'_> {
             &tr("正在完成 {0} 備份收尾...").replace("{0}", &name),
         )?;
         owner.finish(false)?;
-        log(&format!("BACKUP_GUARD_RELEASED pkg={pkg}"))?;
+        log(log::Level::Info, &format!("BACKUP_GUARD_RELEASED pkg={pkg}"))?;
         if let Some(keys) = receipt.filter(|_| !per_app) {
             if !j.failed_transfer()? && j.accounting.valid() {
                 if let Err(err) =
                     resume::save(j, self.resume, pkg, &name, self.stream, &folder, &keys)
                 {
-                    log(&format!(
+                    log(log::Level::Warn, &format!(
                         "OPERATION_RESUME_RECORD_FAILED kind=backup package={pkg} error={err}"
                     ))?;
                 }
@@ -1420,7 +1445,26 @@ impl Run<'_> {
             self.stream,
             self.usb,
         )?;
-        log(&format!("BACKUP_APP_PHASES preflightMs={} entryAndGuardMs={} metadataFinalMs={} guardFinalMs={} uiFinalMs={} totalMs={} clock=monotonic",guard_at.as_millis(),(metadata_at-guard_at).as_millis(),(release_at-metadata_at).as_millis(),(ui_at-release_at).as_millis(),(started.elapsed()-ui_at).as_millis(),started.elapsed().as_millis()))
+        log(log::Level::Info, &format!("BACKUP_APP_PHASES preflightMs={} entryAndGuardMs={} metadataFinalMs={} guardFinalMs={} uiFinalMs={} totalMs={} clock=monotonic",guard_at.as_millis(),(metadata_at-guard_at).as_millis(),(release_at-metadata_at).as_millis(),(ui_at-release_at).as_millis(),(started.elapsed()-ui_at).as_millis(),started.elapsed().as_millis()))?;
+        Ok(app_outcome(
+            excluded,
+            fast,
+            complete && indexed && uploaded,
+            self.stream && !indexed && j.transfer_reason() == "stream_interrupted",
+        ))
+    }
+}
+fn app_outcome(excluded: bool, fast: bool, committed: bool, interrupted: bool) -> AppOutcome {
+    if excluded {
+        AppOutcome::Skipped
+    } else if interrupted {
+        AppOutcome::Unfinished
+    } else if !committed {
+        AppOutcome::Failed
+    } else if fast {
+        AppOutcome::Skipped
+    } else {
+        AppOutcome::Succeeded
     }
 }
 #[derive(Debug, PartialEq)]
@@ -1481,16 +1525,15 @@ fn apps(j: &Session, args: &[String]) -> Result {
     else {
         return Err(invalid());
     };
-    let env = crate::native_ui::env;
-    let native = std::env::var_os("SB_POOL_PARENT").is_some();
+    let native = crate::session_config::inputs().os_sb_pool_parent().is_some();
     let selection = if native {
-        env("SB_WORKER_ROW")
+        crate::session_config::options().opt_sb_worker_row().to_owned()
     } else {
         descriptor_lines(SessionInput::Selection)?
     };
     let blacklist = if native {
-        let pkg = env("LOCAL_WORKER_PKG");
-        if env("SB_WORKER_BLACK") == "1" {
+        let pkg = crate::session_config::options().opt_local_worker_pkg().to_owned();
+        if crate::session_config::options().opt_sb_worker_black() == "1" {
             blacklist_counts(&pkg)
         } else {
             Default::default()
@@ -1498,12 +1541,12 @@ fn apps(j: &Session, args: &[String]) -> Result {
     } else {
         read_blacklist()?
     };
-    let volume = Volume::worker(&crate::native_ui::env("SB_WORKER_VOLUME"))?;
+    let volume = Volume::worker(crate::session_config::options().opt_sb_worker_volume())?;
     let mut job = Run {
         volume,
         total: selection.lines().count(),
         usb: volume.is_some(),
-        protect_active: switch(&crate::native_ui::env("Background_apps_ignore"), false)?,
+        protect_active: switch(crate::session_config::options().opt_background_apps_ignore(), false)?,
         receipts: Default::default(),
         audio: Default::default(),
         tmp: j.tmp,
@@ -1527,7 +1570,7 @@ fn apps(j: &Session, args: &[String]) -> Result {
         first.parse().map_err(io::Error::other)?,
         last.parse().map_err(io::Error::other)?,
     )?;
-    if !crate::native_ui::env("LOCAL_POOL_JOB_DIR").is_empty() {
+    if !crate::session_config::current().local_pool_job_dir.is_empty() {
         j.accounting.commit_worker(j.tmp)?;
         if partial.is_some() {
             fs::File::create_new(j.tmp.join("backup-partial"))?.sync_all()?;
@@ -1586,30 +1629,37 @@ fn run_apps(
         if job.stream && stopped(j, "app_loop_top", "應用")? {
             break;
         }
-        if let Err(e) = job.one(j, row.label, row.package, start + offset) {
-            let _ = log(&format!(
-                "BACKUP_APP_FAILED package={} error={e}",
-                row.package
-            ));
-            if matches!(
-                e.kind(),
-                io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe | io::ErrorKind::StorageFull
-            ) || !j.accounting.valid()
-                || (job.stream && j.failed_transfer()?)
-            {
-                return Err(e);
+        crate::cpu_affinity::work_event();
+        let e = match job.one(j, row.label, row.package, start + offset) {
+            Ok(outcome) => {
+                j.accounting.count_app(outcome);
+                continue;
             }
-            if let Some(volume) = job.volume {
-                volume.verify(job.backup)?;
-            }
-            let _ = ui_raw("0", &format!("{} {}", tr("備份失敗"), row.package));
-            first_error.get_or_insert(e);
+            Err(e) => e,
+        };
+        let _ = log(log::Level::Error, &format!(
+            "BACKUP_APP_FAILED package={} error={e}",
+            row.package
+        ));
+        let cancelled = matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe);
+        if !cancelled && !(job.stream && j.transfer_reason() == "stream_interrupted") {
+            j.accounting.count_app(AppOutcome::Failed);
         }
+        if cancelled || e.kind() == io::ErrorKind::StorageFull || !j.accounting.valid()
+            || (job.stream && j.failed_transfer()?)
+        {
+            return Err(e);
+        }
+        if let Some(volume) = job.volume {
+            volume.verify(job.backup)?;
+        }
+        let _ = ui_raw("0", &format!("{} {}", tr("備份失敗"), row.package));
+        first_error.get_or_insert(e);
     }
     Ok(first_error)
 }
 pub(super) fn run(j: &mut Session, args: &[String]) -> Result {
-    let enabled = crate::native_ui::env("SPEED_DEBUG_ENABLE") == "1";
+    let enabled = crate::session_config::current().speed_debug_enable == "1";
     let previous = FP_STATS.replace(enabled.then(FingerprintStats::default));
     let old_missing = FP_MISSING.replace(0);
     let result = dispatch_backup(j, args);
@@ -1617,13 +1667,13 @@ pub(super) fn run(j: &mut Session, args: &[String]) -> Result {
     let missing = FP_MISSING.replace(old_missing);
     if let Some(stats) = stats {
         let worker = args.first().is_some_and(|s| s == "apps")
-            && std::env::var_os("SB_POOL_PARENT").is_some();
+            && crate::session_config::inputs().os_sb_pool_parent().is_some();
         if !worker
             && (stats.before > 0
                 || stats.frozen > 0
                 || args.first().is_some_and(|s| s == "workflow"))
         {
-            let _ = log(&fp_summary(stats, missing));
+            let _ = log(crate::sblog::optional(stats.failed == 0 && missing == 0 && stats.changed == 0), &fp_summary(stats, missing));
         }
     }
     result
@@ -1646,9 +1696,10 @@ mod tests {
     use super::*;
     #[test]
     fn guard_policy() {
-        assert_eq!(freeze("auto", false, true), Freeze::Ordinary);
-        assert_eq!(freeze("auto", true, true), Freeze::Normal);
-        assert_eq!(freeze("off", true, true), Freeze::Skip);
+        assert!(freeze(true, false, false));
+        assert!(freeze(false, true, false));
+        assert!(!freeze(false, false, false));
+        assert!(!freeze(true, true, true));
         assert!(!net("smart", false));
         assert!(net("smart", true));
         assert!(!net("off", true));
@@ -1843,7 +1894,7 @@ fn apk_stage(
         origin,
         apk_count: paths.len(),
     }
-    .run(j, journal, None)
+    .run(j, journal)
 }
 fn apk_member(path: &Path) -> bool {
     path.is_absolute()
@@ -1880,17 +1931,16 @@ pub(super) use ledger::Accounting;
 use ledger::Journal;
 
 fn record_failure(pkg: &str, key: &str, reason: &str) -> Result {
+    let _ = log(log::Level::Error, &format!("BACKUP_ENTRY_FAILED package={pkg} entry={key} reason={reason}"));
     let detail = match reason {
-        "freezer_guard_invalid" | "guard_not_quiescent" => {
-            Some("無法確認 App 在讀取期間維持凍結，本項未完成。")
-        }
+        "retry_tar_error" => Some("重試後仍無法完成封存。"),
         "validation_failed" | "validation_or_record_missing" => Some("封存檔未通過驗證。"),
         "retry_changed_as_read" => Some("讀取時檔案仍在變動，重試後無法完成封存。"),
         "source_lookup_failed" => Some("無法讀取備份來源，請檢查目錄與權限。"),
         "timeline_upload_failed" => Some("時間軸上傳失敗。"),
         _ => None,
     };
-    let target = crate::native_ui::env("_UI_FAILURE_FILE");
+    let target = crate::session_config::options().opt_ui_failure_file().to_owned();
     if let Some(why) = detail.filter(|_| Path::new(&target).is_absolute()) {
         if let Ok(mut out) = fs::OpenOptions::new()
             .create_new(true)
@@ -1935,7 +1985,7 @@ fn progress_key(job: &str, pkg: &str, key: &str) -> Result<Option<String>> {
     Ok(Some(format!("backup/{index}/{pkg}/{key}")))
 }
 pub(super) fn worker_key(pkg: &str, key: &str) -> Result<Option<String>> {
-    progress_key(&crate::native_ui::env("LOCAL_POOL_JOB_DIR"), pkg, key)
+    progress_key(&crate::session_config::current().local_pool_job_dir.clone(), pkg, key)
 }
 #[test]
 fn worker_progress_binding_is_per_archive() -> Result {
@@ -1956,6 +2006,7 @@ pub(super) fn entry(
     stream: bool,
     run: impl FnOnce(&Journal<'_>) -> Result,
 ) -> Result<bool> {
+    let _scope = crate::sblog::scope(pkg, "backup");
     let hint = Sizes::get(j).hint(pkg, app, key);
     if let Some(binding) = worker_key(pkg, key)? {
         let id = binding.split('/').nth(1).ok_or_else(invalid)?;
@@ -1971,7 +2022,7 @@ pub(super) fn entry(
         journal.consider()?;
         let outcome = run(&journal);
         if let Err(error) = &outcome {
-            eprintln!("backup payload {key}: {error}");
+            log::error!("backup payload {key}: {error}");
         }
         code = take_code(outcome.is_err());
         reason = journal.close(code)?;
@@ -2070,7 +2121,7 @@ fn apk(j: &Session, journal: &Journal<'_>, args: &[String], paths: Vec<String>) 
             version.clone()
         };
         ui_raw(
-            "0",
+            (log::Level::Warn, "0"),
             &format!(
                 "{text0}{current}",
                 text0 = tr("當前apk版本號獲取失敗，保留/寫入保底版本:")
@@ -2105,7 +2156,7 @@ fn apk(j: &Session, journal: &Journal<'_>, args: &[String], paths: Vec<String>) 
                     j.accounting.count("same")?;
                     return ui("2", "Apk版本無更新(遠端備份無變化) 跳過備份");
                 }
-                ui("0", "版本相符但遠端缺apk檔, 補備份一次")?;
+                ui((log::Level::Warn, "0"), "版本相符但遠端缺apk檔, 補備份一次")?;
             }
         } else {
             ui("2", "遠端無此備份 將備份一次並上傳")?;
@@ -2219,11 +2270,13 @@ fn apk(j: &Session, journal: &Journal<'_>, args: &[String], paths: Vec<String>) 
                 || confirm_archive(j, journal, &folder.join("apk"), validated, true).is_err()
             {
                 apk_error(journal, "apk_metadata_failed", 1)?;
-            } else if pkg == "com.android.chrome" {
-                if let Err(e) = trichrome(Path::new("/data/app"), folder) {
-                    eprintln!("Chrome auxiliary APK: {e}");
-                }
             } else {
+                // Trichrome is optional. Every confirmed APK belongs in the restore list.
+                if pkg == "com.android.chrome" {
+                    if let Err(e) = trichrome(Path::new("/data/app"), folder) {
+                        log::warn!("Chrome auxiliary APK: {e}");
+                    }
+                }
                 completed_app(j, name, pkg)?;
             }
         }
@@ -2281,7 +2334,6 @@ fn comparison(raw: &str) -> (&str, &str) {
 pub(super) struct Sizes {
     uids: std::collections::HashMap<String, String>,
     versions: std::collections::HashMap<String, String>,
-    final_reads: std::collections::HashMap<String, Option<(String, String)>>,
     values: std::collections::HashMap<(String, String), Vec<u64>>,
     custom: std::collections::HashMap<String, String>,
     hints: std::collections::HashMap<(String, String), Option<(String, String)>>,
@@ -2290,41 +2342,7 @@ pub(super) struct Sizes {
     fast: std::collections::HashSet<String>,
     missing: std::collections::HashMap<String, std::collections::HashSet<String>>,
 }
-#[test]
-fn final_read_release_requires_unique_exact_identity() {
-    let mut table = Sizes::default();
-    table.read_plan("Demo\tcom.a\tdata\nDemo\tcom_a\tuser\nDemo\torg.frknkrc44.hma_oss\tdata\n");
-    assert!(table.final_read("com.a", "Demo", "data"));
-    assert!(!table.final_read("com_a", "Demo", "data"));
-    assert!(!table.final_read("com.a", "Other", "data"));
-    assert!(!table.final_read("org.frknkrc44.hma_oss", "Demo", "data"));
-    table.read_plan("Demo\tcom.a\tdata\n");
-    assert!(!table.final_read("com.a", "Demo", "data"));
-}
 impl Sizes {
-    fn read_plan(&mut self, rows: &str) {
-        for row in rows.lines() {
-            let mut parts = row.split('\t');
-            let (Some(app), Some(pkg), Some(entry)) = (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            self.final_reads
-                .entry(pkg.into())
-                .and_modify(|v| *v = None)
-                .or_insert(Some((app.into(), entry.into())));
-        }
-    }
-    pub(super) fn final_read(&self, pkg: &str, app: &str, key: &str) -> bool {
-        !matches!(
-            pkg,
-            "" | "github.tornaco.android.thanos" | "org.frknkrc44.hma_oss"
-        ) && self
-            .final_reads
-            .get(pkg)
-            .and_then(Option::as_ref)
-            .is_some_and(|(a, k)| a == app && k == key)
-    }
     fn load(rows: &str, fingerprints: String) -> Self {
         let mut cache = Self {
             fingerprints,
@@ -2364,9 +2382,6 @@ impl Sizes {
             );
             cache.uids = list_session::versions(&j.tmp.join(".pkg_uid"));
             cache.versions = list_session::versions(&j.tmp.join(".pkg_ver"));
-            cache.read_plan(
-                &read(&j.tmp.join(".remote_stream_local_read_plan.tsv")).unwrap_or_default(),
-            );
             cache.plan(
                 &read(&j.tmp.join(".backup_run.plan")).unwrap_or_default(),
                 &read(&j.tmp.join(".remote_payload_set.tsv")).unwrap_or_default(),
@@ -2656,7 +2671,7 @@ fn data(
         config = config_paths(Path::new(base), prefix)?;
         if config.is_empty() {
             journal.missing();
-            return log(&format!(
+            return log(log::Level::Warn, &format!(
                 "DATA_SOURCE_MISSING_SKIP app={label} package={pkg} entry={key}"
             ));
         }
@@ -2825,7 +2840,7 @@ fn data(
         match backup_metadata::keystore(pkg, uid) {
             Some(true) => {
                 ui_raw(
-                    "0",
+                    KEYSTORE_NOTICE,
                     &format!("{label}{text0}", text0 = tr("包含keystore 恢復可能閃退")),
                 )?;
                 "true"
@@ -2865,12 +2880,19 @@ fn data(
     let root = source.parent().ok_or_else(invalid)?;
     let names = archive_names(&source, &config)?;
     let target = folder.join(key);
+    if quiet.owner.is_some_and(|owner| !owner.owns(pkg)) { return Err(invalid()); }
+    let frozen = quiet.owner.is_some_and(|owner| owner.frozen());
+    if standard && frozen { frozen_entry(); }
+    let stage_name = if stream { "backup-dir-stream" } else { "backup-dir-local" };
+    let mut observer = guard::PayloadObserver::start(j, pkg, label, key, stage_name);
+    guard::prepare_backup_entry(j, pkg, key, frozen);
+    if !startup::running()? { return session_code("130"); }
     let (rc, metrics) = transfer::pack::Entry {
         policy: if custom { "custom" } else { key },
         fingerprint: Fingerprint::for_app(
             &source,
             standard,
-            quiet.owner.is_some_and(|owner| owner.frozen()),
+            frozen,
             &quiet.warned,
         ),
         out: &base,
@@ -2883,7 +2905,8 @@ fn data(
         origin: &value,
         apk_count: 0,
     }
-    .run(j, journal, quiet.owner)?;
+    .run(j, journal)?;
+    observer.stop(rc);
     if rc != 0 {
         return Err(error("data archive incomplete"));
     }
@@ -3088,15 +3111,15 @@ fn parallel_apps(
 ) -> Result<Option<u8>> {
     use super::super::super::backup_pool::{collect, jobs, Job, Settings};
     use crate::eventwait::local_worker::{available, init_backup, worker_key, Worker};
-    use crate::native_ui::{archive_event, env};
+    use crate::native_ui::archive_event;
     use std::os::unix::process::CommandExt;
-    let home = env("_DEFAULT_HOME_PKG_CACHE");
-    let ime = env("_DEFAULT_IME_PKG_CACHE");
+    let home = crate::session_config::options().opt_default_home_pkg_cache().to_owned();
+    let ime = crate::session_config::options().opt_default_ime_pkg_cache().to_owned();
     let settings = Settings {
         backup: text(root)?,
-        ce: &env("path2"),
-        de: &env("path3"),
-        external: &env("path"),
+        ce: &crate::session_config::current().ce.clone(),
+        de: &crate::session_config::current().de.clone(),
+        external: &crate::session_config::current().external.clone(),
         home: &home,
         ime: &ime,
         mode: options.full,
@@ -3105,13 +3128,13 @@ fn parallel_apps(
     };
     let parts = j.root.join("parts");
     let Ok(plan) = jobs(j.tmp, &parts, &settings, rows) else {
-        log("LOCAL_BACKUP_PLAN_UNAVAILABLE action=serial")?;
+        log(log::Level::Warn, "LOCAL_BACKUP_PLAN_UNAVAILABLE action=serial")?;
         return Ok(None);
     };
     let pool = j.tmp.join("local-backup");
     let limit = options.limit.parse::<usize>().map_err(|_| invalid())?;
     let Ok(start) = init_backup(&pool, options.limit) else {
-        log("LOCAL_BACKUP_POOL_UNAVAILABLE action=serial")?;
+        log(log::Level::Warn, "LOCAL_BACKUP_POOL_UNAVAILABLE action=serial")?;
         return Ok(None);
     };
     let user = startup::user()?;
@@ -3143,8 +3166,8 @@ fn parallel_apps(
             &options.exclude.to_string(),
             options.resume,
             "0",
-            &env("SPEEDBACKUP_CGROUP_FREEZER"),
-            &env("SPEEDBACKUP_UID_NETBLOCK_POLICY"),
+            &crate::session_config::current().cgroup_freezer.clone(),
+            &crate::session_config::current().uid_netblock_policy.clone(),
             options.entry,
             &id,
         ]);
@@ -3170,6 +3193,7 @@ fn parallel_apps(
         if index != 0 {
             progress(index, &pkg, &label, "start");
         }
+        crate::cpu_affinity::work_event();
         Worker::start(cmd, &pool, index, pkg, key, &start)
     };
     // Exercise the actual group lease and watcher before any package can be touched.
@@ -3190,7 +3214,7 @@ fn parallel_apps(
         return Ok(Some(130));
     }
     if !matches!(probe, Ok(true)) {
-        log(&format!(
+        log(log::Level::Warn, &format!(
             "LOCAL_BACKUP_PROBE_FAILED action=serial result={probe:?}"
         ))?;
         return Ok(None);
@@ -3282,6 +3306,9 @@ fn parallel_apps(
     let mut rc = dispatch?;
     if submitted != 0 {
         let report = collect(j.tmp, 1, submitted)?;
+        for outcome in report.app_outcomes {
+            j.accounting.count_app(outcome);
+        }
         update_fp(|s| s.merge(report.fingerprints));
         FP_MISSING.set(
             FP_MISSING
@@ -3323,7 +3350,7 @@ fn remote_facts(
         remote_progress("1", "正在預掃遠端備份大小")?;
     }
     dest.prepare(j, stream, keep)?;
-    let bin = crate::native_ui::env("filepath");
+    let bin = crate::session_config::options().opt_filepath().to_owned();
     if Endpoint::current()?.protocol != j.protocol {
         return Err(invalid());
     }
@@ -3335,7 +3362,7 @@ fn remote_facts(
     let missing = match j.snapshot(&base) {
         Ok(value) => value,
         Err(e) => {
-            log(&format!("REMOTE_FILELIST_UNAVAILABLE error={e}"))?;
+            log(log::Level::Warn, &format!("REMOTE_FILELIST_UNAVAILABLE error={e}"))?;
             false
         }
     };
@@ -3385,6 +3412,8 @@ pub(super) fn finish_remote(
         accounting: Default::default(),
         sizes: Default::default(),
         resume: Default::default(),
+        config: crate::session_config::current(),
+        smb_reader: Default::default(),
         roots: Default::default(),
         restore_docs: Default::default(),
         dav_delete: Default::default(),
@@ -3482,11 +3511,11 @@ fn checkpoint_partial(
             "local_backup_worker_failed"
         },
     ) {
-        let _ = log(&format!("BACKUP_WORKER_ACCOUNTING_FAILED error={e}"));
+        let _ = log(log::Level::Error, &format!("BACKUP_WORKER_ACCOUNTING_FAILED error={e}"));
     }
     if present(&j.tmp.join(".backup_done")) {
         if let Err(e) = list_session::finish_backup(j, root, dest, home, stream) {
-            let _ = log(&format!("BACKUP_PARTIAL_LIST_FAILED error={e}"));
+            let _ = log(log::Level::Error, &format!("BACKUP_PARTIAL_LIST_FAILED error={e}"));
         }
     }
 }
@@ -3506,6 +3535,8 @@ fn interrupted_stream_preserves_completed_rows_without_remote_sync() -> Result {
         sizes: Default::default(),
         resume: Default::default(),
         dav_delete: Default::default(),
+        config: crate::session_config::current(),
+        smb_reader: Default::default(),
         roots: Default::default(),
         restore_docs: Default::default(),
     };
@@ -3536,9 +3567,8 @@ fn workflow(j: &Session, args: &[String]) -> Result {
     else {
         return Err(invalid());
     };
-    let env = crate::native_ui::env;
     let direct = admission::admit(j, "備份")?;
-    let method = env("Compression_method");
+    let method = crate::session_config::current().compression_method.clone();
     if !backup_path_ok(root) {
         ui_raw("0", &format!("{}{root}{}", tr("請勿在"), tr("內備份")))?;
         return conclude(2);
@@ -3551,7 +3581,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         return conclude(2);
     }
     let black_rows = descriptor_lines(SessionInput::Extra)?;
-    let confirmed_full = confirmed == "backup" && env("_SELECTION_CONFIRMED") == "1";
+    let confirmed_full = confirmed == "backup" && crate::session_config::options().opt_selection_confirmed() == "1";
     let mut flags = String::new();
     for (name, raw, default) in [
         (
@@ -3559,15 +3589,15 @@ fn workflow(j: &Session, args: &[String]) -> Result {
             if confirmed_full {
                 "true".into()
             } else {
-                env("Backup_Mode")
+                crate::session_config::options().opt_backup_mode().to_owned()
             },
             true,
         ),
-        ("blacklist_mode", env("blacklist_mode"), false),
+        ("blacklist_mode", crate::session_config::options().opt_blacklist_mode().to_owned(), false),
         ("backup_media", media.clone(), false),
         (
             "Background_apps_ignore",
-            env("Background_apps_ignore"),
+            crate::session_config::options().opt_background_apps_ignore().to_owned(),
             false,
         ),
     ] {
@@ -3589,7 +3619,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
                         "{}{name}{}{}",
                         tr("設定項目「"),
                         tr("」的開關值無效；請在設定頁重新選擇開啟或關閉。設定檔："),
-                        env("conf_path")
+                        crate::session_config::current().conf_path.clone()
                     ),
                 )?;
                 return conclude(2);
@@ -3604,11 +3634,11 @@ fn workflow(j: &Session, args: &[String]) -> Result {
     let file = if !file.is_empty() {
         file.clone()
     } else {
-        let schedule = env("_schedule_list");
+        let schedule = crate::session_config::options().opt_schedule_list().to_owned();
         if schedule.is_empty() {
             text(&crate::speedscan::applist_web::resolve_list(
                 Path::new(root),
-                &env("list_location"),
+                crate::session_config::options().opt_list_location(),
             )?)?
             .to_owned()
         } else {
@@ -3634,7 +3664,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         .into_iter()
         .collect::<Vec<_>>()
         .join("\n");
-    log("BACKUP_INVENTORY_MAPS_OK source=single-request refresh=1")?;
+    log(log::Level::Info, "BACKUP_INVENTORY_MAPS_OK source=single-request refresh=1")?;
     let blacklist = blacklist_counts(&black_rows);
     let custom_paths = if media == "true" {
         descriptor_lines(SessionInput::Media)?
@@ -3642,7 +3672,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         String::new()
     };
     let env = crate::native_ui::env;
-    let debug = env("SPEED_DEBUG_RUN_DIR");
+    let debug = crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default();
     let single = Path::new(entry).join("app_details.json").is_file();
     let remote = !j.protocol.is_empty();
     let stream = stream == "1";
@@ -3668,22 +3698,24 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         }
     }
     fs::write(j.tmp.join(".listver_changed"), b"")?;
-    let plan = list_session::backup_plan(
+    let plan = list_session::backup_plan_request(
         j,
-        &[
-            file.clone(),
-            text(root)?.into(),
-            entry.clone(),
-            home.clone(),
-            updates.clone(),
-            confirmed.clone(),
-            extras.clone(),
-        ],
+        list_session::PlanInput {
+            file: &file,
+            root: text(root)?,
+            entry: &entry,
+            home: &home,
+            updates: &updates,
+            confirmed: &confirmed,
+            extras: &extras,
+        },
         &inventory,
     )?;
     let Some((rows, n)) = plan else {
         return conclude(0);
     };
+    // Emit once on every exit after planning, including cancellation before dispatch.
+    let summary = j.accounting.begin_apps(n);
     for name in [".backup_done", ".update_apks", ".add_apks", ".changed_apps"] {
         fs::write(j.tmp.join(name), b"")?;
     }
@@ -3703,7 +3735,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         String::new()
     };
     if media == "false" {
-        ui("0", "「自訂資料夾備份」已關閉，本次不備份自訂資料夾")?;
+        ui((log::Level::Info, "0"), "「自訂資料夾備份」已關閉，本次不備份自訂資料夾")?;
     }
     let dest = if stream {
         let stage = j.tmp.join(".stream_stage");
@@ -3737,11 +3769,11 @@ fn workflow(j: &Session, args: &[String]) -> Result {
     }
     let previous = if stream { 0 } else { display::before(root) };
     let mut screen = runtime::Screen::start(j.tmp, !remote && !stream && n != 0, "backup");
-    let input = crate::android_settings::InputServices::capture(env("SB_ROOT_SOCKET"), |ime| {
+    let input = crate::android_settings::InputServices::capture(crate::session_config::current().sb_root_socket.clone(), |ime| {
         selected_keyboard(&selection, ime)
     })
     .inspect_err(|_| {
-        let _ = log("INPUT_SNAPSHOT_UNAVAILABLE");
+        let _ = log(log::Level::Warn, "INPUT_SNAPSHOT_UNAVAILABLE");
     })
     .ok();
     let (identity, pkg) = if single {
@@ -3753,6 +3785,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
     } else {
         Default::default()
     };
+    let warm = if single || n != 0 { guard::prescan_warm(j) } else { None };
     if single || n != 0 {
         if prescan::selected_state(j, &debug, &pkg, &selection, direct).is_err() {
             ui("0", "AppState snapshot 預掃失敗，已中止應用備份")?;
@@ -3760,7 +3793,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         }
         let prepare = |op: &str| -> Result {
             let sizes = op == "sizes";
-            let workers = env("SPEEDSCAN_DIRSIZE_WORKERS");
+            let workers = crate::session_config::options().opt_speedscan_dirsize_workers();
             let paths = j.data_roots();
             let [a, u, d] = [paths.external.clone(), paths.ce.clone(), paths.de.clone()];
             if ![&a, &u, &d].iter().all(|v| Path::new(v).is_absolute()) {
@@ -3770,31 +3803,23 @@ fn workflow(j: &Session, args: &[String]) -> Result {
             if op == "local-join" {
                 ui("3", "正在掃描既有本地備份變更狀態...")?;
             }
-            let result = prescan::prepare(
+            let result = prescan::prepare_request(
                 j,
-                &[
-                    op.into(),
-                    text(root)?.into(),
-                    full.clone(),
-                    blackmode.clone(),
-                    a,
-                    u,
-                    d,
-                    u8::from(stream).to_string(),
-                    entry.clone(),
-                    if debug.is_empty() {
-                        "-".into()
-                    } else {
-                        debug.clone()
-                    },
-                    if sizes { pkg.clone() } else { String::new() },
-                    media.clone(),
-                    if workers.is_empty() {
-                        "auto".into()
-                    } else {
-                        workers
-                    },
-                ],
+                prescan::Prepare {
+                    op,
+                    backup: text(root)?,
+                    mode: &full,
+                    blackmode: &blackmode,
+                    a: &a,
+                    u: &u,
+                    d: &d,
+                    stream: if stream { "1" } else { "0" },
+                    entry: &entry,
+                    debug: if debug.is_empty() { "-" } else { &debug },
+                    single: if sizes { &pkg } else { "" },
+                    media: &media,
+                    workers: if workers.is_empty() { "auto" } else { workers },
+                },
                 &selection,
                 if sizes { &custom_paths } else { &black_rows },
             );
@@ -3807,7 +3832,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
                 _ => "prepare_dir_size_map",
             };
             let rc = u8::from(result.is_err());
-            log(&format!(
+            log(crate::sblog::optional(rc == 0), &format!(
                 "PREPARE_END name={stage} rc={rc} elapsedMs={}",
                 elapsed.as_millis()
             ))?;
@@ -3865,7 +3890,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
     let _icons = if !env("SPEEDBACKUP_WEB_ORIGIN_SOCKET").is_empty()
         && present(&j.tmp.join(".pkg_appstate"))
     {
-        let path = PathBuf::from(env("_BACKUP_ICON_DIR"));
+        let path = PathBuf::from(crate::session_config::options().opt_backup_icon_dir().to_owned());
         if path.parent() == Some(j.tmp)
             && path
                 .file_name()
@@ -3888,16 +3913,16 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         root.to_owned()
     };
     if let Err(e) = metadata_index::batch_icons(j, &icon_root, true, &pkg, Some(&selection)) {
-        log(&format!("BACKUP_ICONS_UNAVAILABLE error={e}"))?;
+        log(log::Level::Warn, &format!("BACKUP_ICONS_UNAVAILABLE error={e}"))?;
     }
-    let preview = payload_report::preview(
+    let preview = payload_report::preview_request(
         j,
-        &[
-            u8::from(stream).to_string(),
-            blackmode.clone(),
-            u8::from(single).to_string(),
-            u8::from(!debug.is_empty()).to_string(),
-        ],
+        payload_report::Preview {
+            stream: if stream { "1" } else { "0" },
+            black: &blackmode,
+            single: if single { "1" } else { "0" },
+            debug: if !debug.is_empty() { "1" } else { "0" },
+        },
         if single { &identity } else { &selection },
         &black_rows,
         full == "true",
@@ -3905,7 +3930,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
     let estimate = match preview {
         Ok(summary) => summary,
         Err(e) => {
-            log(&format!(
+            log(log::Level::Warn, &format!(
                 "BACKUP_PRESCAN_SIZE_SUMMARY_FAIL stage=compute error={e}"
             ))?;
             payload_report::Estimate::default()
@@ -3918,28 +3943,26 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         selection.clone()
     };
     // The directory plan consumes exactly the rows that survived fast skip.
-    let (rows, collapsed_count) = prescan::collapse(
+    let (rows, collapsed_count) = prescan::collapse_request(
         j,
-        &[
-            if stream {
-                "remote".into()
-            } else {
-                "local".into()
-            },
-            u8::from(stream).to_string(),
-            entry.clone(),
-            full.clone(),
-            blackmode.clone(),
-            crate::native_ui::env("Compression_method"),
-        ],
+        prescan::Collapse {
+            kind: if stream { "remote" } else { "local" },
+            stream: if stream { "1" } else { "0" },
+            entry: &entry,
+            mode: &full,
+            blacklist: &blackmode,
+            codec: &crate::session_config::current().compression_method,
+        },
         selection,
     )?;
+    let remaining = collapsed_count.unwrap_or(n);
+    j.accounting.collapsed_apps(n, remaining)?;
     if stream && !rows.trim().is_empty() {
         let prepared = match j.protocol.as_str() {
             "webdav" => transfer::dav_dirs(
                 j,
-                &crate::native_ui::env("SPEEDBACKUP_WEBDAV_PREPARE_DIRS_TIMEOUT_SEC"),
-                &crate::native_ui::env("SPEEDBACKUP_WEBDAV_PREPARE_DIRS_PROGRESS_SLICE_MS"),
+                crate::session_config::options().opt_speedbackup_webdav_prepare_dirs_timeout_sec(),
+                crate::session_config::options().opt_speedbackup_webdav_prepare_dirs_progress_slice_ms(),
                 &rows,
             ),
             "smb" => transfer::smb_dirs(j, &rows),
@@ -3949,29 +3972,29 @@ fn workflow(j: &Session, args: &[String]) -> Result {
             if j.failed_transfer()? {
                 return conclude(126);
             }
-            log("STREAM_DIR_BATCH_PREPARE_WARN action=per-upload-check")?;
+            log(log::Level::Warn, "STREAM_DIR_BATCH_PREPARE_WARN action=per-upload-check")?;
         }
     }
     let message = "正在啟動備份守護 session（live-safe：只守護當前 App）";
     ui("3", message)?;
-    log(&format!(
+    log(log::Level::Info, &format!(
         "PROGRESS_HINT tag=backup_batch_guard_prewarm msg={}",
         tr(message)
     ))?;
+    drop(warm); // Reap only the launcher. Admission independently verifies the host.
     let batch = guard::BackupBatch::open(j);
     if !matches!(
-        env("SPEEDBACKUP_PROCESS_OBSERVER_GUARD").as_str(),
+        crate::session_config::current().process_observer_guard.clone().as_str(),
         "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF" | "disable" | "DISABLE"
     ) {
         ui("2", "事件驅動守護已啟用（cgroup優先，失敗才瞬殺）")?;
     }
     if full == "true" {
         if let Err(e) = guard::observe(j, false, &rows, &black_rows) {
-            log(&format!("BACKUP_GUARD_BATCH_UNAVAILABLE error={e}"))?;
+            log(log::Level::Warn, &format!("BACKUP_GUARD_BATCH_UNAVAILABLE error={e}"))?;
         }
     }
-    let remaining = collapsed_count.unwrap_or(n);
-    log(&format!(
+    log(log::Level::Info, &format!(
         "BACKUP_PREAPP_FULL_TIMING elapsedMs={} remaining={remaining} clock=monotonic",
         started.elapsed().as_millis()
     ))?;
@@ -4004,7 +4027,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         ) {
             Ok(status) => status,
             Err(err) => {
-                eprintln!("backup pool: {err}");
+                log::error!("backup pool: {err}");
                 Some(1)
             }
         }
@@ -4019,9 +4042,8 @@ fn workflow(j: &Session, args: &[String]) -> Result {
             status
         }
     } else {
-        let env = crate::native_ui::env;
-        let freezer = env("SPEEDBACKUP_CGROUP_FREEZER");
-        let net = env("SPEEDBACKUP_UID_NETBLOCK_POLICY");
+        let freezer = crate::session_config::current().cgroup_freezer.clone();
+        let net = crate::session_config::current().uid_netblock_policy.clone();
         let mut job = Run {
             volume,
             total: remaining,
@@ -4047,7 +4069,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
                 0
             }
             Err(err) => {
-                eprintln!("backup dispatch: {err}");
+                log::error!("backup dispatch: {err}");
                 1
             }
         }
@@ -4062,7 +4084,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
             if interrupted {
                 let _ = batch.stop();
                 let _ = estimate.finish(j);
-                let _ = log("STREAM_BACKUP_CANCELLED action=local_checkpoint_only");
+                let _ = log(log::Level::Warn, "STREAM_BACKUP_CANCELLED action=local_checkpoint_only");
                 return conclude(130);
             }
             let _ = operation_problem("local_backup_worker_failed");
@@ -4077,7 +4099,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
     display::report(j, &updated, &same, &added, remaining)?;
     let merged = list_session::finish_backup(j, root, &dest, home, stream);
     if let Err(e) = &merged {
-        log(&format!("BACKUP_LIST_FAILED error={e}"))?;
+        log(log::Level::Error, &format!("BACKUP_LIST_FAILED error={e}"))?;
     }
     batch.stop()?;
     for key in [".backup_done", ".update_apks", ".add_apks"] {
@@ -4099,19 +4121,19 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         fatal_code = if j.failed_transfer()? { 126 } else { 0 };
     }
     if media == "true" && !single && fatal_code == 0 {
-        if let Err(e) = self::media(
+        if let Err(e) = self::media_request(
             j,
-            &[
-                "batch".into(),
-                text(root)?.into(),
-                if stream { "1" } else { "0" }.into(),
-                crate::native_ui::env("_SPEEDBACKUP_ROOT_MANAGER"),
-            ],
+            self::MediaRequest {
+                scope: "batch",
+                backup: text(root)?,
+                stream: if stream { "1" } else { "0" },
+                manager: crate::session_config::options().opt_speedbackup_root_manager(),
+            },
             &custom_paths,
             destination.usb,
         ) {
             failed = true;
-            log(&format!("BACKUP_MEDIA_FAILED error={e}"))?;
+            log(log::Level::Error, &format!("BACKUP_MEDIA_FAILED error={e}"))?;
         }
         if stream {
             fatal_code = if j.failed_transfer()? { 126 } else { 0 };
@@ -4123,7 +4145,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
             list = dest.clone();
         }
         if let Err(e) = local_session::orphans(j, root, &list, None) {
-            log(&format!(
+            log(log::Level::Warn, &format!(
                 "ORPHAN_BACKUP_CLEANUP_SKIP context=backup_after_local error={e}"
             ))?;
         }
@@ -4140,7 +4162,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
             root.join("wifi")
         };
         if let Err(e) = system_session::backup_system(j, root, &dir, stream, wifi) {
-            log(&format!("BACKUP_SYSTEM_FAILURE error={e}"))?;
+            log(log::Level::Error, &format!("BACKUP_SYSTEM_FAILURE error={e}"))?;
             failed = true;
             operation_problem("system_backup_failed")?;
         }
@@ -4178,16 +4200,18 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         } else {
             String::new()
         };
-        let strict = env("SPEEDBACKUP_STREAM_MANIFEST_STRICT_RELIST");
-        let args = [
-            text(root)?.to_owned(),
-            base,
-            u8::from(stream).to_string(),
-            method.clone(),
-            strict,
-        ];
-        if let Err(e) = j.isolated("manifest", |scope| payload_report::manifest(scope, &args)) {
-            log(&format!("BACKUP_MANIFEST_FAILED error={e}"))?;
+        let strict = crate::session_config::options()
+            .opt_speedbackup_stream_manifest_strict_relist()
+            .to_owned();
+        let args = payload_report::ManifestInput {
+            root: text(root)?,
+            base: &base,
+            stream: if stream { "1" } else { "0" },
+            compression: &method,
+            strict: &strict,
+        };
+        if let Err(e) = j.isolated("manifest", |scope| payload_report::manifest_request(scope, args)) {
+            log(log::Level::Error, &format!("BACKUP_MANIFEST_FAILED error={e}"))?;
             failed = true;
         }
     }
@@ -4223,7 +4247,7 @@ fn workflow(j: &Session, args: &[String]) -> Result {
         &destination.before,
     ) {
         failed = true;
-        log(&format!("REMOTE_CLEANUP_FAILED error={e}"))?;
+        log(log::Level::Warn, &format!("REMOTE_CLEANUP_FAILED error={e}"))?;
     }
     transfer::finish_watch(j)?;
     if stream && fatal_code == 0 {
@@ -4234,10 +4258,22 @@ fn workflow(j: &Session, args: &[String]) -> Result {
     j.accounting.audio_summary()?;
     failed |= !j.accounting.valid();
     let rc = exit_status(fatal_code, failed);
+    drop(summary);
     if rc != 0 {
         ui("0", "批量備份部分完成或失敗，請查看本輪失敗／未完成項目")?;
     } else {
         ui("3", "備份項目處理完畢，正在確認作業結果…")?;
     }
     conclude(rc)
+}
+
+// Keep the existing red console highlight separate from the operation result.
+const KEYSTORE_NOTICE: (log::Level, &str) = (log::Level::Warn, "0");
+
+#[test]
+fn keystore_notice_is_warning() {
+    let display = super::DisplayLevel::from(KEYSTORE_NOTICE);
+    assert_eq!(display.severity, log::Level::Warn);
+    assert_eq!(display.color, "0");
+    assert_eq!(crate::sblog::outcome(false), log::Level::Error);
 }

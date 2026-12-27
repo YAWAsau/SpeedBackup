@@ -31,7 +31,7 @@ fn display(value: Option<i32>) -> String {
         .map(|v| v.to_string())
         .unwrap_or_else(|| "unknown".into())
 }
-pub(super) fn protect(pid: u32, tag: &str, root: &Path) -> io::Result<String> {
+pub(super) fn protect(pid: u32, tag: &str, root: &Path) -> io::Result<(log::Level, String)> {
     if !(2..=i32::MAX as u32).contains(&pid) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -134,13 +134,13 @@ pub(super) fn protect(pid: u32, tag: &str, root: &Path) -> io::Result<String> {
     } else {
         ("preserve", "not_run", "preserved")
     };
-    Ok(format!("OOM_PROTECT tag={tag} pid={pid} before={} score={} policy=preserve_stronger niceBefore={nice} niceAfter={} niceTarget=-5 niceAction={action} niceRc={rc} niceResult={result} niceVerified={seen} niceFailed={failed}",display(before),display(after),last))
+    Ok((crate::sblog::optional(failed == 0 && seen > 0 && last <= -5), format!("OOM_PROTECT tag={tag} pid={pid} before={} score={} policy=preserve_stronger niceBefore={nice} niceAfter={} niceTarget=-5 niceAction={action} niceRc={rc} niceResult={result} niceVerified={seen} niceFailed={failed}",display(before),display(after),last)))
 }
 pub(super) fn run(args: &[String]) -> i32 {
     match args {
         [value, tag, root] => match value.parse::<u32>() {
             Ok(pid @ 2..=2147483647) => match protect(pid, tag, Path::new(root)) {
-                Ok(report) => {
+                Ok((_, report)) => {
                     println!("{report}");
                     0
                 }

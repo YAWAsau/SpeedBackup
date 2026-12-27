@@ -15,9 +15,14 @@ pub fn finish(n: u64) -> u64 {
 #[derive(Default)]
 pub struct Accumulator {
     pub bytes: u64,
+    pub payload: u64,
     links: std::collections::HashMap<(u64, u64), usize>,
 }
 impl Accumulator {
+    pub(super) fn into_preview(self) -> (u64, std::collections::HashSet<(u64, u64)>) {
+        (self.payload, self.links.into_keys().collect())
+    }
+
     pub fn add(&mut self, member: &[u8], kind: u8, size: u64, dev: u64, ino: u64, nlink: u64) {
         if kind == b's' {
             return;
@@ -31,6 +36,7 @@ impl Accumulator {
             self.links.insert((dev, ino), member.len());
         }
         if kind == b'f' {
+            self.payload = self.payload.saturating_add(size);
             self.bytes += round512(size);
         } else if kind == b'l' {
             self.bytes += long_extra(size as usize);
@@ -50,23 +56,19 @@ pub fn excluded(member: &[u8], root: &[u8], external: bool) -> bool {
     false
 }
 pub(super) fn excluded_component(name: &[u8], parent_matches: bool, external: bool) -> bool {
-    if external && name.starts_with(b"Backup_") {
-        return true;
-    }
-    if !parent_matches {
-        return false;
-    }
+    name == b"speedbackup-power"
+        || (external && name.starts_with(b"Backup_"))
+        || (parent_matches
+            && excluded_children(external)
+                .iter()
+                .any(|item| name == item.as_bytes()))
+}
+
+pub(crate) fn excluded_children(external: bool) -> &'static [&'static str] {
     if external {
-        [b"cache".as_slice(), b"QQ", b"Telegram"].contains(&name)
+        &["cache", "QQ", "Telegram"]
     } else {
-        [
-            b".ota".as_slice(),
-            b"cache",
-            b"lib",
-            b"code_cache",
-            b"no_backup",
-        ]
-        .contains(&name)
+        &[".ota", "cache", "lib", "code_cache", "no_backup"]
     }
 }
 #[cfg(test)]

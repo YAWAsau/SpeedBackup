@@ -33,6 +33,7 @@ fn normalize(key: &str, value: String) -> String {
             | "restore_allow_low_target_sdk"
             | "pc_auto_shutdown"
             | "notification_enable"
+            | "skip_playing_audio"
             | "Shell_LANG"
             | "Backup_Mode"
             | "backup_media"
@@ -162,6 +163,7 @@ mod tests {
         for field in [
             "Shell_LANG='1'",
             "remote_stream='0'",
+            "skip_playing_audio='1'",
             "user='11'",
             "blacklist='a\nb'",
             "Zstd_threads='0'",
@@ -170,6 +172,8 @@ mod tests {
             assert!(values.contains(field), "{field}");
         }
         assert!(!values.contains("old_field"));
+        let off = template(Some(r#"{"skip_playing_audio":"0"}"#), |_| Ok(None))?;
+        assert!(snapshot(&off)?.contains("skip_playing_audio='0'"));
         assert!(template(Some("{bad"), |_| Ok(None)).is_err());
         Ok(())
     }

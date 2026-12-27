@@ -1,4 +1,5 @@
 //! AppState display fields. Never run OpenCC over package names, raw machine keys or JSON.
+use crate::speedscan::opencc::script_language::Language;
 use std::io::{self, Read, Write};
 fn lookup(raw: &str) -> Option<&'static str> {
     if let Some(label) = builtin(raw) {
@@ -31,14 +32,15 @@ fn permission(raw: &str) -> String {
     }
     raw.into()
 }
-pub(crate) fn is_english() -> bool {
-    match std::env::var("SPEEDBACKUP_UI_LANGUAGE").as_deref() {
-        Ok("en") => true,
-        Ok("zh-Hans" | "zh-Hant") => false,
-        _ => matches!(std::env::var("SCRIPT_LANG").as_deref(), Ok("EN" | "en")),
-    }
+fn language() -> Language {
+    let inputs = crate::session_config::inputs();
+    inputs.text_speedbackup_ui_language().as_deref().ok().and_then(Language::explicit)
+        .or_else(|| inputs.text_script_lang().as_deref().ok().and_then(Language::explicit))
+        .unwrap_or(Language::ZhHant)
 }
-fn english_humanize(raw: &str) -> String {
+
+// Technical Android identifiers may have no localized description.
+fn identifier_label(raw: &str) -> String {
     let base = ["android.permission.", "android:", "op_name_", "OP_", "op_mode_", "permission_group_"]
         .iter()
         .find_map(|p| raw.strip_prefix(p))
@@ -56,49 +58,54 @@ fn english_humanize(raw: &str) -> String {
         .join(" ")
 }
 pub(crate) fn simplified() -> bool {
-    match std::env::var("SPEEDBACKUP_UI_LANGUAGE").as_deref() {
-        Ok("zh-Hans") => true,
-        Ok("zh-Hant" | "en") => false,
-        _ => matches!(
-            std::env::var("SCRIPT_LANG").as_deref(),
-            Ok("CN" | "cn" | "zh-Hans")
-        ),
+    language() == Language::ZhHans
+}
+
+fn localized_label(kind: &str, key: &str, lang: Language) -> String {
+    let tr = |s: &str| crate::speedscan::applist_web::render_terminal(s, lang);
+    match kind {
+        "mode" | "appstate_mode" | "modecn" | "appopmodecn" => {
+            let name = match key {
+                "null" | "null|''" => "未設定",
+                "allow" | "0" => "允許",
+                "ignore" | "1" => "忽略",
+                "deny" | "2" => "拒絕",
+                "default" | "3" => "預設",
+                "foreground" | "4" => "僅前台",
+                "5" => "每次詢問",
+                "missing" => "已移除",
+                "不支援" => "不支援",
+                _ => return tr("模式{0}").replace("{0}", key),
+            };
+            if key.as_bytes()[0].is_ascii_digit() {
+                format!("{} ({key})", tr(name))
+            } else {
+                tr(name)
+            }
+        }
+        "battery" => match key {
+            "unrestricted" | "whitelist" => tr("無限制"),
+            "optimized" => tr("最佳化"),
+            "restricted" => tr("受限制"),
+            _ => identifier_label(key),
+        },
+        _ => match key.strip_prefix("android:op_") {
+            Some(suffix) => tr("未知AppOps({0})").replace("{0}", suffix),
+            None => identifier_label(key),
+        },
     }
 }
+
 pub(crate) fn label(kind: &str, raw: &str, hans: bool) -> String {
     let key = raw.trim();
     if key.is_empty() {
         return String::new();
     }
-    if is_english() {
-        return match kind.trim().to_ascii_lowercase().as_str() {
-            "mode" | "appstate_mode" | "modecn" | "appopmodecn" => match key {
-                "null" => "Unset".into(),
-                "allow" => "Allow".into(),
-                "ignore" => "Ignore".into(),
-                "deny" => "Deny".into(),
-                "default" => "Default".into(),
-                "foreground" => "Foreground only".into(),
-                "missing" => "Removed".into(),
-                "不支援" => "Unsupported".into(),
-                _ => format!("Mode {key}"),
-            },
-            "battery" => match key {
-                "unrestricted" | "whitelist" => "Unrestricted".into(),
-                "optimized" => "Optimized".into(),
-                "restricted" => "Restricted".into(),
-                _ => english_humanize(key),
-            },
-            _ => {
-                if let Some(s) = key.strip_prefix("android:op_") {
-                    format!("Unknown AppOps ({s})")
-                } else {
-                    english_humanize(key)
-                }
-            }
-        };
-    }
     let kind = kind.trim().to_ascii_lowercase();
+    let lang = language();
+    if !matches!(lang, Language::ZhHant | Language::ZhHans) {
+        return localized_label(&kind, key, lang);
+    }
     let text = match kind.as_str() {
         "special" | "appstate_special" | "keycn" => special(key)
             .map(str::to_owned)
@@ -195,6 +202,22 @@ pub(crate) fn run(args: &[String]) -> i32 {
         Err(_) => 1,
     }
 }
+#[test]
+fn state_mode_and_unknown_suffixes_use_the_display_locale() {
+    use Language::*;
+    for lang in [En, Ru, Id, PtBr, Es, Ja] {
+        let text = |s: &str| crate::speedscan::applist_web::render_terminal(s, lang);
+        let mode = |key: &str| localized_label("mode", key, lang);
+        assert_eq!(mode("allow"), text("允許"));
+        assert_ne!(mode("allow"), "允許");
+        assert_eq!(mode("5"), format!("{} (5)", text("每次詢問")));
+        assert_eq!(mode("37"), text("模式{0}").replace("{0}", "37"));
+        assert_eq!(localized_label("battery", "optimized", lang), text("最佳化"));
+        assert_eq!(localized_label("perm", "android:op_測試", lang),
+                   text("未知AppOps({0})").replace("{0}", "測試"));
+    }
+}
+
 #[test]
 fn wire_and_fallbacks() {
     assert_eq!(batch("# ignored\nperm\tandroid:op_zzz\r\nmode 4\nbattery deviceidleWhitelist\n",false),"perm\tandroid:op_zzz\t未知AppOps(zzz)\nmode\t4\t僅前台(4)\nbattery\tdeviceidleWhitelist\tDoze白名單\n");

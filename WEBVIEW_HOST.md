@@ -1,3 +1,7 @@
+# 目前的 Android 宿主
+
+`webview/` 保留歷史路徑和應用識別，現行介面由 Kotlin／Compose 呈現。主選單、外觀、OTG、進度與完成卡已分開實作。請依[原生主選單](WEB_MAIN_MENU.md)與[使用指南](docs/USER_GUIDE.md)操作。以下是各版遷移紀錄，舊 HTML、WebView、JavaScript 及腳本步驟不再適用。
+
 ## v1051 / APK 40
 
 APK 負責介面、原生轉場、通知與接回；Root worker 擁有清單及執行狀態。Rust 管理清單同步、確認憑據與權限命令調度，Dex 負責 Android PackageManager／系統 API 存取。準備清單使用 preparing 畫面，備份與恢復設定顯示於「設定」。Xposed 資訊沿用每個應用的 app_details.json，不新增獨立備份格式。

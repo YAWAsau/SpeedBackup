@@ -5,15 +5,15 @@ use crate::speedscan::workflow;
 
 pub(super) fn queue(job: &Session, pkg: &str, label: &str, meta: &Path) -> Result {
     ui("1", "加入統一AppState恢復佇列")?;
-    let result = super::super::appstate_run::enqueue(
+    let result = super::super::appstate_run::enqueue_request(
         job,
-        &[
-            text(meta)?.into(),
-            label.into(),
-            pkg.into(),
-            env("SB_ROOT_USER"),
-            "1".into(),
-        ],
+        appstate_run::Enqueue {
+            path: text(meta)?,
+            entry: label,
+            pkg,
+            user: &crate::session_config::current().sb_root_user,
+            mode: "1",
+        },
     );
     if result.is_err() {
         ui_raw(
@@ -69,6 +69,12 @@ impl FinalCheck {
     }
 }
 
+// Timeline import can also queue a deferred write. Gate both paths
+// on the payload result, without bypassing guard finalization.
+fn timeline_ready(items: &Payloads<'_>) -> bool {
+    items.failures == 0 && items.pkg == "com.google.android.apps.maps"
+}
+
 pub(super) fn complete(
     job: &Session,
     lease: &guard::RestoreGuard<'_>,
@@ -92,7 +98,7 @@ pub(super) fn complete(
     if job.debug.is_absolute() && job.debug.is_dir() && !job.debug.is_symlink() {
         // path2/path3 already include the selected Android user.
         let debug = job.debug;
-        let scan = |scope: &str, key: &str| -> Option<String> {
+        let scan = |scope: &str, key: &str| -> Option<(i32, String)> {
             let root = PathBuf::from(env(key));
             if !root.is_absolute() {
                 return None;
@@ -111,13 +117,13 @@ pub(super) fn complete(
             let mut report = Vec::new();
             let code =
                 crate::speedscan::facts_into(path.to_str()?, Some(out.to_str()?), &mut report);
-            Some(format!("RESTORE_PERF_TIMING tag=speedscan_tree_facts package={pkg} stage={scope} rc={code} summary={}",String::from_utf8_lossy(&report).trim()))
+            Some((code, format!("RESTORE_PERF_TIMING tag=speedscan_tree_facts package={pkg} stage={scope} rc={code} summary={}",String::from_utf8_lossy(&report).trim())))
         };
         if let Ok((ce, de)) =
             speedbackup_native_rs::read_pair(|| scan("user", "path2"), || scan("user_de", "path3"))
         {
-            for row in [ce, de].into_iter().flatten() {
-                let _ = log(&row);
+            for (code, row) in [ce, de].into_iter().flatten() {
+                let _ = log(crate::sblog::optional(code == 0), &row);
             }
         }
     }
@@ -140,7 +146,7 @@ pub(super) fn complete(
     if outcome == "skipped" {
         job.restore_docs.other();
     }
-    log(&format!(
+    log(crate::sblog::optional(outcome != "skipped"), &format!(
         "RESTORE_PERF_TIMING tag=appstate_queue package={pkg} result={outcome} elapsedMs={}",
         started.elapsed().as_millis()
     ))?;
@@ -148,8 +154,8 @@ pub(super) fn complete(
         lease.trimmed,
         lease.covered()?,
         lease.protected(),
-        enabled(&env("SPEEDBACKUP_RESTORE_SESSION_PER_APP_FINAL_CHECK")),
-        enabled(&env("SPEEDBACKUP_RESTORE_SESSION_PER_APP_PROCWAIT")),
+        enabled(crate::session_config::options().opt_speedbackup_restore_session_per_app_final_check()),
+        enabled(crate::session_config::options().opt_speedbackup_restore_session_per_app_procwait()),
     );
     let start = Instant::now();
     {
@@ -159,17 +165,17 @@ pub(super) fn complete(
         );
         lease.finalize(pkg, !failed, probe, policy != FinalCheck::Check)?;
     }
-    log(&format!(
+    log(log::Level::Info, &format!(
         "RESTORE_PERF_TIMING tag=guard_final_release package={pkg} detail={} elapsedMs={}",
         policy.detail(),
         start.elapsed().as_millis()
     ))?;
-    if pkg == "com.google.android.apps.maps" {
+    if timeline_ready(items) {
         let folder = meta.parent().ok_or_else(invalid)?;
         if let Err(e) =
-            timeline_session::app(job, label, folder, None, env("_RESTORE_STREAM") == "1")
+            timeline_session::app(job, label, folder, None, crate::session_config::options().opt_restore_stream() == "1")
         {
-            log(&format!("TIMELINE_RESTORE_FAILED error={e}"))?;
+            log(log::Level::Error, &format!("TIMELINE_RESTORE_FAILED error={e}"))?;
             job.restore_docs.other();
             operation_problem("timeline_restore_failed")?;
             return Ok(false);
@@ -188,7 +194,7 @@ pub(super) fn complete(
         )
         .is_err()
         {
-            log(&format!(
+            log(log::Level::Warn, &format!(
                 "OPERATION_RESUME_RECORD_FAILED kind=restore package={pkg}"
             ))?;
         }
@@ -216,6 +222,18 @@ pub(super) fn failures(dir: &Path, status: u8) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_maps_payload_never_starts_timeline_import() {
+        let dir = Path::new("/fixture");
+        let mut maps = Payloads::new(dir, "com.google.android.apps.maps", "Maps");
+        assert!(timeline_ready(&maps));
+        maps.failed("payload_stop_unconfirmed");
+        assert!(!timeline_ready(&maps));
+        maps.failed("user.tar.zst");
+        assert!(!timeline_ready(&maps));
+        assert!(!timeline_ready(&Payloads::new(dir, "org.example.app", "App")));
+    }
+
     #[test]
     fn pool_status_overrides_premature_success() -> Result {
         let dir = Scope::child(&std::env::temp_dir(), "restore-drain")?;

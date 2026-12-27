@@ -31,10 +31,10 @@ mod tcp_scan;
 pub(crate) use debug_archive::session_log;
 #[path = "../storage/backup_helpers.rs"]
 mod backup_helpers;
-#[path = "../ui/opencc.rs"]
-pub(crate) mod opencc;
 #[path = "../ui/i18n_table.rs"]
 pub(crate) mod i18n_table;
+#[path = "../ui/opencc.rs"]
+pub(crate) mod opencc;
 #[path = "../runtime/process_helpers.rs"]
 pub(crate) mod process_helpers;
 #[path = "../remote/remote_helpers.rs"]
@@ -46,6 +46,7 @@ pub(crate) use remote_ops::read_result as guard_result;
 mod restore_helpers;
 #[path = "../runtime/run_scope.rs"]
 mod run_scope;
+pub(crate) use run_scope::retire_owned;
 #[path = "../runtime/shell_helpers.rs"]
 pub(crate) mod shell_helpers;
 #[path = "../ui/terminal_host.rs"]
@@ -255,6 +256,9 @@ pub(crate) mod publish_file;
 pub(crate) use applist_web::terminal_text;
 #[path = "../guard/android_policy.rs"]
 mod android_policy;
+#[path = "../guard/owner_policy.rs"]
+mod owner_policy;
+pub(crate) use android_policy::private_extract;
 #[path = "../storage/archive_pipeline.rs"]
 mod archive_pipeline;
 #[path = "../storage/archive_receipts.rs"]
@@ -273,6 +277,8 @@ mod live_query;
 mod ordered_stat;
 #[path = "../storage/payload_stats.rs"]
 mod payload_stats;
+#[path = "../storage/picker_scan.rs"]
+mod picker_scan;
 #[path = "../android/pm_install.rs"]
 mod pm_install;
 #[path = "../storage/prescan_read.rs"]
@@ -331,7 +337,7 @@ mod orphan_plan;
 #[path = "../storage/restore_manifest.rs"]
 mod restore_manifest;
 #[path = "../storage/tar_input.rs"]
-mod tar_input;
+pub(crate) mod tar_input;
 #[path = "../runtime/workflow.rs"]
 mod workflow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -523,6 +529,74 @@ fn dir_tar_error(accs: &mut [DirTar], path: &Path) {
 #[cfg(test)]
 mod fused_traversal_tests {
     use super::*;
+    #[test]
+    fn picker_matches_archive_members_but_never_replaces_live_sizes() -> io::Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = env::temp_dir().join(format!("preview-test-{}", std::process::id()));
+        fs::create_dir(&tmp)?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
+        let root = tmp.join("org.test");
+        for d in [
+            "cache",
+            "x/Backup_old",
+            "x/org.test/cache",
+            "x/speedbackup-power",
+            "x/cache",
+            "no_backup",
+            "QQ",
+        ] {
+            fs::create_dir_all(root.join(d))?;
+            fs::write(root.join(d).join("a"), b"ab")?;
+        }
+        fs::write(root.join(".data"), b"abc")?;
+        fs::hard_link(root.join(".data"), root.join("alias"))?;
+        symlink(root.join("cache"), root.join("link"))?;
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(preview_bytes(&root, false, &cancel), Some(9));
+        assert_eq!(preview_bytes(&root, true, &cancel), Some(7));
+        assert_eq!(preview_bytes(&root.join("link"), false, &cancel), None);
+        let mut hints = HashMap::new();
+        let file = tmp.join(".picker-costs");
+        fs::write(&file, br#"[["org.test",[9,0,0,0,7]]]"#)?;
+        merge_picker_costs(&tmp, &mut hints)?;
+        if unsafe { libc::getuid() } == 0 {
+            assert_eq!(hints.get(&("org.test".into(), "media".into())), Some(&7));
+        }
+        let large = vec![("org.large", [1; 5]); 4097];
+        fs::write(&file, serde_json::to_vec(&large)?)?;
+        merge_picker_costs(&tmp, &mut hints)?;
+        assert!(!hints.contains_key(&("org.large".into(), "user".into())));
+        fs::write(&file, b"truncated")?;
+        let original = hints.clone();
+        let _ = merge_picker_costs(&tmp, &mut hints);
+        assert_eq!(hints, original);
+        fs::write(root.join("x/cache/a"), b"modified")?;
+        assert_eq!(preview_bytes(&root, true, &cancel), Some(13));
+        let mut tar = [DirTar {
+            prefix: FilePrefix::Outside,
+            idx: 0,
+            root: root.clone(),
+            external: true,
+            no_excludes: false,
+            math: Default::default(),
+            fingerprint: Default::default(),
+            valid: true,
+            member: Vec::new(),
+        }];
+        let (gross, stats) = scan_root_for_targets(
+            &prescan_read::pool(0).0,
+            &root,
+            &[(0, root.clone())],
+            &mut tar,
+        );
+        assert_eq!(stats.errors, 0);
+        assert_eq!(gross[0].1, 26);
+        assert!(tar[0].valid);
+        assert!(tar[0].math.bytes > 13);
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(preview_bytes(&root, true, &cancel), None);
+        fs::remove_dir_all(tmp)
+    }
     #[test]
     fn gross_cache_and_tar_share_the_walk() {
         let root = env::temp_dir().join(format!("fused-{}", std::process::id()));
@@ -1048,7 +1122,78 @@ fn scan_root_for_targets_legacy(
     )
 }
 
-fn scan_dirsize_tree(
+fn external_entry(entry: &str) -> bool {
+    matches!(entry, "data" | "obb" | "media" | "thanox")
+}
+
+// Plain previews prune excluded subtrees. Reusable previews also collect gross
+// and nested sizes using exactly the same accounting as the formal traversal.
+struct Preview<'a> {
+    trace: Option<&'a mut picker_scan::Trace>,
+    root: &'a Path,
+    external: bool,
+    cancel: &'a std::sync::atomic::AtomicBool,
+    seen: std::collections::HashSet<(u64, u64)>,
+    bytes: u64,
+}
+
+#[cfg(test)]
+fn preview_bytes(
+    root: &Path,
+    external: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<u64> {
+    preview_with_queue(root, external, cancel, &prescan_read::pool(0).0)
+}
+
+fn preview_with_queue(
+    root: &Path,
+    external: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    queue: &prescan_read::Queue,
+) -> Option<u64> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(root).ok()?;
+    if root
+        .file_name()
+        .is_some_and(|n| tar_input::excluded_component(n.as_bytes(), false, external))
+    {
+        return Some(0);
+    }
+    if meta.is_file() {
+        return Some(meta.len());
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+    let mut preview = Preview {
+        trace: None,
+        root,
+        external,
+        cancel,
+        seen: Default::default(),
+        bytes: 0,
+    };
+    let mut stats = DirSizeScanStats::default();
+    scan_dirsize_tree::<true>(
+        root,
+        prescan_read::Directory::root(root, &meta),
+        queue,
+        &[],
+        &HashMap::new(),
+        &HashMap::new(),
+        &mut [],
+        &mut stats,
+        &mut [],
+        Some(&mut preview),
+    );
+    (stats.errors == 0 && !cancel.load(std::sync::atomic::Ordering::Relaxed))
+        .then_some(preview.bytes)
+}
+
+fn scan_dirsize_tree<const MENU: bool>(
     dir: &Path,
     source: io::Result<prescan_read::Directory>,
     queue: &prescan_read::Queue,
@@ -1058,6 +1203,7 @@ fn scan_dirsize_tree(
     totals: &mut [u64],
     stats: &mut DirSizeScanStats,
     tar: &mut [DirTar],
+    mut preview: Option<&mut Preview<'_>>,
 ) {
     let _depth = match WalkDepthGuard::enter() {
         Ok(g) => g,
@@ -1082,8 +1228,22 @@ fn scan_dirsize_tree(
     };
     let dir_len = dir.as_os_str().as_bytes().len();
     let by_name = target_files.get(dir);
+    let parent_matches = MENU
+        && preview
+            .as_ref()
+            .is_some_and(|p| dir.file_name() == p.root.file_name());
+    // Check each suspended frame once on downgrade. An exhausted trace
+    // inside a previously entered excluded subtree must unwind it too.
+    let mut traced = MENU && preview.as_ref().is_some_and(|p| p.trace.is_some());
     let mut prepared = false;
     loop {
+        if MENU
+            && preview
+                .as_ref()
+                .is_some_and(|p| p.cancel.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return;
+        }
         let rows = match rd.next(queue) {
             Ok(Some(rows)) => rows,
             Ok(None) => break,
@@ -1115,6 +1275,49 @@ fn scan_dirsize_tree(
                 stats.errors += 1;
                 dir_tar_error(tar, dir);
                 continue;
+            }
+            if MENU {
+                let p = preview.as_mut().expect("preview context");
+                if p.cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(trace) = p.trace.as_mut() {
+                    if !trace.keep_entry(name, meta) {
+                        p.trace = None;
+                        (p.bytes, p.seen) = std::mem::take(&mut tar[0].math).into_preview();
+                    }
+                }
+                if p.trace.is_none() {
+                    if traced {
+                        traced = false;
+                        let parent = p.root.parent().unwrap_or(Path::new(""));
+                        if tar_input::excluded(
+                            dir.strip_prefix(parent)
+                                .unwrap_or(dir)
+                                .as_os_str()
+                                .as_bytes(),
+                            p.root.file_name().unwrap_or_default().as_bytes(),
+                            p.external,
+                        ) {
+                            return;
+                        }
+                    }
+                    if tar_input::excluded_component(
+                        name.as_os_str().as_bytes(),
+                        parent_matches,
+                        p.external,
+                    ) {
+                        continue;
+                    }
+                    if meta.is_file()
+                        && (meta.nlink() <= 1 || p.seen.insert((meta.dev(), meta.ino())))
+                    {
+                        p.bytes = p.bytes.saturating_add(meta.len());
+                    }
+                    if !meta.is_dir() {
+                        continue;
+                    }
+                }
             }
             if meta.is_file() {
                 for acc in tar.iter_mut() {
@@ -1150,9 +1353,17 @@ fn scan_dirsize_tree(
             }
             prepared = false;
             let child = dir.join(name);
-            dir_tar_add(tar, &child, meta);
+            if !MENU || traced {
+                dir_tar_add(tar, &child, meta);
+            }
             if !meta.is_dir() {
                 continue;
+            }
+            // A trace can expire after an excluded sibling was queued.
+            if MENU && !traced {
+                while children.front().is_some_and(|(i, _)| *i < index) {
+                    children.pop_front();
+                }
             }
             let queued = if children.front().is_some_and(|(i, _)| *i == index) {
                 children.pop_front().map(|(_, job)| job)
@@ -1161,7 +1372,16 @@ fn scan_dirsize_tree(
             };
             let source = rd.child(name, meta, queued);
             start = start.max(index + 1);
-            rd.prefetch(&rows, &mut start, &mut children, queue);
+            rd.prefetch(&rows, &mut start, &mut children, queue, |candidate| {
+                MENU && !traced
+                    && preview.as_ref().is_some_and(|p| {
+                        tar_input::excluded_component(
+                            candidate.as_bytes(),
+                            parent_matches,
+                            p.external,
+                        )
+                    })
+            });
             stats.route_dir_lookups = stats.route_dir_lookups.wrapping_add(1);
             if let Some(add) = target_dirs.get(&child) {
                 let mut next_active = Vec::with_capacity(active_slots.len() + add.len());
@@ -1174,7 +1394,7 @@ fn scan_dirsize_tree(
                 stats.nested_target_activations = stats
                     .nested_target_activations
                     .wrapping_add(add.len() as u64);
-                scan_dirsize_tree(
+                scan_dirsize_tree::<MENU>(
                     &child,
                     source,
                     queue,
@@ -1184,9 +1404,10 @@ fn scan_dirsize_tree(
                     totals,
                     stats,
                     tar,
+                    preview.as_deref_mut(),
                 );
             } else {
-                scan_dirsize_tree(
+                scan_dirsize_tree::<MENU>(
                     &child,
                     source,
                     queue,
@@ -1196,7 +1417,13 @@ fn scan_dirsize_tree(
                     totals,
                     stats,
                     tar,
+                    preview.as_deref_mut(),
                 );
+            }
+            if MENU {
+                if let Some(trace) = preview.as_mut().and_then(|p| p.trace.as_mut()) {
+                    trace.leave();
+                }
             }
         }
     }
@@ -1274,7 +1501,7 @@ fn scan_root_for_targets(
             totals[*slot] = totals[*slot].wrapping_add(len);
         }
     } else if root_meta.is_dir() {
-        scan_dirsize_tree(
+        scan_dirsize_tree::<false>(
             root,
             prescan_read::Directory::root(root, &root_meta),
             queue,
@@ -1284,6 +1511,7 @@ fn scan_root_for_targets(
             &mut totals,
             &mut stats,
             tar,
+            None,
         );
     }
     (
@@ -1353,6 +1581,45 @@ fn load_dir_size_hints(path: Option<&str>) -> HashMap<(String, String), u64> {
         }
     }
     out
+}
+
+const MAX_COSTS: usize = 1024 * 1024;
+
+// Only LPT worker ordering can observe picker estimates. Never publish them
+// to .dir_sizes, TAR input, fingerprints, existence maps or skip decisions.
+fn merge_picker_costs(dir: &Path, hints: &mut HashMap<(String, String), u64>) -> io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let m = dir.symlink_metadata()?;
+    if !m.is_dir() || m.uid() != 0 || m.mode() & 0o777 != 0o700 {
+        return Ok(());
+    }
+    let f = File::options()
+        .read(true)
+        .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
+        .open(dir.join(".picker-costs"))?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.nlink() != 1 || m.uid() != 0 || m.len() > MAX_COSTS as u64 {
+        return Ok(());
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_COSTS as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() != m.len() as usize {
+        return Ok(());
+    }
+    let rows: Vec<(String, [u64; 5])> = serde_json::from_slice(&buf)?;
+    // Bound the five-way HashMap expansion even for many tiny JSON entries.
+    if rows.len() > 4096 {
+        return Ok(());
+    }
+    for (pkg, costs) in rows {
+        for (entry, cost) in APP_ENTRIES.iter().zip(costs) {
+            if cost > 0 {
+                hints.insert((pkg.clone(), entry.to_string()), cost);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn dir_size_group_estimate(
@@ -1452,7 +1719,7 @@ fn cmd_dir_size_map(flow: &mut ScanIo<'_>, manifest: &str) -> i32 {
     if rows.is_empty() {
         if rc == 0 {
             for path in [
-                env::var("SPEEDSCAN_FINGERPRINT_MAP").ok(),
+                crate::session_config::inputs().text_speedscan_fingerprint_map().ok(),
                 flow.option("SPEEDSCAN_DIRSIZE_TAR_INPUT_MAP_FILE").ok(),
             ]
             .into_iter()
@@ -1555,7 +1822,14 @@ fn cmd_dir_size_map(flow: &mut ScanIo<'_>, manifest: &str) -> i32 {
         .option("SPEEDSCAN_DIRSIZE_HINTS_FILE")
         .ok()
         .filter(|v| !v.is_empty());
-    let hints = load_dir_size_hints(hint_file.as_deref());
+    let mut hints = load_dir_size_hints(hint_file.as_deref());
+    let mut receipts = None;
+    if !flow.options.is_empty() {
+        if let Some(dir) = crate::session_config::inputs().os_speedbackup_module_facts().filter(|p| !p.is_empty()) {
+            let _ = merge_picker_costs(Path::new(&dir), &mut hints);
+            receipts = picker_scan::load(Path::new(&dir));
+        }
+    }
     let hint_rows = hints.len();
     let mut root_groups: Vec<DirSizeRootGroup> = raw_groups
         .into_iter()
@@ -1610,6 +1884,8 @@ fn cmd_dir_size_map(flow: &mut ScanIo<'_>, manifest: &str) -> i32 {
         .option("SPEEDSCAN_DIRSIZE_STATS_FILE")
         .ok()
         .filter(|v| !v.is_empty());
+    let receipts = Arc::new(receipts.unwrap_or_default());
+    let hits = Arc::new(AtomicUsize::new(0));
     let shared_groups = Arc::new(root_groups);
     let next = Arc::new(AtomicUsize::new(0));
     let results = Arc::new(Mutex::new(vec![0u64; rows.len()]));
@@ -1621,8 +1897,9 @@ fn cmd_dir_size_map(flow: &mut ScanIo<'_>, manifest: &str) -> i32 {
     let scan_start = Instant::now();
     let mut handles = Vec::with_capacity(workers);
     let (work, helpers) = prescan_read::pool(requested.clamp(1, 24) - workers);
+    let reader_plan = crate::cpu_affinity::Seed::dedicated(crate::cpu_affinity::Job::Guard);
     for _ in 0..workers {
-        let queue = work.clone();
+        let mut queue = work.clone();
         let helpers = helpers.clone();
         let groups_ref = Arc::clone(&shared_groups);
         let next_ref = Arc::clone(&next);
@@ -1632,12 +1909,16 @@ fn cmd_dir_size_map(flow: &mut ScanIo<'_>, manifest: &str) -> i32 {
         let rows_ref = Arc::clone(&shared_rows);
         let stats_ref = Arc::clone(&scan_stats);
         let root_stats_ref = Arc::clone(&root_stats);
+        let affinity = reader_plan.clone();
+        let receipts = receipts.clone();
+        let hits = hits.clone();
         handles.push(thread::Builder::new().spawn(move || {
             loop {
                 let gidx = next_ref.fetch_add(1, Ordering::Relaxed);
                 if gidx >= groups_ref.len() {
                     break;
                 }
+                queue.begin_root(&affinity);
                 let group = &groups_ref[gidx];
                 let root_start = Instant::now();
                 let mut tar: Vec<DirTar> = group
@@ -1662,8 +1943,7 @@ fn cmd_dir_size_map(flow: &mut ScanIo<'_>, manifest: &str) -> i32 {
                             prefix: FilePrefix::Outside,
                             idx: *idx,
                             root: root.clone(),
-                            external: custom
-                                || matches!(entry, "data" | "obb" | "media" | "thanox"),
+                            external: custom || external_entry(entry),
                             no_excludes: entry == "hma",
                             math: tar_input::Accumulator::default(),
                             fingerprint: ChangeFingerprint::default(),
@@ -1672,16 +1952,26 @@ fn cmd_dir_size_map(flow: &mut ScanIo<'_>, manifest: &str) -> i32 {
                         })
                     })
                     .collect();
-                let (vals, stats) =
-                    scan_root_for_targets(&queue, &group.root, &group.targets, &mut tar);
+                let receipt = receipts.get(&group.root);
+                let hit = receipt.and_then(|r| picker_scan::reuse(r, group, &tar, &queue));
+                let reused = hit.is_some();
+                let (vals, stats) = hit.unwrap_or_else(|| {
+                    scan_root_for_targets(&queue, &group.root, &group.targets, &mut tar)
+                });
                 if let Ok(mut out) = tar_results_ref.lock() {
                     let mut fp = fingerprints_ref
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for acc in tar {
-                        if acc.valid && acc.math.bytes > 0 {
-                            out[acc.idx] = Some(tar_input::finish(acc.math.bytes));
-                            fp[acc.idx] = acc.fingerprint.text();
+                    if let Some(r) = receipt.filter(|_| reused) {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        out[tar[0].idx] = Some(r.3[3]);
+                        fp[tar[0].idx] = r.4.clone();
+                    } else {
+                        for acc in tar {
+                            if acc.valid && acc.math.bytes > 0 {
+                                out[acc.idx] = Some(tar_input::finish(acc.math.bytes));
+                                fp[acc.idx] = acc.fingerprint.text();
+                            }
                         }
                     }
                 }
@@ -1733,6 +2023,7 @@ fn cmd_dir_size_map(flow: &mut ScanIo<'_>, manifest: &str) -> i32 {
                 }
             }
             drop(queue);
+            affinity.event();
             helpers.serve();
         }));
     }
@@ -1800,7 +2091,7 @@ fn cmd_dir_size_map(flow: &mut ScanIo<'_>, manifest: &str) -> i32 {
         }
     }
     let output_start = Instant::now();
-    if let Some(path) = env::var("SPEEDSCAN_FINGERPRINT_MAP")
+    if let Some(path) = crate::session_config::inputs().text_speedscan_fingerprint_map()
         .ok()
         .filter(|v| !v.is_empty())
     {
@@ -1879,6 +2170,11 @@ fn cmd_dir_size_map(flow: &mut ScanIo<'_>, manifest: &str) -> i32 {
             note_io(writeln!(
                 sf,
                 "metadataBatches\t{batches}\nsubdirReadAhead\t{dirs}"
+            ));
+            note_io(writeln!(
+                sf,
+                "pickerReusedRoots\t{}",
+                hits.load(Ordering::Relaxed)
             ));
             note_io(writeln!(sf, "requestedWorkers\t{}", requested));
             note_io(writeln!(sf, "workerPolicy\t{}", worker_policy));
@@ -2114,10 +2410,10 @@ fn validate_root_dir_for_speedscan(root_s: &str) -> Result<(), std::io::Error> {
     }
 }
 
-/// Faithful port of parse_optional_mode(): "-"/"none"/empty means disabled
-/// (Ok(None)); anything else must be a valid strict octal mode or the
-/// whole command is rejected (Err).
-
+/// Parse a signed decimal prefix with unsigned `strtoull` semantics.
+/// Skip leading ASCII whitespace and ignore trailing non-digits.
+/// Missing digits yield zero. Overflow saturates at `u64::MAX`.
+/// A negative in-range magnitude wraps in unsigned arithmetic.
 fn parse_c_strtoull_prefix(s: &str) -> u64 {
     let b = s.as_bytes();
     let mut i = 0usize;
@@ -4614,11 +4910,13 @@ fn check_json_rows(
         for _ in 0..workers {
             let tx = tx.clone();
             let next_idx = &next_idx;
+            let seed = crate::cpu_affinity::inherit();
             s.spawn(move || loop {
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                 if idx >= paths.len() {
                     break;
                 }
+                seed.event();
                 let path = &paths[idx];
                 let dir_name = path
                     .parent()
@@ -4792,11 +5090,13 @@ fn check_archives(
             let tx = tx.clone();
             let jobs = &jobs;
             let next = &next_idx;
+            let seed = crate::cpu_affinity::inherit();
             s.spawn(move || loop {
                 let idx = next.fetch_add(1, Ordering::Relaxed);
                 if idx >= jobs.len() {
                     break;
                 }
+                seed.event();
                 let ok = verify_one_archive(&jobs[idx].1, zstd_bin, tar_bin);
                 if tx.send((idx, ok)).is_err() {
                     break;
@@ -5758,7 +6058,7 @@ impl FingerprintMatch {
     fn load(summary: &str) -> Self {
         let mut current = HashMap::new();
         let mut old = HashMap::new();
-        if let Some(path) = env::var("SPEEDSCAN_FINGERPRINT_MAP")
+        if let Some(path) = crate::session_config::inputs().text_speedscan_fingerprint_map()
             .ok()
             .filter(|v| !v.is_empty())
         {
@@ -5795,26 +6095,46 @@ fn cmd_local_fastskip_join(args: &[String]) -> i32 {
     if args.len() < 14 {
         return 2;
     }
-    let selected = &args[2];
-    let summary = &args[3];
-    let state = &args[4];
-    let dirsizes = &args[5];
-    let exists = &args[6];
-    let archives = &args[7];
-    let blackset = &args[8];
-    let out_s = &args[9];
-    let diag_s = &args[10];
-    let stats_s = &args[11];
-    let backup_mode = &args[12];
-    let blacklist_mode = &args[13];
+    join_local(LocalJoin {
+        selected: &args[2],
+        summary: &args[3],
+        state: &args[4],
+        dirsizes: &args[5],
+        exists: &args[6],
+        archives: &args[7],
+        blackset: &args[8],
+        out_s: &args[9],
+        diag_s: &args[10],
+        stats_s: &args[11],
+        backup_mode: &args[12],
+        blacklist_mode: &args[13],
+    }).err().unwrap_or(0)
+}
+struct LocalJoin<'a> {
+    selected: &'a str,
+    summary: &'a str,
+    state: &'a str,
+    dirsizes: &'a str,
+    exists: &'a str,
+    archives: &'a str,
+    blackset: &'a str,
+    out_s: &'a str,
+    diag_s: &'a str,
+    stats_s: &'a str,
+    backup_mode: &'a str,
+    blacklist_mode: &'a str,
+}
+
+fn join_local(req: LocalJoin<'_>) -> Result<(), i32> {
+    let LocalJoin { selected, summary, state, dirsizes, exists, archives, blackset, out_s, diag_s, stats_s, backup_mode, blacklist_mode } = req;
     let fp = FingerprintMatch::load(summary);
     let mut out = match File::create(out_s) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let mut diag = match File::create(diag_s) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let sel = read_tsv_rows_required(selected);
     let mut meta: HashSet<String> = HashSet::new();
@@ -5880,7 +6200,7 @@ fn cmd_local_fastskip_join(args: &[String]) -> i32 {
     }
     // Never turn incomplete facts into an authoritative skip decision.
     if COMMAND_IO_FAILED.get() {
-        return 4;
+        return Err(4);
     }
     let mut fast = 0u64;
     let mut misses = 0u64;
@@ -6128,7 +6448,7 @@ fn cmd_local_fastskip_join(args: &[String]) -> i32 {
     }
     let mut stats = match File::create(stats_s) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     note_io(writeln!(
         stats,
@@ -6142,13 +6462,14 @@ fn cmd_local_fastskip_join(args: &[String]) -> i32 {
         miss_apps.len(),
         misses
     ));
-    0
+    Ok(())
 }
 
+const APP_ENTRIES: [&str; 5] = ["user", "user_de", "data", "obb", "media"];
 fn full_dirsize_enabled_entries(backup_mode: &str) -> &'static [&'static str] {
     // Preserve manifest ordering without allocating a vector for every package.
     if backup_mode == "true" {
-        &["user", "user_de", "data", "obb", "media"]
+        &APP_ENTRIES
     } else {
         &[]
     }
@@ -6158,25 +6479,45 @@ fn cmd_dir_size_manifest(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
     if args.len() < 9 {
         return 2;
     }
+    dir_size_manifest(flow, DirSizeManifestRequest {
+        pkg_list: &args[2],
+        out_manifest: &args[3],
+        out_exists: &args[4],
+        backup_mode: &args[5],
+        android_root: &args[6],
+        user_root: &args[7],
+        user_de_root: &args[8],
+    }).map_or_else(|rc| rc, |()| 0)
+}
+fn plan_status(code: i32) -> Result<(), i32> {
+    if code == 0 { Ok(()) } else { Err(code) }
+}
+struct DirSizeManifestRequest<'a> {
+    pkg_list: &'a str,
+    out_manifest: &'a str,
+    out_exists: &'a str,
+    backup_mode: &'a str,
+    android_root: &'a str,
+    user_root: &'a str,
+    user_de_root: &'a str,
+}
+fn dir_size_manifest(flow: &mut ScanIo<'_>, request: DirSizeManifestRequest<'_>) -> Result<(), i32> {
+    let DirSizeManifestRequest {
+        pkg_list, out_manifest, out_exists, backup_mode,
+        android_root, user_root, user_de_root,
+    } = request;
     let start = Instant::now();
-    let pkg_list = &args[2];
-    let out_manifest = &args[3];
-    let out_exists = &args[4];
-    let backup_mode = &args[5];
-    let android_root = &args[6];
-    let user_root = &args[7];
-    let user_de_root = &args[8];
     let f = match flow.reader(pkg_list) {
         Ok(v) => v,
-        Err(_) => return 3,
+        Err(_) => return Err(3),
     };
     let mut manifest = match File::create(out_manifest) {
         Ok(v) => BufWriter::new(v),
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let mut exists = match File::create(out_exists) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let mut br = BufReader::new(f);
     let mut buf = Vec::<u8>::new();
@@ -6209,19 +6550,35 @@ fn cmd_dir_size_manifest(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
     let manifest_rows = primary_rows + auxiliary_rows;
     note_io(manifest.flush());
     note_io(writeln!(flow.output, "DIR_SIZE_MANIFEST packages={} primaryRows={} auxiliaryRows={} manifestRows={} existsRows={} elapsedMs={} schema=speedscan.dir_size_manifest.v1",packages,primary_rows,auxiliary_rows,manifest_rows,primary_rows,start.elapsed().as_millis()));
-    0
+    Ok(())
 }
 
 fn cmd_backup_entry_presence_map(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
     if args.len() < 8 {
         return 2;
     }
-    let selected = &args[2];
-    let out_s = &args[3];
-    let backup_mode = &args[4];
-    let android_root = &args[5];
-    let user_root = &args[6];
-    let user_de_root = &args[7];
+    backup_entry_presence_map(flow, BackupEntryPresenceMapRequest {
+        selected: &args[2],
+        out_s: &args[3],
+        backup_mode: &args[4],
+        android_root: &args[5],
+        user_root: &args[6],
+        user_de_root: &args[7],
+    }).map_or_else(|rc| rc, |()| 0)
+}
+struct BackupEntryPresenceMapRequest<'a> {
+    selected: &'a str,
+    out_s: &'a str,
+    backup_mode: &'a str,
+    android_root: &'a str,
+    user_root: &'a str,
+    user_de_root: &'a str,
+}
+fn backup_entry_presence_map(flow: &mut ScanIo<'_>, request: BackupEntryPresenceMapRequest<'_>) -> Result<(), i32> {
+    let BackupEntryPresenceMapRequest {
+        selected, out_s, backup_mode, android_root,
+        user_root, user_de_root,
+    } = request;
     let rows = read_tsv_rows_required(selected);
     let mut found: Vec<(String, String)> = Vec::new();
     for r in rows.iter() {
@@ -6247,24 +6604,35 @@ fn cmd_backup_entry_presence_map(flow: &mut ScanIo<'_>, args: &[String]) -> i32 
     found.dedup();
     let mut out = match File::create(out_s) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     for (pkg, entry) in found.iter() {
         note_io(writeln!(out, "{}\t{}", tsv_sanitize(pkg), entry));
     }
     note_io(writeln!(flow.output, "BACKUP_ENTRY_PRESENCE_MAP selected={} rows={} schema=speedscan.backup_entry_presence_map.v1",rows.len(),found.len()));
-    0
+    Ok(())
 }
 
 fn cmd_payload_archive_set(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
     if args.len() < 4 {
         return 2;
     }
-    let input = &args[2];
-    let out_s = &args[3];
+    payload_archive_set(flow, PayloadArchiveSetRequest {
+        input: &args[2],
+        out_s: &args[3],
+    }).map_or_else(|rc| rc, |()| 0)
+}
+struct PayloadArchiveSetRequest<'a> {
+    input: &'a str,
+    out_s: &'a str,
+}
+fn payload_archive_set(flow: &mut ScanIo<'_>, request: PayloadArchiveSetRequest<'_>) -> Result<(), i32> {
+    let PayloadArchiveSetRequest {
+        input, out_s,
+    } = request;
     let f = match File::open(input) {
         Ok(v) => v,
-        Err(_) => return 3,
+        Err(_) => return Err(3),
     };
     let mut br = BufReader::new(f);
     let mut buf = Vec::<u8>::new();
@@ -6292,7 +6660,7 @@ fn cmd_payload_archive_set(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
     rows.dedup();
     let mut out = match File::create(out_s) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     for (app, entry) in rows.iter() {
         note_io(writeln!(out, "{}\t{}", tsv_sanitize(app), entry));
@@ -6302,7 +6670,7 @@ fn cmd_payload_archive_set(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
         "PAYLOAD_ARCHIVE_SET rows={} schema=speedscan.payload_archive_set.v1",
         rows.len()
     ));
-    0
+    Ok(())
 }
 
 fn path_for_backup_entry(
@@ -6821,23 +7189,51 @@ fn cmd_local_fastskip_presize_plan_v4(flow: &mut ScanIo<'_>, args: &[String]) ->
     if args.len() < 18 {
         return 2;
     }
+    local_fastskip_presize_plan_v4(flow, LocalFastskipPresizePlanV4Request {
+        selected: &args[2],
+        summary: &args[3],
+        state: &args[4],
+        blackset: &args[5],
+        backup_root: &args[6],
+        out_exists: &args[7],
+        out_archives: &args[8],
+        out_manifest: &args[9],
+        out_stats: &args[10],
+        out_diag: &args[11],
+        out_tiny: &args[12],
+        backup_mode: &args[13],
+        blacklist_mode: &args[14],
+        android_root: &args[15],
+        user_root: &args[16],
+        user_de_root: &args[17],
+    }).map_or_else(|rc| rc, |()| 0)
+}
+struct LocalFastskipPresizePlanV4Request<'a> {
+    selected: &'a str,
+    summary: &'a str,
+    state: &'a str,
+    blackset: &'a str,
+    backup_root: &'a str,
+    out_exists: &'a str,
+    out_archives: &'a str,
+    out_manifest: &'a str,
+    out_stats: &'a str,
+    out_diag: &'a str,
+    out_tiny: &'a str,
+    backup_mode: &'a str,
+    blacklist_mode: &'a str,
+    android_root: &'a str,
+    user_root: &'a str,
+    user_de_root: &'a str,
+}
+fn local_fastskip_presize_plan_v4(flow: &mut ScanIo<'_>, request: LocalFastskipPresizePlanV4Request<'_>) -> Result<(), i32> {
+    let LocalFastskipPresizePlanV4Request {
+        selected, summary, state, blackset,
+        backup_root, out_exists, out_archives, out_manifest,
+        out_stats, out_diag, out_tiny, backup_mode,
+        blacklist_mode, android_root, user_root, user_de_root,
+    } = request;
     let total_start = Instant::now();
-    let selected = &args[2];
-    let summary = &args[3];
-    let state = &args[4];
-    let blackset = &args[5];
-    let backup_root = &args[6];
-    let out_exists = &args[7];
-    let out_archives = &args[8];
-    let out_manifest = &args[9];
-    let out_stats = &args[10];
-    let out_diag = &args[11];
-    let out_tiny = &args[12];
-    let backup_mode = &args[13];
-    let blacklist_mode = &args[14];
-    let android_root = &args[15];
-    let user_root = &args[16];
-    let user_de_root = &args[17];
 
     let selected_rows = read_tsv_rows_required(selected);
     let presence_start = Instant::now();
@@ -6863,7 +7259,7 @@ fn cmd_local_fastskip_presize_plan_v4(flow: &mut ScanIo<'_>, args: &[String]) ->
     live.dedup();
     let mut exists_file = match File::create(out_exists) {
         Ok(v) => BufWriter::new(v),
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     for (pkg, entry) in &live {
         note_io(writeln!(exists_file, "{}\t{}", tsv_sanitize(pkg), entry));
@@ -6889,7 +7285,7 @@ fn cmd_local_fastskip_presize_plan_v4(flow: &mut ScanIo<'_>, args: &[String]) ->
     archives.dedup();
     let mut archive_file = match File::create(out_archives) {
         Ok(v) => BufWriter::new(v),
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     for (app, entry) in &archives {
         note_io(writeln!(archive_file, "{}\t{}", tsv_sanitize(app), entry));
@@ -6898,7 +7294,7 @@ fn cmd_local_fastskip_presize_plan_v4(flow: &mut ScanIo<'_>, args: &[String]) ->
     drop(archive_file);
     let archive_ms = archive_start.elapsed().as_millis();
 
-    run_fastskip_presize_plan_v4_after_facts(
+    plan_status(run_fastskip_presize_plan_v4_after_facts(
         flow,
         RunFastskipPresizePlanV4AfterFactsArgs {
             summary,
@@ -6923,7 +7319,7 @@ fn cmd_local_fastskip_presize_plan_v4(flow: &mut ScanIo<'_>, args: &[String]) ->
             schema: "speedscan.local_fastskip_presize_plan_v4.v1",
             log_prefix: "LOCAL_FASTSKIP_PRESIZE_PLAN_V4",
         },
-    )
+    ))
 }
 
 struct PresizePlanInputs<'a> {
@@ -7376,42 +7772,41 @@ fn run_presize_plan_into<W: PresizeManifest, const CAPTURE: bool>(
     0
 }
 
-fn cmd_remote_stream_local_read_plan(args: &[String]) -> i32 {
-    if args.len() < 9 {
-        return 2;
-    }
-    conservative_read_plan(
-        &args[2],
-        &args[3],
-        &args[4],
-        &args[5],
-        true,
-        |pkg, entry| {
-            Path::new(&path_for_backup_entry(
-                entry, &args[6], &args[7], &args[8], pkg,
-            ))
-            .is_dir()
-        },
-    )
+enum Presence<'a> {
+    Paths([&'a str; 3]),
+    Index(&'a str),
 }
-
+struct ReadPlan<'a> {
+    selected: &'a str,
+    sizes: &'a str,
+    output: &'a str,
+    mode: &'a str,
+    presence: Presence<'a>,
+}
+fn cmd_remote_stream_local_read_plan(args: &[String]) -> i32 {
+    let [_, _, selected, sizes, output, mode, a, u, d, ..] = args else { return 2 };
+    read_plan(ReadPlan { selected, sizes, output, mode, presence: Presence::Paths([a, u, d]) }).err().unwrap_or(0)
+}
 fn cmd_remote_stream_local_read_plan_v2(args: &[String]) -> i32 {
-    if args.len() < 7 {
-        return 2;
+    let [_, _, selected, sizes, exists, output, mode, ..] = args else { return 2 };
+    read_plan(ReadPlan { selected, sizes, output, mode, presence: Presence::Index(exists) }).err().unwrap_or(0)
+}
+fn read_plan(plan: ReadPlan<'_>) -> Result<(), i32> {
+    let ReadPlan { selected, sizes, output, mode, presence } = plan;
+    match presence {
+        Presence::Paths([a,u,d]) => conservative_read_plan(selected, sizes, output, mode, true, |pkg, entry| {
+            Path::new(&path_for_backup_entry(entry, a, u, d, pkg)).is_dir()
+        }),
+        Presence::Index(path) => {
+            let exists: HashSet<(String, String)> = read_tsv_rows(path)
+                .into_iter()
+                .filter(|r| r.len() >= 2 && !r[0].is_empty() && !r[1].is_empty())
+                .map(|r| (r[0].clone(), r[1].clone()))
+                .collect();
+            conservative_read_plan(selected, sizes, output, mode, false,
+                |pkg, entry| exists.contains(&(pkg.to_owned(), entry.to_owned())))
+        }
     }
-    let exists: HashSet<(String, String)> = read_tsv_rows(&args[4])
-        .into_iter()
-        .filter(|r| r.len() >= 2 && !r[0].is_empty() && !r[1].is_empty())
-        .map(|r| (r[0].clone(), r[1].clone()))
-        .collect();
-    conservative_read_plan(
-        &args[2],
-        &args[3],
-        &args[5],
-        &args[6],
-        false,
-        |pkg, entry| exists.contains(&(pkg.to_owned(), entry.to_owned())),
-    )
 }
 
 fn conservative_read_plan(
@@ -7421,7 +7816,7 @@ fn conservative_read_plan(
     mode: &str,
     required: bool,
     exists: impl Fn(&str, &str) -> bool,
-) -> i32 {
+) -> Result<(), i32> {
     let read = if required {
         read_tsv_rows_required
     } else {
@@ -7430,7 +7825,7 @@ fn conservative_read_plan(
     let selected = read(selected);
     let file = match File::create(output) {
         Ok(f) => f,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let mut out = BufWriter::new(file);
     let sizes: HashMap<(String, String), String> = read(sizes)
@@ -7467,21 +7862,39 @@ fn conservative_read_plan(
         }
     }
     note_io(out.flush());
-    0
+    Ok(())
 }
 
 fn cmd_remote_stream_local_read_final_plan(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
     if args.len() < 10 {
         return 2;
     }
-    let selected = &args[2];
-    let dirsizes = &args[3];
-    let exists = &args[4];
-    let summary = &args[5];
-    let payloadset = &args[6];
-    let out_s = &args[7];
-    let stats_s = &args[8];
-    let backup_mode = &args[9];
+    remote_stream_local_read_final_plan(flow, RemoteStreamLocalReadFinalPlanRequest {
+        selected: &args[2],
+        dirsizes: &args[3],
+        exists: &args[4],
+        summary: &args[5],
+        payloadset: &args[6],
+        out_s: &args[7],
+        stats_s: &args[8],
+        backup_mode: &args[9],
+    }).map_or_else(|rc| rc, |()| 0)
+}
+struct RemoteStreamLocalReadFinalPlanRequest<'a> {
+    selected: &'a str,
+    dirsizes: &'a str,
+    exists: &'a str,
+    summary: &'a str,
+    payloadset: &'a str,
+    out_s: &'a str,
+    stats_s: &'a str,
+    backup_mode: &'a str,
+}
+fn remote_stream_local_read_final_plan(flow: &mut ScanIo<'_>, request: RemoteStreamLocalReadFinalPlanRequest<'_>) -> Result<(), i32> {
+    let RemoteStreamLocalReadFinalPlanRequest {
+        selected, dirsizes, exists, summary,
+        payloadset, out_s, stats_s, backup_mode,
+    } = request;
     let fp = FingerprintMatch::load(summary);
     let sel = read_tsv_rows_required(selected);
     let mut lsize: HashMap<(String, String), String> = HashMap::new();
@@ -7504,7 +7917,7 @@ fn cmd_remote_stream_local_read_final_plan(flow: &mut ScanIo<'_>, args: &[String
             rsize.insert((app.to_string(), "user_de".into()), r[4].clone());
             rsize.insert((app.to_string(), "data".into()), r[5].clone());
             rsize.insert((app.to_string(), "obb".into()), r[6].clone());
-            rsize.insert((app.to_string(), "media".into()), r[7].clone());
+            rsize.insert((app, "media".into()), r[7].clone());
         }
     }
     let payload: HashSet<String> = read_tsv_rows_required(payloadset)
@@ -7513,11 +7926,11 @@ fn cmd_remote_stream_local_read_final_plan(flow: &mut ScanIo<'_>, args: &[String
         .collect();
     let mut out = match File::create(out_s) {
         Ok(v) => BufWriter::new(v),
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let mut stats = match File::create(stats_s) {
         Ok(v) => BufWriter::new(v),
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let mut actual_entries = 0u64;
     let mut final_apps = 0u64;
@@ -7608,7 +8021,7 @@ fn cmd_remote_stream_local_read_final_plan(flow: &mut ScanIo<'_>, args: &[String
     note_io(out.flush());
     note_io(stats.flush());
     note_io(writeln!(flow.output, "REMOTE_STREAM_LOCAL_READ_FINAL_PLAN selected={} actualEntries={} finalApps={} skippedUnchanged={} skippedSmall={} payloadMissing={} remoteSizeMissing={} localSizeUncertain={} sizeMismatch={} schema=speedscan.remote_stream_local_read_final_plan.v1",sel.len(),actual_entries,final_apps,skipped_unchanged,0,payload_missing,remote_size_missing,local_size_uncertain,size_mismatch));
-    0
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -8532,28 +8945,6 @@ fn json_value_range_at(body: &str, mut i: usize) -> Option<(usize, usize)> {
     }
 }
 
-fn json_find_value_after_key(body: &str, key: &str) -> Option<(usize, usize)> {
-    let needle = format!("\"{}\"", key);
-    let mut pos = 0usize;
-    while pos < body.len() {
-        let rel = body[pos..].find(&needle)?;
-        let kpos = pos + rel + needle.len();
-        let rest = &body[kpos..];
-        let cpos = rest.find(':')?;
-        let start = kpos + cpos + 1;
-        if let Some(r) = json_value_range_at(body, start) {
-            return Some(r);
-        }
-        pos = kpos;
-    }
-    None
-}
-
-fn json_raw_value_after_key(body: &str, key: &str) -> Option<String> {
-    let (s, e) = json_find_value_after_key(body, key)?;
-    Some(json_compact_no_ws(&body[s..e]))
-}
-
 fn json_array_items_raw(array_raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let b = array_raw.as_bytes();
@@ -8632,189 +9023,11 @@ fn json_object_entries_raw(obj_raw: &str) -> Vec<(String, String)> {
     out
 }
 
-fn json_object_ordered_pick(obj: &str, keys: &[&str]) -> String {
-    let mut fields: Vec<String> = Vec::new();
-    for k in keys {
-        if let Some(v) = json_raw_value_after_key(obj, k) {
-            if v != "null" {
-                fields.push(format!("\"{}\":{}", k, v));
-            }
-        }
-    }
-    format!("{{{}}}", fields.join(","))
-}
-
-fn appstate_compact_permission(obj: &str) -> String {
-    json_object_ordered_pick(
-        obj,
-        &[
-            "name",
-            "nameCn",
-            "granted",
-            "flags",
-            "runtime",
-            "development",
-            "appOp",
-            "appOpName",
-            "appOpNameCn",
-            "packageMode",
-            "uidMode",
-            "scope",
-            "appOpMode",
-            "appOpModeName",
-            "appOpModeCn",
-            "appOpStoredMode",
-            "appOpRestoreMode",
-            "locationEnabled",
-        ],
-    )
-}
-
-fn appstate_compact_special(obj: &str) -> String {
-    json_object_ordered_pick(
-        obj,
-        &[
-            "keyCn",
-            "publicName",
-            "publicNameCn",
-            "manifestPermission",
-            "manifestPermissionCn",
-            "requested",
-            "supported",
-            "op",
-            "packageMode",
-            "uidMode",
-            "scope",
-            "mode",
-            "modeName",
-            "modeCn",
-        ],
-    )
-}
-
-fn appstate_compact_opobj(obj: &str) -> String {
-    json_object_ordered_pick(
-        obj,
-        &[
-            "op",
-            "publicName",
-            "publicNameCn",
-            "supported",
-            "packageMode",
-            "uidMode",
-            "scope",
-            "mode",
-            "modeName",
-            "modeCn",
-        ],
-    )
-}
-
-fn appstate_compact_array_objects(array_raw: &str, kind: &str) -> String {
-    let mut items = Vec::new();
-    for item in json_array_items_raw(array_raw) {
-        if item.starts_with('{') {
-            let c = match kind {
-                "perm" => appstate_compact_permission(&item),
-                "op" => appstate_compact_opobj(&item),
-                _ => json_compact_no_ws(&item),
-            };
-            items.push(c);
-        } else {
-            items.push(json_compact_no_ws(&item));
-        }
-    }
-    format!("[{}]", items.join(","))
-}
-
-fn appstate_compact_object_values(obj_raw: &str, kind: &str) -> String {
-    let mut fields = Vec::new();
-    for (key, val) in json_object_entries_raw(obj_raw) {
-        let cv = if val.starts_with('{') {
-            match kind {
-                "special" => appstate_compact_special(&val),
-                "op" => appstate_compact_opobj(&val),
-                _ => json_compact_no_ws(&val),
-            }
-        } else if kind == "special" {
-            "{}".to_string()
-        } else {
-            json_compact_no_ws(&val)
-        };
-        fields.push(format!("{}:{}", key, cv));
-    }
-    format!("{{{}}}", fields.join(","))
-}
-
-#[derive(Clone, Debug)]
-struct AppStateMatchCanon {
-    policies: [Option<String>; 2],
-    signer: Option<String>,
-    profile_no_ssaid: String,
-    ssaid: String,
-}
-
-fn appstate_ssaid_for_match(s: &str) -> String {
-    match json_raw_value_after_key(s, "ssaid") {
-        Some(v) => {
-            let c = json_compact_no_ws(&v);
-            if c == "null" || c == "\"\"" {
-                String::new()
-            } else {
-                c
-            }
-        }
-        None => String::new(),
-    }
-}
-
-fn appstate_compact_profile(s: &str) -> Option<AppStateMatchCanon> {
-    if !appstate_persistable_obj(s) {
-        return None;
-    }
-    let schema = json_raw_value_after_key(s, "schemaVersion").unwrap_or_else(|| "2".to_string());
-    let record_type =
-        json_raw_value_after_key(s, "recordType").unwrap_or_else(|| "\"snapshot\"".to_string());
-    let user_id = json_raw_value_after_key(s, "userId").unwrap_or_else(|| "0".to_string());
-    let package_name =
-        json_raw_value_after_key(s, "packageName").unwrap_or_else(|| "null".to_string());
-    // canonical v4:
-    // - installer/source attribution remains excluded from data fast-skip equality.
-    // - SSAID is compared with preserve-old semantics: when the current snapshot cannot read
-    //   SSAID and reports null, an existing backed-up non-null SSAID must not cause an
-    //   infinite appstate_mismatch loop.  If current SSAID is readable and differs, it still
-    //   forces a metadata refresh.
-    let permissions = match json_raw_value_after_key(s, "permissions") {
-        Some(v) if v.starts_with('[') => appstate_compact_array_objects(&v, "perm"),
-        _ => "[]".to_string(),
-    };
-    let special_access = match json_raw_value_after_key(s, "specialAccess") {
-        Some(v) if v.starts_with('{') => appstate_compact_object_values(&v, "special"),
-        _ => "{}".to_string(),
-    };
-    let battery_settings = match json_raw_value_after_key(s, "batterySettings") {
-        Some(v) if v.starts_with('{') => appstate_compact_object_values(&v, "op"),
-        _ => "{}".to_string(),
-    };
-    let other_app_ops = match json_raw_value_after_key(s, "otherAppOps") {
-        Some(v) if v.starts_with('[') => appstate_compact_array_objects(&v, "op"),
-        _ => "[]".to_string(),
-    };
-    let profile_no_ssaid = format!("{{\"schemaVersion\":{},\"recordType\":{},\"userId\":{},\"packageName\":{},\"permissions\":{},\"specialAccess\":{},\"batterySettings\":{},\"otherAppOps\":{}}}",
-        schema, record_type, user_id, package_name, permissions, special_access, battery_settings, other_app_ops);
-    Some(AppStateMatchCanon {
-        profile_no_ssaid,
-        ssaid: appstate_ssaid_for_match(s),
-        signer: json_direct_raw(s, "installDiagnostics")
-            .and_then(|d| json_direct_raw(&d, "signingSha256"))
-            .filter(|v| v != "null" && v != "\"null\""),
-        policies: ["meteredBackgroundPolicy", "bindAppWidget"]
-            .map(|key| json_direct_raw(s, key).filter(|v| v.trim() != "null")),
-    })
-}
-
 fn appstate_policy_match(old: &[Option<String>; 2], current: &[Option<String>; 2]) -> bool {
-    current.iter().zip(old).all(|(now, saved)| now.is_none() || now == saved)
+    current
+        .iter()
+        .zip(old)
+        .all(|(now, saved)| now.is_none() || now == saved)
 }
 
 #[test]
@@ -8825,7 +9038,10 @@ fn policy_fastskip_preserves_unknown_and_detects_changes() {
     assert!(appstate_policy_match(&known, &known));
     assert!(!appstate_policy_match(&empty, &known));
     assert!(!appstate_policy_match(&known, &[None, Some("true".into())]));
-    assert!(!appstate_policy_match(&known, &[Some("reject".into()), None]));
+    assert!(!appstate_policy_match(
+        &known,
+        &[Some("reject".into()), None]
+    ));
 }
 
 fn appstate_ssaid_match_for_fastskip(old_ssaid: &str, cur_ssaid: &str) -> bool {
@@ -8835,22 +9051,6 @@ fn appstate_ssaid_match_for_fastskip(old_ssaid: &str, cur_ssaid: &str) -> bool {
         false
     } else {
         old_ssaid == cur_ssaid
-    }
-}
-
-fn appstate_persistable_obj(obj: &str) -> bool {
-    profile::persistable_json(obj)
-}
-
-fn appstate_obj_from_appdetails(body: &str) -> Option<String> {
-    let (s, e) = json_find_object_after_key(body, "app_state")?;
-    Some(body[s..e].to_string())
-}
-
-fn appstate_persistable_from_appdetails(body: &str) -> bool {
-    match appstate_obj_from_appdetails(body) {
-        Some(obj) => appstate_persistable_obj(&obj),
-        None => false,
     }
 }
 
@@ -9699,7 +9899,7 @@ fn appdetails_required_meta_ok(body: &str) -> bool {
     })
 }
 
-fn appdetails_baseline(path: Option<&String>) -> HashMap<String, String> {
+fn appdetails_baseline(path: Option<&str>) -> HashMap<String, String> {
     let Some(path) = path else {
         return HashMap::new();
     };
@@ -9728,10 +9928,28 @@ fn appdetails_seed_index_report(args: &[String], report: &mut dyn Write) -> i32 
     if args.len() < 5 {
         return 2;
     }
+    write_seed_index(
+        SeedIndex {
+            root: Path::new(&args[2]),
+            seed_out: Path::new(&args[3]),
+            out_prefix: &args[4],
+        },
+        report,
+    )
+}
+
+struct SeedIndex<'a> {
+    root: &'a Path,
+    seed_out: &'a Path,
+    out_prefix: &'a str,
+}
+fn write_seed_index(request: SeedIndex<'_>, report: &mut dyn Write) -> i32 {
+    let SeedIndex {
+        root,
+        seed_out,
+        out_prefix,
+    } = request;
     let start = Instant::now();
-    let root = Path::new(&args[2]);
-    let seed_out = Path::new(&args[3]);
-    let out_prefix = &args[4];
     if !root.is_dir() {
         return 3;
     }
@@ -9848,10 +10066,37 @@ fn appdetails_bundle_manifest_report(args: &[String], report: &mut dyn Write) ->
     if args.len() < 4 {
         return 2;
     }
+    write_bundle_manifest(
+        BundleManifest {
+            root: Path::new(&args[2]),
+            out_prefix: &args[3],
+            baseline_path: args.get(4).map(String::as_str),
+            allow_empty: args
+                .get(5)
+                .is_some_and(|v| v == "allow-empty-manual-delete"),
+            expected: args.get(6).map(String::as_str),
+        },
+        report,
+    )
+}
+
+struct BundleManifest<'a> {
+    root: &'a Path,
+    out_prefix: &'a str,
+    baseline_path: Option<&'a str>,
+    allow_empty: bool,
+    expected: Option<&'a str>,
+}
+fn write_bundle_manifest(request: BundleManifest<'_>, report: &mut dyn Write) -> i32 {
+    let BundleManifest {
+        root,
+        out_prefix,
+        baseline_path,
+        allow_empty,
+        expected: expected_path,
+    } = request;
     let start = Instant::now();
-    let baseline = appdetails_baseline(args.get(4));
-    let root = Path::new(&args[2]);
-    let out_prefix = &args[3];
+    let baseline = appdetails_baseline(baseline_path);
     if !root.is_dir() {
         return 3;
     }
@@ -9861,7 +10106,7 @@ fn appdetails_bundle_manifest_report(args: &[String], report: &mut dyn Write) ->
     let stats_file = format!("{}.stats", out_prefix);
     let ok_file = format!("{}.ok", out_prefix);
     let mut expected = BTreeMap::<String, String>::new();
-    if let Some(file) = args.get(6).filter(|s| !s.is_empty()) {
+    if let Some(file) = expected_path.filter(|s| !s.is_empty()) {
         let Ok(input) = workflow::read_regular(Path::new(file)) else {
             return 4;
         };
@@ -10015,7 +10260,6 @@ fn appdetails_bundle_manifest_report(args: &[String], report: &mut dyn Write) ->
     }
     // Explicit manual deletion may remove the last App. Never infer emptiness
     // from a failed/partial directory scan or from a directory without metadata.
-    let allow_empty = args.len() >= 6 && args[5] == "allow-empty-manual-delete";
     let empty_verified = allow_empty
         && total == 0
         && fs::read_dir(root)
@@ -10083,18 +10327,51 @@ fn appdetails_bundle_audit_report(
     if args.len() < 8 {
         return 2;
     }
+    write_bundle_audit(
+        BundleAudit {
+            root: &args[2],
+            remote_files: &args[3],
+            seed_list_path: &args[4],
+            seed_state_s: &args[5],
+            seed_count_s: &args[6],
+            out_prefix: &args[7],
+            allow_shrink: args
+                .get(8)
+                .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true")),
+            baseline_path: args.get(9).map(String::as_str),
+        },
+        report,
+        receipt,
+    )
+}
+
+struct BundleAudit<'a> {
+    root: &'a str,
+    remote_files: &'a str,
+    seed_list_path: &'a str,
+    seed_state_s: &'a str,
+    seed_count_s: &'a str,
+    out_prefix: &'a str,
+    allow_shrink: bool,
+    baseline_path: Option<&'a str>,
+}
+fn write_bundle_audit(
+    request: BundleAudit<'_>,
+    report: &mut dyn Write,
+    receipt: Option<&mut Option<IndexAudit>>,
+) -> i32 {
+    let BundleAudit {
+        root,
+        remote_files,
+        seed_list_path,
+        seed_state_s,
+        seed_count_s,
+        out_prefix,
+        allow_shrink,
+        baseline_path,
+    } = request;
     let start = Instant::now();
-    let baseline = appdetails_baseline(args.get(9));
-    let root = &args[2];
-    let remote_files = &args[3];
-    let seed_list_path = &args[4];
-    let seed_state_s = &args[5];
-    let seed_count_s = &args[6];
-    let out_prefix = &args[7];
-    let allow_shrink = args
-        .get(8)
-        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let baseline = appdetails_baseline(baseline_path);
     let stage = appdetails_stage_apps(root);
     let seed = load_line_set(seed_list_path).unwrap_or_default();
     // These arguments are values, never inferred filesystem paths.
@@ -10464,18 +10741,30 @@ fn cmd_selected_apps_map(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
     if args.len() < 5 {
         return 2;
     }
+    selected_apps_map(flow, SelectedAppsMapRequest {
+        raw_file: &args[2],
+        pkgver_file: &args[3],
+        out_s: &args[4],
+    }).map_or_else(|rc| rc, |()| 0)
+}
+struct SelectedAppsMapRequest<'a> {
+    raw_file: &'a str,
+    pkgver_file: &'a str,
+    out_s: &'a str,
+}
+fn selected_apps_map(flow: &mut ScanIo<'_>, request: SelectedAppsMapRequest<'_>) -> Result<(), i32> {
+    let SelectedAppsMapRequest {
+        raw_file, pkgver_file, out_s,
+    } = request;
     let start = Instant::now();
-    let raw_file = &args[2];
-    let pkgver_file = &args[3];
-    let out_s = &args[4];
     let versions = load_pkg_version_map(pkgver_file);
     let mut out = match File::create(out_s) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let f = match flow.reader(raw_file) {
         Ok(v) => v,
-        Err(_) => return 3,
+        Err(_) => return Err(3),
     };
     let mut br = BufReader::new(f);
     let mut buf = Vec::<u8>::new();
@@ -10514,21 +10803,33 @@ fn cmd_selected_apps_map(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
         rows += 1;
     }
     note_io(writeln!(flow.output, "SELECTED_APPS_MAP\tOK\trows={}\tout={}\telapsedMs={}\tschema=speedbackup.selected_apps_map.v1", rows, tsv_sanitize(out_s), start.elapsed().as_millis()));
-    0
+    Ok(())
 }
 
 fn cmd_appdetails_summary_map(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
     if args.len() < 4 {
         return 2;
     }
+    appdetails_summary_map(flow, AppdetailsSummaryMapRequest {
+        root_path: &args[2],
+        out_s: &args[3],
+    }).map_or_else(|rc| rc, |()| 0)
+}
+struct AppdetailsSummaryMapRequest<'a> {
+    root_path: &'a str,
+    out_s: &'a str,
+}
+fn appdetails_summary_map(flow: &mut ScanIo<'_>, request: AppdetailsSummaryMapRequest<'_>) -> Result<(), i32> {
+    let AppdetailsSummaryMapRequest {
+        root_path, out_s,
+    } = request;
     let start = Instant::now();
-    let root = Path::new(&args[2]);
-    let out_s = &args[3];
+    let root = Path::new(root_path);
     let Ok(rows) = build_appdetails_summary(root, Path::new(out_s)) else {
-        return 4;
+        return Err(4);
     };
-    note_io(writeln!(flow.output, "APPDETAILS_SUMMARY_MAP\tOK\trows={}\troot={}\tout={}\telapsedMs={}\tschema=speedbackup.appdetails_summary_map.v1", rows, tsv_sanitize(&args[2]), tsv_sanitize(out_s), start.elapsed().as_millis()));
-    0
+    note_io(writeln!(flow.output, "APPDETAILS_SUMMARY_MAP\tOK\trows={}\troot={}\tout={}\telapsedMs={}\tschema=speedbackup.appdetails_summary_map.v1", rows, tsv_sanitize(root_path), tsv_sanitize(out_s), start.elapsed().as_millis()));
+    Ok(())
 }
 
 // Session stdout carries request frames only. The CLI owns its telemetry.
@@ -10561,7 +10862,7 @@ fn build_appdetails_summary(root: &Path, output: &Path) -> std::io::Result<u64> 
         let sz_data = appdetails_entry_size(&body, "data").unwrap_or_default();
         let sz_obb = appdetails_entry_size(&body, "obb").unwrap_or_default();
         let sz_media = appdetails_entry_size(&body, "media").unwrap_or_default();
-        let state_ok = if appstate_persistable_from_appdetails(&body) {
+        let state_ok = if profile::saved_match(&body, &app, &pkg).is_some() {
             "1"
         } else {
             "0"
@@ -10586,29 +10887,23 @@ fn build_appdetails_summary(root: &Path, output: &Path) -> std::io::Result<u64> 
     Ok(rows)
 }
 
-fn load_current_appstate_tsv(path_s: &str) -> HashMap<String, AppStateMatchCanon> {
+fn load_current_appstate_tsv(path_s: &str) -> HashMap<String, profile::AppStateMatchCanon> {
     let mut out = HashMap::new();
     if path_s.is_empty() || path_s == "-" {
         return out;
     }
-    let f = match File::open(path_s) {
-        Ok(v) => v,
-        Err(_) => return out,
-    };
-    let mut br = BufReader::new(f);
-    let mut buf = Vec::<u8>::new();
-    while let Some(line) = next_c_line_lossy(&mut br, &mut buf) {
-        if line.is_empty() {
+    let Ok(file) = File::open(path_s) else { return out };
+    let mut seen = std::collections::HashSet::new();
+    for raw in BufReader::new(file).lines() {
+        // A late read failure can hide conflicting rows for earlier keys.
+        let Ok(line) = raw else { return HashMap::new() };
+        let Some((pkg, body)) = line.split_once('\t') else { return HashMap::new() };
+        if !seen.insert(pkg.to_owned()) || body.contains('\t') {
+            out.remove(pkg);
             continue;
         }
-        let mut sp = line.splitn(2, '\t');
-        let pkg = sp.next().unwrap_or("").to_string();
-        let body = sp.next().unwrap_or("").to_string();
-        if pkg.is_empty() || body.is_empty() {
-            continue;
-        }
-        if let Some(compact) = appstate_compact_profile(&body) {
-            out.insert(pkg, compact);
+        if let Some(compact) = profile::current_match(body, pkg) {
+            out.insert(pkg.to_owned(), compact);
         }
     }
     out
@@ -10618,14 +10913,36 @@ fn cmd_appstate_match_map(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
     if args.len() < 5 {
         return 2;
     }
-    let start = Instant::now();
-    let root = Path::new(&args[2]);
-    let current = load_current_appstate_tsv(&args[3]);
-    let out_s = &args[4];
+    appstate_match_map(flow, AppstateMatchMapRequest {
+        root_path: &args[2],
+        state_path: &args[3],
+        out_s: &args[4],
+    }).map_or_else(|rc| rc, |()| 0)
+}
+struct AppstateMatchMapRequest<'a> {
+    root_path: &'a str,
+    state_path: &'a str,
+    out_s: &'a str,
+}
+fn appstate_match_map(flow: &mut ScanIo<'_>, request: AppstateMatchMapRequest<'_>) -> Result<(), i32> {
+    let AppstateMatchMapRequest {
+        root_path, state_path, out_s,
+    } = request;
     let mut out = match File::create(out_s) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
+    collect_appstate(flow, root_path, state_path, out_s, |app, pkg, old_ok, cur_ok, eq| {
+        write_tsv_record(&mut out, format_args!("{}\t{}\t{}\t{}\t{}",
+            app, tsv_sanitize(pkg), u8::from(old_ok), u8::from(cur_ok), u8::from(eq)));
+    })
+}
+
+fn collect_appstate(flow: &mut ScanIo<'_>, root_path: &str, state_path: &str, out_s: &str,
+    mut emit: impl FnMut(String, &str, bool, bool, bool)) -> Result<(), i32> {
+    let start = Instant::now();
+    let root = Path::new(root_path);
+    let current = load_current_appstate_tsv(state_path);
     let mut rows = 0u64;
     let mut matched = 0u64;
     let mut ssaid_current_null_accepted = 0u64;
@@ -10652,10 +10969,9 @@ fn cmd_appstate_match_map(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
             if pkg.is_empty() {
                 continue;
             }
-            let old_obj = appstate_obj_from_appdetails(&body).unwrap_or_default();
-            let old_ok = appstate_persistable_obj(&old_obj);
+            let old_compact = profile::saved_match(&body, &app, &pkg);
+            let old_ok = old_compact.is_some();
             let cur_ok = current.contains_key(&pkg);
-            let old_compact = appstate_compact_profile(&old_obj);
             let eq = if old_ok && cur_ok {
                 match (old_compact.as_ref(), current.get(&pkg)) {
                     (Some(oldc), Some(curc)) => {
@@ -10678,22 +10994,12 @@ fn cmd_appstate_match_map(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
             if eq {
                 matched = matched.wrapping_add(1);
             }
-            write_tsv_record(
-                &mut out,
-                format_args!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    tsv_sanitize(&app),
-                    tsv_sanitize(&pkg),
-                    if old_ok { "1" } else { "0" },
-                    if cur_ok { "1" } else { "0" },
-                    if eq { "1" } else { "0" }
-                ),
-            );
+            emit(tsv_sanitize(&app), &pkg, old_ok, cur_ok, eq);
             rows = rows.wrapping_add(1);
         }
     }
     note_io(writeln!(flow.output, "APPSTATE_MATCH_MAP\tOK\trows={}\tmatched={}\tcurrent={}\tout={}\telapsedMs={}\tschema=speedbackup.appstate_match_map.v1\tcanonical=speedbackup.appstate_match_canonical_v4.v1\tssaidPolicy=preserve_old_when_current_null\tssaidCurrentNullAccepted={}", rows, matched, current.len(), tsv_sanitize(out_s), start.elapsed().as_millis(), ssaid_current_null_accepted));
-    0
+    Ok(())
 }
 
 fn append_local_presize_bundle_stats(
@@ -10726,105 +11032,126 @@ fn cmd_local_fastskip_presize_bundle_v1(flow: &mut ScanIo<'_>, args: &[String]) 
     if args.len() < 22 {
         return 2;
     }
+    local_fastskip_presize_bundle_v1(flow, LocalFastskipPresizeBundleV1Request {
+        raw_applist: &args[2],
+        pkg_ver: &args[3],
+        appdetails_root: &args[4],
+        current_appstate: &args[5],
+        blackset: &args[6],
+        backup_root: &args[7],
+        out_selected: &args[8],
+        out_summary: &args[9],
+        out_state: &args[10],
+        out_exists: &args[11],
+        out_archives: &args[12],
+        out_manifest: &args[13],
+        out_stats: &args[14],
+        out_diag: &args[15],
+        out_tiny: &args[16],
+        backup_mode: &args[17],
+        blacklist_mode: &args[18],
+        android_root: &args[19],
+        user_root: &args[20],
+        user_de_root: &args[21],
+    }).map_or_else(|rc| rc, |()| 0)
+}
+struct LocalFastskipPresizeBundleV1Request<'a> {
+    raw_applist: &'a str,
+    pkg_ver: &'a str,
+    appdetails_root: &'a str,
+    current_appstate: &'a str,
+    blackset: &'a str,
+    backup_root: &'a str,
+    out_selected: &'a str,
+    out_summary: &'a str,
+    out_state: &'a str,
+    out_exists: &'a str,
+    out_archives: &'a str,
+    out_manifest: &'a str,
+    out_stats: &'a str,
+    out_diag: &'a str,
+    out_tiny: &'a str,
+    backup_mode: &'a str,
+    blacklist_mode: &'a str,
+    android_root: &'a str,
+    user_root: &'a str,
+    user_de_root: &'a str,
+}
+fn local_fastskip_presize_bundle_v1(flow: &mut ScanIo<'_>, request: LocalFastskipPresizeBundleV1Request<'_>) -> Result<(), i32> {
+    let LocalFastskipPresizeBundleV1Request {
+        raw_applist, pkg_ver, appdetails_root, current_appstate,
+        blackset, backup_root, out_selected, out_summary,
+        out_state, out_exists, out_archives, out_manifest,
+        out_stats, out_diag, out_tiny, backup_mode,
+        blacklist_mode, android_root, user_root, user_de_root,
+    } = request;
     let total_start = Instant::now();
-    let raw_applist = &args[2];
-    let pkg_ver = &args[3];
-    let appdetails_root = &args[4];
-    let current_appstate = &args[5];
-    let blackset = &args[6];
-    let backup_root = &args[7];
-    let out_selected = &args[8];
-    let out_summary = &args[9];
-    let out_state = &args[10];
-    let out_exists = &args[11];
-    let out_archives = &args[12];
-    let out_manifest = &args[13];
-    let out_stats = &args[14];
-    let out_diag = &args[15];
-    let out_tiny = &args[16];
-    let backup_mode = &args[17];
-    let blacklist_mode = &args[18];
-    let android_root = &args[19];
-    let user_root = &args[20];
-    let user_de_root = &args[21];
 
     let selected_start = Instant::now();
-    let selected_args = vec![
-        args[0].clone(),
-        "selected-apps-map".to_string(),
-        raw_applist.to_string(),
-        pkg_ver.to_string(),
-        out_selected.to_string(),
-    ];
-    let rc = cmd_selected_apps_map(flow, &selected_args);
+    let rc = selected_apps_map(flow, SelectedAppsMapRequest {
+        raw_file: raw_applist,
+        pkgver_file: pkg_ver,
+        out_s: out_selected,
+    });
     let selected_ms = selected_start.elapsed().as_millis();
-    if rc != 0 {
+    if let Err(rc) = rc {
         note_io(writeln!(flow.output, "LOCAL_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=selected\trc={}\telapsedMs={}\tschema=speedscan.local_fastskip_presize_bundle_v1.v1", rc, total_start.elapsed().as_millis()));
-        return rc;
+        return Err(rc);
     }
 
     let summary_start = Instant::now();
-    let summary_args = vec![
-        args[0].clone(),
-        "appdetails-summary-map".to_string(),
-        appdetails_root.to_string(),
-        out_summary.to_string(),
-    ];
-    let rc = cmd_appdetails_summary_map(flow, &summary_args);
+    let rc = appdetails_summary_map(flow, AppdetailsSummaryMapRequest {
+        root_path: appdetails_root,
+        out_s: out_summary,
+    });
     let summary_ms = summary_start.elapsed().as_millis();
-    if rc != 0 {
+    if let Err(rc) = rc {
         note_io(writeln!(flow.output, "LOCAL_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=summary\trc={}\telapsedMs={}\tschema=speedscan.local_fastskip_presize_bundle_v1.v1", rc, total_start.elapsed().as_millis()));
-        return rc;
+        return Err(rc);
     }
 
     let appstate_start = Instant::now();
     let rc = if current_appstate == "-" || current_appstate.is_empty() {
         match File::create(out_state) {
-            Ok(_) => 0,
-            Err(_) => 4,
+            Ok(_) => Ok(()),
+            Err(_) => Err(4),
         }
     } else {
-        let state_args = vec![
-            args[0].clone(),
-            "appstate-match-map".to_string(),
-            appdetails_root.to_string(),
-            current_appstate.to_string(),
-            out_state.to_string(),
-        ];
-        cmd_appstate_match_map(flow, &state_args)
+        appstate_match_map(flow, AppstateMatchMapRequest {
+            root_path: appdetails_root,
+            state_path: current_appstate,
+            out_s: out_state,
+        })
     };
     let appstate_ms = appstate_start.elapsed().as_millis();
-    if rc != 0 {
+    if let Err(rc) = rc {
         note_io(writeln!(flow.output, "LOCAL_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=appstate\trc={}\telapsedMs={}\tschema=speedscan.local_fastskip_presize_bundle_v1.v1", rc, total_start.elapsed().as_millis()));
-        return rc;
+        return Err(rc);
     }
 
     let presize_start = Instant::now();
-    let presize_args = vec![
-        args[0].clone(),
-        "local-fastskip-presize-plan-v4".to_string(),
-        out_selected.to_string(),
-        out_summary.to_string(),
-        out_state.to_string(),
-        blackset.to_string(),
-        backup_root.to_string(),
-        out_exists.to_string(),
-        out_archives.to_string(),
-        out_manifest.to_string(),
-        out_stats.to_string(),
-        out_diag.to_string(),
-        out_tiny.to_string(),
-        backup_mode.to_string(),
-        blacklist_mode.to_string(),
-        android_root.to_string(),
-        user_root.to_string(),
-        user_de_root.to_string(),
-    ];
-    let rc = cmd_local_fastskip_presize_plan_v4(flow, &presize_args);
+    let rc = local_fastskip_presize_plan_v4(flow, LocalFastskipPresizePlanV4Request {
+        selected: out_selected,
+        summary: out_summary,
+        state: out_state,
+        blackset,
+        backup_root,
+        out_exists,
+        out_archives,
+        out_manifest,
+        out_stats,
+        out_diag,
+        out_tiny,
+        backup_mode,
+        blacklist_mode,
+        android_root,
+        user_root,
+        user_de_root,
+    });
     let presize_ms = presize_start.elapsed().as_millis();
-    if rc != 0 {
+    if let Err(rc) = rc {
         note_io(writeln!(flow.output, "LOCAL_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=presize\trc={}\telapsedMs={}\tschema=speedscan.local_fastskip_presize_bundle_v1.v1", rc, total_start.elapsed().as_millis()));
-        return rc;
+        return Err(rc);
     }
 
     let total_ms = total_start.elapsed().as_millis();
@@ -10839,11 +11166,11 @@ fn cmd_local_fastskip_presize_bundle_v1(flow: &mut ScanIo<'_>, args: &[String]) 
         total_ms,
     ) {
         note_io(writeln!(flow.output, "LOCAL_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=stats_append\trc=4\telapsedMs={}\tschema=speedscan.local_fastskip_presize_bundle_v1.v1", total_ms));
-        return 4;
+        return Err(4);
     }
     note_io(writeln!(flow.output, "LOCAL_FASTSKIP_PRESIZE_BUNDLE\tOK\tselectedElapsedMs={}\tsummaryElapsedMs={}\tappstateElapsedMs={}\tpresizeElapsedMs={}\ttotalElapsedMs={}\tprocessStarts={starts}\tschema=speedscan.local_fastskip_presize_bundle_v1.v1",
         selected_ms, summary_ms, appstate_ms, presize_ms, total_ms));
-    0
+    Ok(())
 }
 
 fn rewrite_remote_presize_diag(path_s: &str) -> bool {
@@ -10921,115 +11248,135 @@ fn cmd_remote_fastskip_presize_bundle_v1(flow: &mut ScanIo<'_>, args: &[String])
     if args.len() < 23 {
         return 2;
     }
+    remote_fastskip_presize_bundle_v1(flow, RemoteFastskipPresizeBundleV1Request {
+        raw_applist: &args[2],
+        pkg_ver: &args[3],
+        appdetails_root: &args[4],
+        current_appstate: &args[5],
+        blackset: &args[6],
+        remote_payload_rels: &args[7],
+        out_payload_set: &args[8],
+        out_selected: &args[9],
+        out_summary: &args[10],
+        out_state: &args[11],
+        out_exists: &args[12],
+        out_archives: &args[13],
+        out_manifest: &args[14],
+        out_stats: &args[15],
+        out_diag: &args[16],
+        out_tiny: &args[17],
+        backup_mode: &args[18],
+        blacklist_mode: &args[19],
+        android_root: &args[20],
+        user_root: &args[21],
+        user_de_root: &args[22],
+    }).map_or_else(|rc| rc, |()| 0)
+}
+struct RemoteFastskipPresizeBundleV1Request<'a> {
+    raw_applist: &'a str,
+    pkg_ver: &'a str,
+    appdetails_root: &'a str,
+    current_appstate: &'a str,
+    blackset: &'a str,
+    remote_payload_rels: &'a str,
+    out_payload_set: &'a str,
+    out_selected: &'a str,
+    out_summary: &'a str,
+    out_state: &'a str,
+    out_exists: &'a str,
+    out_archives: &'a str,
+    out_manifest: &'a str,
+    out_stats: &'a str,
+    out_diag: &'a str,
+    out_tiny: &'a str,
+    backup_mode: &'a str,
+    blacklist_mode: &'a str,
+    android_root: &'a str,
+    user_root: &'a str,
+    user_de_root: &'a str,
+}
+fn remote_fastskip_presize_bundle_v1(flow: &mut ScanIo<'_>, request: RemoteFastskipPresizeBundleV1Request<'_>) -> Result<(), i32> {
+    let RemoteFastskipPresizeBundleV1Request {
+        raw_applist, pkg_ver, appdetails_root, current_appstate,
+        blackset, remote_payload_rels, out_payload_set, out_selected,
+        out_summary, out_state, out_exists, out_archives,
+        out_manifest, out_stats, out_diag, out_tiny,
+        backup_mode, blacklist_mode, android_root, user_root,
+        user_de_root,
+    } = request;
     let total_start = Instant::now();
-    let raw_applist = &args[2];
-    let pkg_ver = &args[3];
-    let appdetails_root = &args[4];
-    let current_appstate = &args[5];
-    let blackset = &args[6];
-    let remote_payload_rels = &args[7];
-    let out_payload_set = &args[8];
-    let out_selected = &args[9];
-    let out_summary = &args[10];
-    let out_state = &args[11];
-    let out_exists = &args[12];
-    let out_archives = &args[13];
-    let out_manifest = &args[14];
-    let out_stats = &args[15];
-    let out_diag = &args[16];
-    let out_tiny = &args[17];
-    let backup_mode = &args[18];
-    let blacklist_mode = &args[19];
-    let android_root = &args[20];
-    let user_root = &args[21];
-    let user_de_root = &args[22];
 
     let selected_start = Instant::now();
-    let selected_args = vec![
-        args[0].clone(),
-        "selected-apps-map".to_string(),
-        raw_applist.to_string(),
-        pkg_ver.to_string(),
-        out_selected.to_string(),
-    ];
-    let rc = cmd_selected_apps_map(flow, &selected_args);
+    let rc = selected_apps_map(flow, SelectedAppsMapRequest {
+        raw_file: raw_applist,
+        pkgver_file: pkg_ver,
+        out_s: out_selected,
+    });
     let selected_ms = selected_start.elapsed().as_millis();
-    if rc != 0 {
+    if let Err(rc) = rc {
         note_io(writeln!(flow.output, "REMOTE_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=selected\trc={}\telapsedMs={}\tschema=speedscan.remote_fastskip_presize_bundle_v1.v1",rc,total_start.elapsed().as_millis()));
-        return rc;
+        return Err(rc);
     }
 
     let summary_start = Instant::now();
-    let summary_args = vec![
-        args[0].clone(),
-        "appdetails-summary-map".to_string(),
-        appdetails_root.to_string(),
-        out_summary.to_string(),
-    ];
-    let rc = cmd_appdetails_summary_map(flow, &summary_args);
+    let rc = appdetails_summary_map(flow, AppdetailsSummaryMapRequest {
+        root_path: appdetails_root,
+        out_s: out_summary,
+    });
     let summary_ms = summary_start.elapsed().as_millis();
-    if rc != 0 {
+    if let Err(rc) = rc {
         note_io(writeln!(flow.output, "REMOTE_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=summary\trc={}\telapsedMs={}\tschema=speedscan.remote_fastskip_presize_bundle_v1.v1",rc,total_start.elapsed().as_millis()));
-        return rc;
+        return Err(rc);
     }
 
     let appstate_start = Instant::now();
     let rc = if current_appstate == "-" || current_appstate.is_empty() {
         match File::create(out_state) {
-            Ok(_) => 0,
-            Err(_) => 4,
+            Ok(_) => Ok(()),
+            Err(_) => Err(4),
         }
     } else {
-        let state_args = vec![
-            args[0].clone(),
-            "appstate-match-map".to_string(),
-            appdetails_root.to_string(),
-            current_appstate.to_string(),
-            out_state.to_string(),
-        ];
-        cmd_appstate_match_map(flow, &state_args)
+        appstate_match_map(flow, AppstateMatchMapRequest {
+            root_path: appdetails_root,
+            state_path: current_appstate,
+            out_s: out_state,
+        })
     };
     let appstate_ms = appstate_start.elapsed().as_millis();
-    if rc != 0 {
+    if let Err(rc) = rc {
         note_io(writeln!(flow.output, "REMOTE_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=appstate\trc={}\telapsedMs={}\tschema=speedscan.remote_fastskip_presize_bundle_v1.v1",rc,total_start.elapsed().as_millis()));
-        return rc;
+        return Err(rc);
     }
 
     let presize_total_start = Instant::now();
     let presence_start = Instant::now();
-    let presence_args = vec![
-        args[0].clone(),
-        "backup-entry-presence-map".to_string(),
-        out_selected.to_string(),
-        out_exists.to_string(),
-        backup_mode.to_string(),
-        android_root.to_string(),
-        user_root.to_string(),
-        user_de_root.to_string(),
-    ];
-    let rc = cmd_backup_entry_presence_map(flow, &presence_args);
+    let rc = backup_entry_presence_map(flow, BackupEntryPresenceMapRequest {
+        selected: out_selected,
+        out_s: out_exists,
+        backup_mode,
+        android_root,
+        user_root,
+        user_de_root,
+    });
     let presence_ms = presence_start.elapsed().as_millis();
-    if rc != 0 {
+    if let Err(rc) = rc {
         note_io(writeln!(flow.output, "REMOTE_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=presence\trc={}\telapsedMs={}\tschema=speedscan.remote_fastskip_presize_bundle_v1.v1",rc,total_start.elapsed().as_millis()));
-        return rc;
+        return Err(rc);
     }
 
     let payload_start = Instant::now();
     if fs::copy(remote_payload_rels, out_payload_set).is_err() {
         note_io(writeln!(flow.output, "REMOTE_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=payload_copy\trc=4\telapsedMs={}\tschema=speedscan.remote_fastskip_presize_bundle_v1.v1",total_start.elapsed().as_millis()));
-        return 4;
+        return Err(4);
     }
-    let archive_args = vec![
-        args[0].clone(),
-        "payload-archive-set".to_string(),
-        out_payload_set.to_string(),
-        out_archives.to_string(),
-    ];
-    let rc = cmd_payload_archive_set(flow, &archive_args);
+    let rc = payload_archive_set(flow, PayloadArchiveSetRequest {
+        input: out_payload_set,
+        out_s: out_archives,
+    });
     let payload_ms = payload_start.elapsed().as_millis();
-    if rc != 0 {
+    if let Err(rc) = rc {
         note_io(writeln!(flow.output, "REMOTE_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=payload_archive\trc={}\telapsedMs={}\tschema=speedscan.remote_fastskip_presize_bundle_v1.v1",rc,total_start.elapsed().as_millis()));
-        return rc;
+        return Err(rc);
     }
 
     let selected_rows = read_tsv_rows(out_selected);
@@ -11041,7 +11388,7 @@ fn cmd_remote_fastskip_presize_bundle_v1(flow: &mut ScanIo<'_>, args: &[String])
     live.sort();
     live.dedup();
     let presize_start = Instant::now();
-    let rc = run_fastskip_presize_plan_v4_after_facts(
+    let rc = plan_status(run_fastskip_presize_plan_v4_after_facts(
         flow,
         RunFastskipPresizePlanV4AfterFactsArgs {
             summary: out_summary,
@@ -11066,14 +11413,14 @@ fn cmd_remote_fastskip_presize_bundle_v1(flow: &mut ScanIo<'_>, args: &[String])
             schema: "speedscan.remote_fastskip_presize_bundle_v1.v1",
             log_prefix: "REMOTE_FASTSKIP_PRESIZE_PLAN_V4",
         },
-    );
+    ));
     let presize_ms = presize_start.elapsed().as_millis();
-    if rc != 0 {
+    if let Err(rc) = rc {
         note_io(writeln!(flow.output, "REMOTE_FASTSKIP_PRESIZE_BUNDLE\tFAIL\tstage=presize\trc={}\telapsedMs={}\tschema=speedscan.remote_fastskip_presize_bundle_v1.v1",rc,total_start.elapsed().as_millis()));
-        return rc;
+        return Err(rc);
     }
     if !rewrite_remote_presize_diag(out_diag) {
-        return 4;
+        return Err(4);
     }
     let total_ms = total_start.elapsed().as_millis();
     let starts = u8::from(flow.input.is_none());
@@ -11090,10 +11437,10 @@ fn cmd_remote_fastskip_presize_bundle_v1(flow: &mut ScanIo<'_>, args: &[String])
             total_ms,
         },
     ) {
-        return 4;
+        return Err(4);
     }
     note_io(writeln!(flow.output, "REMOTE_FASTSKIP_PRESIZE_BUNDLE\tOK\tselectedElapsedMs={}\tsummaryElapsedMs={}\tappstateElapsedMs={}\tpresenceElapsedMs={}\tpayloadElapsedMs={}\tpresizeElapsedMs={}\ttotalElapsedMs={}\tprocessStarts={starts}\tschema=speedscan.remote_fastskip_presize_bundle_v1.v1",selected_ms,summary_ms,appstate_ms,presence_ms,payload_ms,presize_ms,total_ms));
-    0
+    Ok(())
 }
 
 fn orphan_metadata_package(body: &str) -> Option<String> {
@@ -11161,11 +11508,16 @@ fn remote_manifest_report(args: &[String], out: &mut dyn Write) -> i32 {
     if args.len() < 6 {
         return 2;
     }
+    manifest_report(ManifestReport {
+        remote_files: &args[2], bundle_root: &args[3], installed_file: &args[4], out_prefix: &args[5],
+    }, out)
+}
+struct ManifestReport<'a> {
+    remote_files: &'a str, bundle_root: &'a str, installed_file: &'a str, out_prefix: &'a str,
+}
+fn manifest_report(report: ManifestReport<'_>, out: &mut dyn Write) -> i32 {
     let start = Instant::now();
-    let remote_files = &args[2];
-    let bundle_root = &args[3];
-    let installed_file = &args[4];
-    let out_prefix = &args[5];
+    let ManifestReport { remote_files, bundle_root, installed_file, out_prefix } = report;
     let (remote_apps, remote_rels, remote_state) =
         match appdetails_remote_payload_apps(remote_files) {
             Some((apps, rels)) => (apps, rels, "ok".to_string()),
@@ -11357,18 +11709,54 @@ fn cmd_restore_payload_plan(args: &[String]) -> i32 {
     }
 }
 
+fn read_state_matches(state_path: Option<&str>) -> HashMap<String, bool> {
+    state_path
+        .and_then(|p| read_lines(Path::new(p)).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|line| {
+            let r: Vec<&str> = line.split('\t').collect();
+            (r.len() >= 5).then(|| (r[0].to_owned(), r[2] == "1" && r[3] == "1" && r[4] == "1"))
+        })
+        .collect()
+}
+
+#[test]
+fn absent_state_matches_empty_map() {
+    assert!(read_state_matches(None).is_empty());
+}
+
 fn cmd_manifest_diff_cache_index(flow: &mut ScanIo<'_>, args: &[String]) -> i32 {
     if args.len() < 9 {
         return 2;
     }
+    manifest_diff_cache_index(flow, ManifestDiffCacheIndexRequest {
+        selected: &args[2],
+        remote_summary: &args[3],
+        dirsizes: &args[4],
+        payload_set: &args[5],
+        changed: &args[6],
+        out_prefix: &args[7],
+        backup_mode: &args[8],
+        states: read_state_matches(args.get(9).map(String::as_str)),
+    }).map_or_else(|rc| rc, |()| 0)
+}
+struct ManifestDiffCacheIndexRequest<'a> {
+    selected: &'a str,
+    remote_summary: &'a str,
+    dirsizes: &'a str,
+    payload_set: &'a str,
+    changed: &'a str,
+    out_prefix: &'a str,
+    backup_mode: &'a str,
+    states: HashMap<String, bool>,
+}
+fn manifest_diff_cache_index(flow: &mut ScanIo<'_>, request: ManifestDiffCacheIndexRequest<'_>) -> Result<(), i32> {
+    let ManifestDiffCacheIndexRequest {
+        selected, remote_summary, dirsizes, payload_set,
+        changed, out_prefix, backup_mode, states,
+    } = request;
     let start = Instant::now();
-    let selected = &args[2];
-    let remote_summary = &args[3];
-    let dirsizes = &args[4];
-    let payload_set = &args[5];
-    let changed = &args[6];
-    let out_prefix = &args[7];
-    let backup_mode = &args[8];
     let diff_out = format!("{}.diff.tsv", out_prefix);
     let fast_out = format!("{}.fast_skip_ok", out_prefix);
     let missing_out = format!("{}.payload_missing_map", out_prefix);
@@ -11380,19 +11768,9 @@ fn cmd_manifest_diff_cache_index(flow: &mut ScanIo<'_>, args: &[String]) -> i32 
     let dir_rows = read_tsv_rows_required(dirsizes);
     let payload_rows = read_tsv_rows_required(payload_set);
     let Ok(changed_set) = load_line_set(changed) else {
-        return 4;
+        return Err(4);
     };
     // One map per batch; an absent/unreadable state map disables data fast-skip.
-    let states: HashMap<String, bool> = args
-        .get(9)
-        .and_then(|p| read_lines(Path::new(p)).ok())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|line| {
-            let r: Vec<&str> = line.split('\t').collect();
-            (r.len() >= 5).then(|| (r[0].to_owned(), r[2] == "1" && r[3] == "1" && r[4] == "1"))
-        })
-        .collect();
     let state_valid: HashSet<&str> = remote_rows
         .iter()
         .filter(|r| r.len() >= 9 && r[8] == "1")
@@ -11411,7 +11789,7 @@ fn cmd_manifest_diff_cache_index(flow: &mut ScanIo<'_>, args: &[String]) -> i32 
             rsize.insert((app.to_string(), "user_de".into()), r[4].clone());
             rsize.insert((app.to_string(), "data".into()), r[5].clone());
             rsize.insert((app.to_string(), "obb".into()), r[6].clone());
-            rsize.insert((app.to_string(), "media".into()), r[7].clone());
+            rsize.insert((app, "media".into()), r[7].clone());
         }
     }
     let mut lsize: HashMap<(String, String), String> = HashMap::new();
@@ -11426,19 +11804,19 @@ fn cmd_manifest_diff_cache_index(flow: &mut ScanIo<'_>, args: &[String]) -> i32 
         .collect();
     let mut diff = match File::create(&diff_out) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let mut fast = match File::create(&fast_out) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let mut missing = match File::create(&missing_out) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     let mut diag = match File::create(&diag_out) {
         Ok(v) => v,
-        Err(_) => return 4,
+        Err(_) => return Err(4),
     };
     note_io(writeln!(diff, "app\tpackage\tdecision\treason"));
     let mut fast_count = 0u64;
@@ -11581,7 +11959,7 @@ fn cmd_manifest_diff_cache_index(flow: &mut ScanIo<'_>, args: &[String]) -> i32 
     }
     note_io(writeln!(flow.output, "MANIFEST_DIFF_CACHE_INDEX\tOK\tselected={}\tremote={}\tdirRows={}\tpayloadRows={}\tfastSkip={}\tmiss={}\tpayloadMissing={}\telapsedMs={}\tschema=speedbackup.manifest_diff_cache_index.v2",
         selected_rows.len(), remote_rows.len(), dir_rows.len(), payload_rows.len(), fast_count, miss_count, payload_missing, start.elapsed().as_millis()));
-    0
+    Ok(())
 }
 
 fn argv_utf8_or_exit() -> Vec<String> {
@@ -11599,6 +11977,14 @@ fn argv_utf8_or_exit() -> Vec<String> {
 }
 
 pub(crate) fn file_rpc_dispatch(args: &[String]) -> i32 {
+    // Both the fork and fresh-exec routes arrive here in an isolated worker.
+    // The file broker and identity probes stay on the original cpuset.
+    if let Some(role) = args
+        .first()
+        .and_then(|cmd| crate::cpu_affinity::batch_command(cmd))
+    {
+        crate::cpu_affinity::worker(role);
+    }
     match args.first().map(String::as_str) {
         Some("terminal-host") => terminal_host::run(&args[1..]),
         Some("proc-fd-no-termux") => proc_fd_no_termux(&args[1..]),
@@ -11627,6 +12013,13 @@ pub(crate) fn file_rpc_dispatch(args: &[String]) -> i32 {
             else {
                 return 2;
             };
+            if let Ok(mut audit) = private_extract::Audit::begin(args) {
+                let owner = format!("android:{}:{}:{api}", args[1], args[2]);
+                if tar_source::verify_created(parent, &args[5], &owner, &mut audit) == 0 {
+                    eprintln!("ANDROID_APP_POLICY_OK creation=verified");
+                    return 0;
+                }
+            }
             let rc = android_policy::command(&args[1..5], "permissions");
             if rc != 0 {
                 return rc;
@@ -11704,6 +12097,7 @@ pub(crate) fn run() {
     // Shell paths and $0 may contain arbitrary non-NUL bytes. Keep this exec
     // route byte-preserving; other commands retain their existing UTF-8 gate.
     if crate::multicall::is_command("archive-zstd") {
+        crate::cpu_affinity::worker(crate::cpu_affinity::Job::Transfer);
         let raw: Vec<_> = crate::multicall::args_os().skip(2).collect();
         std::process::exit(archive_pipeline::run(&raw));
     }
@@ -11732,6 +12126,12 @@ pub(crate) fn run() {
         std::process::exit(smb_group_plan(&raw));
     }
     let args: Vec<String> = argv_utf8_or_exit();
+    if let Some(role) = args
+        .get(1)
+        .and_then(|cmd| crate::cpu_affinity::batch_command(cmd))
+    {
+        crate::cpu_affinity::worker(role);
+    }
     if matches!(
         args.get(1).map(String::as_str),
         Some("deploy" | "launch-current" | "console-recover")
@@ -12005,9 +12405,13 @@ pub(crate) fn run() {
                 3
             }
         },
-        Some(cmd) if shell_helpers::handles_command(cmd) => shell_helpers::run_command(cmd, &args[2..]),
+        Some(cmd) if shell_helpers::handles_command(cmd) => {
+            shell_helpers::run_command(cmd, &args[2..])
+        }
         Some("guard-pause") => crate::cgfreezer::guard_pause::run(&args[2..]),
-        Some("guard-host" | "guard-init" | "guard-prewarm") => crate::cgfreezer::coordinator::boot(&args[1..]),
+        Some("guard-host" | "guard-init" | "guard-prewarm") => {
+            crate::cgfreezer::coordinator::boot(&args[1..])
+        }
         Some("guard-quiesce") => remote_ops::quiesce(&args[2..]),
         Some("telephony-dex") => remote_ops::telephony(&args[2..]),
         Some("remote-ops") => remote_ops::run(&args[2..]),
@@ -12340,13 +12744,15 @@ mod convergence_tests;
 
 #[path = "../storage/backup_storage.rs"]
 mod backup_storage;
+#[path = "../storage/otg.rs"]
+mod otg;
 fn storage_summary(path: &str, df: &str) -> String {
     use speedbackup_native_rs::display_size::binary;
     let (mut fs_type, _, _) = mountinfo_lookup_rs(path);
     let stats = storage_capacity(path)
         .map(|(total, used, avail, pct)| {
             format!(
-                "總共:{}已用:{}剩餘:{}使用率:{pct}%",
+                "總共:{} 已用:{} 剩餘:{} 使用率:{pct}%",
                 binary(total as f64),
                 binary(used as f64),
                 binary(avail as f64)
@@ -12354,7 +12760,7 @@ fn storage_summary(path: &str, df: &str) -> String {
         })
         .ok()
         .or_else(|| shell_helpers::df_parse("summary", df).ok().flatten())
-        .unwrap_or_else(|| "總共:未知已用:未知剩餘:未知使用率:未知".into());
+        .unwrap_or_else(|| "總共:未知 已用:未知 剩餘:未知 使用率:未知".into());
     if fs_type.is_empty() || fs_type == "unknown" {
         fs_type = applist_web::bounded_output(
             std::process::Command::new("/system/bin/df")
@@ -12366,7 +12772,13 @@ fn storage_summary(path: &str, df: &str) -> String {
         .and_then(|(_, raw)| shell_helpers::df_parse("fstype", &raw).ok().flatten())
         .unwrap_or_else(|| "未知".into())
     }
-    applist_web::terminal_text(&format!("{stats}檔案系統:{fs_type}"))
+    // An interpolated slot is opaque to the translator. Render the two
+    // labels separately and keep the kernel's filesystem type verbatim.
+    let render = applist_web::terminal_text;
+    if fs_type == "未知" {
+        fs_type = render("未知");
+    }
+    format!("{} {} {fs_type}", render(&stats), render("檔案系統:"))
 }
 fn storage_suffix(path: &str, cached: &str, label: &str) -> String {
     use speedbackup_native_rs::display_size::binary;

@@ -284,11 +284,7 @@ pub(super) fn terminate(pid: u32, start: u64) -> io::Result<()> {
     if boot.trim().is_empty() {
         return Err(io::Error::other("missing boot id"));
     }
-    let rc = crate::eventwait::stream_wait::run(&[
-        "terminate-job".into(),
-        pid.to_string(),
-        format!("{}:{start}", boot.trim()),
-    ]);
+    let rc = crate::eventwait::stream_wait::terminate(&pid.to_string(), &format!("{}:{start}", boot.trim())).err().unwrap_or(0);
     if rc != 0 && birth(pid) == Some(start) {
         return Err(io::Error::other("daemon still active"));
     }

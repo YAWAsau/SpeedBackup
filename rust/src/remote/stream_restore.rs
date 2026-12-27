@@ -62,7 +62,7 @@ fn loose(j: &Session, base: &str, selected: &[String], dest: &Path, listing: &st
             return Err(error("missing media key"));
         }
     }
-    if !j.inventory_context("context", base).is_ok()
+    if !j.inventory_matches(base).is_ok()
         || !j.tmp.join(".remote_filelist_ok").is_file()
         || fs::read_to_string(j.tmp.join(".remote_files"))? != listing
     {
@@ -98,7 +98,7 @@ fn selection_source(root: &Path, tmp: &Path, selected: &str) -> Result<PathBuf> 
     let list = root.join("appList_network.txt");
     let cache = tmp.join(".speedbackup_last_appList_network");
     list_session::commit(&list, None, &read(&cache)?)?;
-    log(&format!(
+    log(log::Level::Warn, &format!(
         "APP_LIST_NETWORK_RESTORE_FROM_CACHE path={} cache={}",
         list.display(),
         cache.display()
@@ -189,11 +189,7 @@ pub(super) fn prepare(
                 };
                 let stage = job.root.join("extracted");
                 if icons.fetch(base, &stage, "", "resolve")?.is_some() {
-                    applist_web::build_icon_map(&[
-                        "--icon-map".into(),
-                        source.into(),
-                        text(&stage)?.into(),
-                    ])
+                    applist_web::write_icon_map(Path::new(source), Path::new(text(&stage)?), false)
                 } else {
                     let files = job.root.join("files");
                     job.list(base, &files)?;
@@ -265,8 +261,8 @@ pub(super) fn prepare(
             event == "ix-apps",
             media,
             "1",
-            &crate::native_ui::env("restore_messages"),
-            &crate::native_ui::env("restore_calllogs"),
+            crate::session_config::options().opt_restore_messages(),
+            crate::session_config::options().opt_restore_calllogs(),
         ),
         _ => Err(invalid()),
     })?;
@@ -300,7 +296,7 @@ fn coverage(ix: &Index, base: &str, list: &str) -> Result<(bool, bool)> {
     let cache = j.tmp.join(".remote_files");
     let listing = if cache.is_file()
         && j.tmp.join(".remote_filelist_ok").is_file()
-        && j.inventory_context("context", base).is_ok()
+        && j.inventory_matches(base).is_ok()
     {
         Some(fs::read_to_string(cache)?)
     } else {

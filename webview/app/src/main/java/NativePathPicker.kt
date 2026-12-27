@@ -86,7 +86,9 @@ private fun buildFriendlyCrumbs(pagePath: String, internalLabel: String): List<P
 @Composable
 fun NativePathPicker(state: JSONObject, foreground: Color, background: Color, accent: Color, uiStyle:String, reducedMotion:Boolean=false, resumed:Boolean=true, onBack:(()->Unit)?=null, delegateRootBack:Boolean=false, cardColor:Color=Color.Unspecified, controlForeground:Color=foreground, pageBackdrop:Modifier?=null, send: (String)->Unit) {
     val session=state.getString("session")
-    var manageSelected by remember(session) { mutableStateOf(false) }
+    var savedPanel by rememberResumeInt(state.optString("resumeSession"),"picker:$session:panel")
+    var manageSelected by remember(session) { mutableStateOf(savedPanel==1 && !state.optBoolean("filtered")) }
+    LaunchedEffect(manageSelected){savedPanel=if(manageSelected)1 else 0}
     var editingPath by remember(session){mutableStateOf(false)}
     var typedPath by remember(session){mutableStateOf("")}
     var showSearch by remember(session){mutableStateOf(false)}
@@ -201,7 +203,11 @@ fun NativePathPicker(state: JSONObject, foreground: Color, background: Color, ac
                         else -> "$pagePath/"
                     }
                 }
-                val storageSummary = remember(pagePath) {
+                val usbRoots = shortcuts.filter { it.optBoolean("otg") }
+                fun inside(root:String) = root.isNotEmpty() && (pagePath==root || pagePath.startsWith("$root/"))
+                val usb = usbRoots.firstOrNull { inside(it.getString("path")) }
+                val storageSummary = remember(pagePath,usb) {
+                    if(usb!=null) return@remember formatBytesShort(usb.getLong("free"))+" / "+formatBytesShort(usb.getLong("total"))
                     if (!pagePath.startsWith("/")) "" else runCatching {
                         val st = android.os.StatFs(pagePath)
                         val total = st.totalBytes
@@ -217,7 +223,7 @@ fun NativePathPicker(state: JSONObject, foreground: Color, background: Color, ac
                     if (files || fileCount > 0) {
                         append("  ").append(label("檔案")).append(": ").append(fileCount)
                     }
-                    if (storageSummary.isNotEmpty()) {
+                    if (usb==null && storageSummary.isNotEmpty()) {
                         append("  ").append(label("儲存")).append(": ").append(storageSummary)
                     }
                 }
@@ -358,6 +364,19 @@ fun NativePathPicker(state: JSONObject, foreground: Color, background: Color, ac
                             }
                         }
                     }
+                }
+                if(usbRoots.isNotEmpty() && !showManaged){
+                    Row(Modifier.fillMaxWidth().horizontalScroll(androidx.compose.foundation.rememberScrollState()).padding(horizontal=14.dp,vertical=5.dp),
+                        horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically){
+                        for(sc in shortcuts.filter{it.optBoolean("otg") || it.optString("label")=="內部儲存"}){
+                            val root=sc.getString("path")
+                            quickChip(if(sc.optBoolean("otg"))sc.getString("label") else label("內部儲存"),inside(root)){
+                                manageSelected=false;removals.clear();editingPath=false;action("open",root)
+                            }
+                        }
+                    }
+                    if(usb!=null)BasicText(label("可用空間／總容量")+"  "+storageSummary,Modifier.padding(horizontal=16.dp,vertical=4.dp),
+                        style=nativeTextStyle(color=foreground.copy(alpha=.75f),fontSize=12.sp))
                 }
                 Box(Modifier.fillMaxWidth().height(0.5.dp).background(foreground.copy(alpha=.10f)))
 

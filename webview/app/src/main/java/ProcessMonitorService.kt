@@ -166,7 +166,7 @@ class ProcessMonitorService:Service() {
     private lateinit var closeView:TextView
     private val appearanceKeys=setOf(
         "style","appearance","monet","miuix-monet",
-        "material-palette","material-spec","monitor-transparency"
+        "material-palette","material-spec","seed-color","amoled","contrast-level","monitor-transparency"
     )
     private var appearanceRegistered=false
     private var appliedAppearance:List<Any?>?=null
@@ -516,18 +516,24 @@ class ProcessMonitorService:Service() {
         if(appliedAppearance==snapshot)return
 
         val material=values["style"]=="material"
+        val animatedBackdrop=values["appearance"]=="night" || values["appearance"]=="space" || values["appearance"]=="crimson"
+        val amoled=values["amoled"]=="on" && dark && !animatedBackdrop
+        val contrast=NativeMaterialColors.contrastValue(values["contrast-level"])
+        val customSeedColor=NativeMaterialColors.parseSeedColor(values["seed-color"])
+        val paletteName=values["material-palette"]?:"TonalSpot"
+        val specName=values["material-spec"]?:"SPEC_2025"
         val tint=if(material){
             NativeMaterialColors.make(
-                this,dark,values["monet"]=="on",
-                values["material-palette"]?:"TonalSpot",
-                values["material-spec"]?:"SPEC_2025"
+                this,dark,values["monet"]=="on",paletteName,specName,
+                amoled=amoled,customSeed=customSeedColor?.toArgb(),contrastLevel=contrast
             ).surfaceContainerLow.toArgb()
         }else{
-            val dynamic=values["miuix-monet"]=="on" &&
-                values["appearance"]!="night" && values["appearance"]!="space" && values["appearance"]!="crimson" && Build.VERSION.SDK_INT>=31
+            val sysMonet=values["miuix-monet"]=="on" && !animatedBackdrop && Build.VERSION.SDK_INT>=31
+            val customMonet=values["miuix-monet"]!="on" && customSeedColor!=null && !animatedBackdrop
+            val dynamic=sysMonet || customMonet
+            val seed=if(customMonet)customSeedColor!!.toArgb() else NativeMiuixColors.systemSeed(this,dark)
             NativeMiuixColors.make(
-                NativeMiuixColors.systemSeed(this,dark),dark,dynamic,
-                "TonalSpot","SPEC_2025"
+                seed,dark,dynamic,paletteName,specName,amoled,contrast
             ).surfaceContainer.toArgb()
         }
         // Theme-derived contrast only: no screen capture or background sampling.

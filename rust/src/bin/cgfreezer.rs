@@ -19,6 +19,7 @@ use std::cell::RefCell;
 mod attempt_stage;
 #[path = "../guard/cgroup_lease.rs"]
 mod cgroup_lease;
+pub(crate) use cgroup_lease::retirement_has_leases;
 #[path = "../guard/local_core.rs"]
 pub(crate) mod local_core;
 #[path = "../guard/freezer_sessions.rs"]
@@ -86,6 +87,21 @@ fn cgfreezer_write_bytes(bytes: &[u8]) {
 fn diagnostic_to(out: &mut impl Write, args: std::fmt::Arguments<'_>) {
     let _ = out.write_fmt(args);
     let _ = out.write_all(b"\n");
+}
+// The daemon closes stderr. Opt-in timings contain no names, paths or IDs.
+fn guard_profile(args: std::fmt::Arguments<'_>) {
+    #[cfg(target_os = "android")]
+    {
+        #[link(name = "log")]
+        unsafe extern "C" {
+            fn __android_log_write(priority: i32, tag: *const libc::c_char, text: *const libc::c_char) -> i32;
+        }
+        if let Ok(line) = std::ffi::CString::new(args.to_string()) {
+            unsafe { __android_log_write(3, c"SBGuardTiming".as_ptr(), line.as_ptr()); }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    cgfreezer_stderr(args);
 }
 fn cgfreezer_stderr(args: std::fmt::Arguments<'_>) {
     diagnostic_to(&mut io::stderr().lock(), args);
@@ -257,6 +273,9 @@ impl Default for BinderStatus {
 /// Faithful port of open_binder_device(): tries /dev/binder then
 /// /dev/binderfs/binder, returns the fd and which path worked.
 fn open_binder_device() -> (c_int, &'static str) {
+    open_binder_mode(BINDER_O_RDWR)
+}
+fn open_binder_mode(mode: c_int) -> (c_int, &'static str) {
     for (path, name) in [
         ("/dev/binder\0", "/dev/binder"),
         ("/dev/binderfs/binder\0", "/dev/binderfs/binder"),
@@ -264,7 +283,7 @@ fn open_binder_device() -> (c_int, &'static str) {
         let fd = unsafe {
             open(
                 path.as_ptr() as *const std::os::raw::c_char,
-                BINDER_O_RDWR | BINDER_O_CLOEXEC,
+                mode | BINDER_O_CLOEXEC,
                 0,
             )
         };
@@ -377,20 +396,49 @@ type DrainHint = ();
 // Only the open and read-only counter snapshot overlap journaling.
 // Mutating ioctls stay on the identity-checking worker. A failed preopen
 // falls back to the ordinary synchronous open.
+// Never lock the parent cache or use its Binder file after fork. The
+// process-local daemon shares the device, never PID status or admission.
+static WARM_OWNER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BINDER_CACHE: std::sync::Mutex<Option<LeafBinder>> = std::sync::Mutex::new(None);
+static WARM_BACKEND: std::sync::OnceLock<(CgFreezeBackend,String,String)> = std::sync::OnceLock::new();
+
+#[derive(Clone)]
 struct LeafBinder {
-    fd: OwnedFd,
+    fd: std::sync::Arc<OwnedFd>,
     dev: &'static str,
 }
 impl LeafBinder {
     fn open() -> Option<Self> {
+        if WARM_OWNER.load(Ordering::Acquire) == std::process::id() {
+            if let Ok(mut cache) = BINDER_CACHE.lock() {
+                if cache.is_none() {
+                    let (fd, dev) = open_binder_mode(libc::O_RDONLY);
+                    if fd >= 0 {
+                        *cache = Some(Self { fd: std::sync::Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }), dev });
+                    }
+                }
+                if cache.is_some() { return cache.clone(); }
+            }
+        }
         let (fd, dev) = open_binder_device();
         (fd >= 0).then(|| Self {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            fd: std::sync::Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }),
             dev,
         })
     }
+    fn invalidate(&self, err: i32) {
+        if matches!(err, libc::EBADF | libc::ENODEV | libc::EIO | libc::ENXIO)
+            && WARM_OWNER.load(Ordering::Acquire) == std::process::id() {
+            if let Ok(mut slot) = BINDER_CACHE.lock() {
+                if slot.as_ref().is_some_and(|v| std::sync::Arc::ptr_eq(&v.fd,&self.fd)) {
+                    *slot = None;
+                }
+            }
+        }
+    }
     fn status(&self, pid: i32, result: &mut BinderStatus) {
         let after = binder_status_on(self.fd.as_raw_fd(), self.dev, pid);
+        self.invalidate(after.err);
         if after.ok {
             result.sync_recv = after.sync_recv;
             result.async_recv = after.async_recv;
@@ -565,6 +613,7 @@ fn binder_barrier(
     };
     st.supported = rc == 0 || (st.err != ENOTTY && st.err != EINVAL);
     st.ok = rc == 0;
+    binder.invalidate(st.err);
     if leaf && rc == 0 {
         // The successful ioctl is the barrier. The counters are diagnostics
         // and are read after requesting cgroup suspension, before receipt.
@@ -1057,7 +1106,7 @@ fn cgfb_ensure_global(emit_log: bool) -> CgFreezeBackend {
         return cached;
     }
     let start = Instant::now();
-    let (b, reason, v1_mount) = cgfb_detect_global();
+    let (b, reason, v1_mount) = WARM_BACKEND.get().cloned().unwrap_or_else(cgfb_detect_global);
     G_FREEZE_BACKEND.with(|c| *c.borrow_mut() = b);
     G_FREEZE_BACKEND_REASON.with(|c| {
         *c.borrow_mut() = if reason.is_empty() {
@@ -1311,10 +1360,10 @@ fn wait_frozen(freeze_path: &Path, expected: char, timeout_ms: i64) -> (bool, ch
         }
         // POLLHUP or POLLNVAL invalidates this open handle. Never confirm on a replacement path.
         if rc > 0 && fd.revents & (16 | 32) != 0 {
-            break;
+            return (false, '-', start.elapsed().as_millis() as i64);
         }
         if rc < 0 || (rc > 0 && fd.revents & 2 == 0) {
-            break;
+            return (false, '-', start.elapsed().as_millis() as i64);
         }
     }
     (false, last_frozen, start.elapsed().as_millis() as i64)
@@ -1355,6 +1404,9 @@ fn freeze_lease_uncertain(pid: i32, path: &Path, legacy_rc: i32, restore_binder:
     if birth.is_some_and(|birth| {
         cgroup_lease::rollback_attempt(pid, birth, path, restore_binder).unwrap_or(false)
     }) {
+        if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+            guard_profile(format_args!("CGFREEZER_ROLLBACK_PROVEN rc={legacy_rc} undo={restore_binder}"));
+        }
         println!("CGFREEZER_FREEZE_ROLLBACK pid={pid} recoveryStateDeleted=true");
         return legacy_rc;
     }
@@ -1370,6 +1422,9 @@ fn freeze_lease_uncertain(pid: i32, path: &Path, legacy_rc: i32, restore_binder:
         let _ = binder_freeze_set(pid, false, 0);
     }
     let _ = cgroup_lease::begin_release(pid, &path.to_string_lossy());
+    let pending = EXPECTED_FREEZE.with(|s| s.borrow().as_ref().is_some_and(backup_scope::idle_respawn_owner));
+    leaf_sample(format_args!(
+        "CGFREEZER_UNCERTAIN_STAGE pid={pid} stageRc={legacy_rc} idlePending={pending} binderUndo={restore_binder}"));
     println!(
         "CGFREEZER_FREEZE_UNCERTAIN pid={pid} stageRc={legacy_rc} noRetry=true stateRetained=true"
     );
@@ -1394,17 +1449,56 @@ fn leaf_sample(args: std::fmt::Arguments<'_>) {
         }
     });
     if !queued {
-        backup_scope::log_restart_boundary(args);
+        backup_scope::log_restart_boundary(log::Level::Info, args);
     }
 }
 
 // Keep stderr and logd off the path between validation, durable intent,
 // Binder drain and kernel acknowledgement. The caller flushes on every
 // return, including failures. Never defer the recovery journal itself.
+// Package wall times. Calls run serially on a dedicated worker. The
+// shared v2 wait is charged once, never once per outstanding leaf.
+#[derive(Default, Copy, Clone)]
+struct FreezeTimes {
+    scan: Duration,
+    lease: Duration,
+    binder: Duration,
+    write: Duration,
+    wait: Duration,
+    sync: Duration,
+}
+thread_local! {
+    static FREEZE_TIMES: std::cell::Cell<FreezeTimes> = const { std::cell::Cell::new(FreezeTimes {
+        scan: Duration::ZERO, lease: Duration::ZERO, binder: Duration::ZERO,
+        write: Duration::ZERO, wait: Duration::ZERO, sync: Duration::ZERO,
+    }) };
+}
+fn charge(update: impl FnOnce(&mut FreezeTimes)) {
+    FREEZE_TIMES.with(|slot| {
+        let mut times = slot.get();
+        update(&mut times);
+        slot.set(times);
+    });
+}
+fn timed<T>(action: impl FnOnce() -> T, update: impl FnOnce(&mut FreezeTimes, Duration)) -> T {
+    let at = Instant::now();
+    let value = action();
+    let elapsed = at.elapsed();
+    charge(|t| update(t, elapsed));
+    value
+}
+
 fn leaf_stage<T>(pid: i32, stage: &str, action: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let result = action();
     let elapsed = start.elapsed();
+    match stage {
+        "leaf-journal" => charge(|t| t.lease += elapsed),
+        "leaf-binder" => charge(|t| t.binder += elapsed),
+        "leaf-confirm" => charge(|t| t.wait += elapsed),
+        "leaf-member" => charge(|t| t.scan += elapsed),
+        _ => {}
+    }
     if elapsed >= Duration::from_millis(5) {
         leaf_sample(format_args!(
             "CGFREEZER_GUARD_STAGE_SLOW stage={stage} elapsedUs={} pid={pid}",
@@ -1414,10 +1508,14 @@ fn leaf_stage<T>(pid: i32, stage: &str, action: impl FnOnce() -> T) -> T {
     result
 }
 
-fn cmd_freeze_pid_v2(pid: i32, timeout_ms: i64, opening: Option<BinderRead>) -> i32 {
+fn cmd_freeze_pid_v2(pid: i32, timeout_ms: i64, opening: Option<BinderRead>, watch: bool) -> i32 {
+    run_v2_leaf(pid, timeout_ms, opening, watch, None)
+}
+fn run_v2_leaf(pid: i32, timeout_ms: i64, opening: Option<BinderRead>, watch: bool,
+    refresh_until: Option<Instant>) -> i32 {
     let prior = LEAF_SAMPLES.with(|slot| slot.replace(Some(Vec::new())));
     let began = Instant::now();
-    let rc = checked_v2_attempt(pid, timeout_ms, true, opening);
+    let rc = checked_v2_inner(pid, timeout_ms, true, opening, None, watch, None, refresh_until);
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     leaf_sample(format_args!(
         "CGFREEZER_TIMING pid={pid} backend=v2 rc={rc} attemptUs={} endBootUs={}",
@@ -1432,7 +1530,7 @@ fn cmd_freeze_pid_v2(pid: i32, timeout_ms: i64, opening: Option<BinderRead>) -> 
     let slot = std::thread::scope(|scope| {
         let emit = || {
             for sample in &samples {
-                backup_scope::log_restart_boundary(format_args!("{sample}"));
+                backup_scope::log_restart_boundary(log::Level::Info, format_args!("{sample}"));
             }
         };
         let log = (!samples.is_empty())
@@ -1443,7 +1541,7 @@ fn cmd_freeze_pid_v2(pid: i32, timeout_ms: i64, opening: Option<BinderRead>) -> 
                     .ok()
             })
             .flatten();
-        let result = cgroup_lease::finish_slot();
+        let result = timed(cgroup_lease::finish_slot, |t, d| t.lease += d);
         if let Some(thread) = log {
             let _ = thread.join();
         } else {
@@ -1525,6 +1623,8 @@ impl BinderRead {
                     return;
                 };
                 let status = binder_status_on(binder.fd.as_raw_fd(), binder.dev, pid);
+                binder.invalidate(status.err);
+                if status.err == libc::EBADF { return; }
                 let _ = send.send((binder, status, Instant::now()));
             })
             .ok();
@@ -1571,11 +1671,117 @@ fn freeze_report_name(pid: i32, uid: i32) -> String {
         .unwrap_or_default()
 }
 
+#[path = "../guard/package_poll.rs"]
+mod package_poll;
+
 fn checked_v2_attempt(
     pid: i32,
     timeout_ms: i64,
     retry_member: bool,
     opening: Option<BinderRead>,
+    defer: Option<(&mut Vec<package_poll::Pending>, KillTarget, (char,char), Option<Instant>)>,
+) -> i32 {
+    let refresh_until = defer.as_ref().and_then(|(_,t,state,until)| {
+        (t.pid == pid && *state == ('0','0')).then_some(*until).flatten()
+    });
+    checked_v2_inner(pid, timeout_ms, retry_member, opening, defer, false, None, refresh_until)
+}
+
+// A watch already owns this leaf. Keep its original intent armed across
+// transient specialization. This is not lease retirement and never a
+// successful freeze. Only the watch retries, with a new full admission.
+fn watch_rollback_pinned(pid: i32, path: &Path, pinned: &fs::Metadata, undo_binder: bool) -> bool {
+    let Some(target) = EXPECTED_FREEZE.with(|v| v.borrow().clone()) else { return false; };
+    let cleared = || {
+        !freeze_peer_closed()
+            && target.pid == pid
+            && read_proc_start_time(pid) == Some(target.start_time)
+            && parse_status_uid_c(pid) == target.uid
+            && read_cmdline_c(pid, 512).is_some_and(|name| {
+                name == target.process || name == "<pre-initialized>"
+            })
+            && cg_v2_dir_for_pid(pid).as_deref() == path.parent()
+            && fs::metadata(path).is_ok_and(|m| m.dev() == pinned.dev() && m.ino() == pinned.ino())
+            && fs::read_to_string(path).is_ok_and(|v| normalize_freeze(&v) == '0')
+            && fs::read_to_string(path.with_file_name("cgroup.events"))
+                .is_ok_and(|v| parse_events_value(&v, "frozen") == '0')
+            && cgroup_lease::same_intent(&target, path, pinned).unwrap_or(false)
+    };
+    cleared() && (!undo_binder || binder_freeze_set(pid, false, 0).ok) && cleared()
+}
+
+// An idle backup may follow only a positively observed placeholder
+// *before* the first cgroup write. Its exact durable intent must span
+// Binder rollback, a new complete inventory and all admission checks.
+// Post-write retries remain restricted to the original idle respawn
+// owner. Never retire a lease here or retry a failed rollback.
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn retry_specialization(
+    pid: i32, path: &Path, pin: &fs::Metadata, started: Instant, budget: Duration,
+    undo: &mut bool, backup: Option<(i32, Instant)>,
+) -> Option<i32> {
+    let target = EXPECTED_FREEZE.with(|v| v.borrow().clone())?;
+    let owner = || match backup {
+        Some((token, _)) => backup_scope::backup_publication_owner(&target) == Some(token),
+        None => backup_scope::idle_respawn_owner(&target),
+    };
+    let budget = match backup {
+        Some((_, until)) => budget.min(until.saturating_duration_since(started)),
+        None => budget,
+    };
+    if target.pid != pid || !owner()
+        || started.elapsed() >= budget || freeze_peer_closed()
+        || !watch_rollback_pinned(pid, path, pin, false)
+    {
+        return None;
+    }
+    if *undo {
+        if !binder_freeze_set(pid, false, 0).ok { return None; }
+        *undo = false;
+    }
+    if !watch_rollback_pinned(pid, path, pin, false) { return None; }
+    let (now, _rename) = resume_exact_name(&target, started, budget)?;
+    if backup.is_some() {
+        if !target.same_as(&now) || !owner() || cgroup_lease::blocked() || freeze_peer_closed()
+            || !watch_rollback_pinned(pid, path, pin, false)
+        { return None; }
+        let pkg = target.process.split(':').next()?;
+        let scan = scan_package_rows(pkg, target.uid / 100000, false, Some(target.uid), true, true);
+        if scan.rc != 0 || scan.count as usize != scan.identities.len()
+            || !scan.identities.get(&pid).is_some_and(|found| target.same_as(found))
+            || !scan.identities.values().all(|t| t.uid == target.uid)
+        { return None; }
+    }
+    if !owner() || !freeze_identity_valid(pid)
+        || !watch_rollback_pinned(pid, path, pin, false)
+    {
+        return None;
+    }
+    let left = budget.saturating_sub(started.elapsed()).as_millis() as i64;
+    if left <= 0 { return None; }
+    let rc = checked_v2_inner(pid, left, false, None, None, false, Some((path, pin)), None);
+    if backup.is_some() && std::env::var_os("SB_GUARD_PROFILE").is_some() {
+        guard_profile(format_args!("CGFREEZER_BACKUP_PRE_WRITE_RETRY rc={rc}"));
+    }
+    backup_scope::log_restart_boundary(log::Level::Info, format_args!(
+        "CGFREEZER_SPECIALIZATION_RETRY pid={pid} rc={rc}"));
+    // Propagate fatal recovery unchanged. Only zero is a freeze receipt.
+    match rc {
+        74 => Some(74),
+        0 => Some(0),
+        _ => None,
+    }
+}
+
+fn checked_v2_inner(
+    pid: i32,
+    timeout_ms: i64,
+    retry_member: bool,
+    opening: Option<BinderRead>,
+    defer: Option<(&mut Vec<package_poll::Pending>, KillTarget, (char,char), Option<Instant>)>,
+    watch: bool,
+    resume_pin: Option<(&Path, &fs::Metadata)>,
+    refresh_until: Option<Instant>,
 ) -> i32 {
     // The caller validated this exact process. Read counters concurrently
     // with cgroup discovery, membership checks and durable preparation.
@@ -1656,14 +1862,15 @@ fn checked_v2_attempt(
                 && st.elapsed() < budget
             {
                 changes += 1;
-                backup_scope::log_restart_boundary(format_args!(
+                backup_scope::log_restart_boundary(log::Level::Info, format_args!(
                     "CGFREEZER_MEMBER_LEFT pid={pid} member={member} elapsedUs={}",
                     st.elapsed().as_micros()
                 ));
                 continue;
             }
-            println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} reason=shared_or_unverified_cgroup check={check} member={member} state={} members={}",
-                if member > 0 { proc_state_char_rs(member) } else { '?' }, members.split_whitespace().count());
+            println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} reason=shared_or_unverified_cgroup check={check} member={member} state={} members={}{}",
+                if member > 0 { proc_state_char_rs(member) } else { '?' }, members.split_whitespace().count(),
+                initial_refusal(retry_member, watch, resume_pin.is_some()));
             return 4;
         }
         break;
@@ -1696,6 +1903,7 @@ fn checked_v2_attempt(
         && (backup_scope::inherited(uid, &path) || parent_uid_is_frozen(&path))
     {
         if !freeze_identity_valid(pid) {
+            println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} reason=inherited_identity_changed");
             return 4;
         }
         println!("CGFREEZER_FREEZE_DONE ok=true pid={} uid={} path={} cmdline={} beforeFreeze=0 beforeFrozen=1 frozen=1 mutation=false inheritedManaged=true binderAttempted=false elapsedMs={}",
@@ -1709,6 +1917,7 @@ fn checked_v2_attempt(
         return 4;
     };
     let Ok(original) = control.metadata() else {
+        println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} reason=control_metadata_failed");
         return 4;
     };
     let same_group = || {
@@ -1720,9 +1929,83 @@ fn checked_v2_attempt(
         println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} uid={uid} reason=ancestor_frozen mutation=false");
         return 4;
     }
+    if let Some((prior, pinned)) = resume_pin {
+        if path != prior || pinned.dev() != original.dev() || pinned.ino() != original.ino()
+            || before_freeze != '0' || before_frozen != '0'
+            || !watch_rollback_pinned(pid, &path, pinned, false)
+        {
+            println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} reason=resume_pin_mismatch");
+            return 4;
+        }
+    }
     let already_frozen = before_freeze == '1';
-    if !freeze_identity_valid(pid) {
-        println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} uid={uid} reason=identity_mismatch mutation=false");
+    // A task-stack scan may see the final name and then the Android
+    // specialization placeholder before the first journal write. Observe the
+    // bytes from the failing check itself. No arbitrary identity failure may
+    // wait for a different process or use the old snapshot as admission.
+    let mut placeholder = false;
+    let verified = timed(
+        || check_identity_observed(pid, |name| placeholder = name == "<pre-initialized>"),
+        |t, d| t.scan += d,
+    );
+    if !verified {
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        if placeholder && retry_member && !watch && resume_pin.is_none()
+            && before_freeze == '0' && before_frozen == '0' && !cgroup_lease::blocked()
+        {
+            if let Some((_, child, ('0', '0'), Some(until))) = defer.as_ref() {
+                let limit = budget.min(until.saturating_duration_since(st));
+                let owner = backup_scope::scanned_member_owner(child);
+                if owner.is_some() && child.pid == pid && child.uid == uid && same_group() {
+                    if let Some((now, _rename)) = resume_exact_name(child, st, limit) {
+                        if child.same_as(&now) && backup_scope::scanned_member_owner(child) == owner
+                            && cg_v2_dir_for_pid(pid).as_deref() == Some(group) && same_group()
+                            && freeze_identity_valid(pid) && !freeze_peer_closed() && !cgroup_lease::blocked()
+                        {
+                            let left = limit.saturating_sub(st.elapsed()).as_millis() as i64;
+                            if left > 0 {
+                                drop(opening);
+                                let rc = checked_v2_inner(pid, left, false, None, defer, false, None, None);
+                                backup_scope::log_restart_boundary(log::Level::Info, format_args!(
+                                    "CGFREEZER_RENAME_RESUMED stage=parallel_pre_journal pid={pid} rc={rc}"));
+                                return rc;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        if placeholder && retry_member && !watch && resume_pin.is_none() && defer.is_none()
+            && before_freeze == '0' && before_frozen == '0' && !cgroup_lease::blocked()
+        {
+            let target = EXPECTED_FREEZE.with(|slot| slot.borrow().clone());
+            if let Some((t, owner)) = target.filter(|t| t.pid == pid && t.uid == uid)
+                .and_then(|t| backup_scope::scanned_member_owner(&t).map(|owner| (t, owner)))
+            {
+                if let Some((_fresh, _rename)) = resume_exact_name(&t, st, budget) {
+                    // Re-enter from the start, including cgroup membership,
+                    // controller and Binder checks. No lease or ioctl has
+                    // been issued. Do not reuse pre-rename Binder counters.
+                    drop(opening);
+                    if !freeze_peer_closed() && !cgroup_lease::blocked()
+                        && backup_scope::scanned_member_owner(&t) == Some(owner)
+                        && cg_v2_dir_for_pid(pid).as_deref() == Some(group)
+                        && same_group() && freeze_identity_valid(pid)
+                    {
+                        let left = budget.saturating_sub(st.elapsed()).as_millis() as i64;
+                        if left > 0 {
+                            let rc = checked_v2_inner(pid, left, false, None, None, false, None, None);
+                            backup_scope::log_restart_boundary(log::Level::Info, format_args!(
+                                "CGFREEZER_RENAME_RESUMED stage=pre_journal pid={pid} rc={rc}"));
+                            return rc;
+                        }
+                    }
+                }
+            }
+        }
+        println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} uid={uid} reason=identity_mismatch mutation=false firstAttempt={} specialization={placeholder}",
+            retry_member && !watch && resume_pin.is_none());
         return 4;
     }
     let mut device = None;
@@ -1739,7 +2022,8 @@ fn checked_v2_attempt(
         }
         if matches!(journal, Ok(false)) {
             println!(
-                "CGFREEZER_FREEZE_DONE ok=false pid={pid} reason=identity_changed_before_journal"
+                "CGFREEZER_FREEZE_DONE ok=false pid={pid} reason=identity_changed_before_journal{}",
+                initial_refusal(retry_member, watch, resume_pin.is_some())
             );
             return 4;
         }
@@ -1751,16 +2035,64 @@ fn checked_v2_attempt(
             return 74;
         }
     }
-    // Android can publish the main argv twice around specialization.
+    // Android can publish the process argv twice around specialization.
     // If a durable intent spans the transient name, observe the original
     // task directly instead of removing and recreating its journal.
-    let mut ready =
-        already_frozen || leaf_stage(pid, "leaf-identity", || freeze_identity_valid(pid));
+    let mut before_binder_placeholder = false;
+    let mut ready = already_frozen || leaf_stage(pid, "leaf-identity", || timed(
+        || check_identity_observed(pid, |name| before_binder_placeholder = name == "<pre-initialized>"),
+        |t, d| t.scan += d,
+    ));
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     let mut _rename_guard = None;
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    if before_binder_placeholder && !ready && retry_member && !watch && resume_pin.is_none()
+        && before_freeze == '0' && before_frozen == '0' && !freeze_peer_closed()
+    {
+        if let Some((_, child, ('0', '0'), Some(until))) = defer.as_ref() {
+            let limit = budget.min(until.saturating_duration_since(st));
+            let owner = backup_scope::scanned_member_owner(child);
+            let backup = backup_scope::backup_publication_owner(child);
+            let same_owner = || backup_scope::scanned_member_owner(child) == owner
+                && backup_scope::backup_publication_owner(child) == backup;
+            let pinned = || child.pid == pid && child.uid == uid && st.elapsed() < limit
+                && !cgroup_lease::blocked() && same_group()
+                && cgfb_select_for_pid(pid, false) == CgFreezeBackend::V2
+                && watch_rollback_pinned(pid, &path, &original, false);
+            if (owner.is_some() || backup.is_some()) && pinned() {
+                if let Some((now, rename)) = resume_exact_name(child, st, limit) {
+                    _rename_guard = rename;
+                    ready = child.same_as(&now) && freeze_identity_valid(pid)
+                        && (backup.is_none() || {
+                            let pkg = child.process.split(':').next().unwrap_or("");
+                            let scan = scan_package_rows(pkg, uid / 100000, false, Some(uid), true, true);
+                            scan.rc == 0 && scan.count as usize == scan.identities.len()
+                                && scan.identities.get(&pid).is_some_and(|t| child.same_as(t))
+                        })
+                        && fs::read_to_string(group.join("cgroup.procs"))
+                            .is_ok_and(|s| s.trim() == pid.to_string())
+                        && fs::read_dir(group).is_ok_and(|mut rd| {
+                            rd.all(|e| e.and_then(|e| e.file_type()).is_ok_and(|t| !t.is_dir()))
+                        })
+                        && pinned() && same_owner()
+                        && freeze_identity_valid(pid) && st.elapsed() < limit && !freeze_peer_closed();
+                    if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+                        guard_profile(format_args!(
+                            "CGFREEZER_PARALLEL_PUBLICATION backup={} ready={ready}", backup.is_some()));
+                    }
+                    if ready {
+                        // Force the regular barrier to take fresh Binder counters.
+                        device = None;
+                        sampled_before = true;
+                        backup_scope::log_restart_boundary(log::Level::Info, format_args!(
+                            "CGFREEZER_RENAME_RESUMED stage=parallel_child pid={pid}"));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     if !ready
-        && !sampled_before
         && !freeze_peer_closed()
         && before_freeze == '0'
         && before_frozen == '0'
@@ -1769,8 +2101,10 @@ fn checked_v2_attempt(
         if let Some(target) = target.filter(|t| {
             t.pid == pid
                 && t.uid == uid
-                && !t.process.contains(':')
-                && backup_scope::sole_idle_pid_owner(t)
+                && ((!sampled_before && backup_scope::can_follow_rename(t))
+                    || (!watch && resume_pin.is_none() && retry_member
+                        && freezer_sessions::start::initial_main(t)
+                        && cgroup_lease::same_intent(t, &path, &original).unwrap_or(false)))
                 && read_proc_start_time(pid) == Some(t.start_time)
                 && parse_status_uid_c(pid) == uid
                 && same_group()
@@ -1781,7 +2115,8 @@ fn checked_v2_attempt(
             if let Some(mut watch) = task_rename_events::LeaderRename::arm(pid) {
                 let peer = FREEZE_PEER.with(|fd| fd.get());
                 let changed = freeze_identity_valid(pid)
-                    || watch.changed(pid, peer, budget.saturating_sub(st.elapsed()));
+                    || (watch.changed(pid, peer, budget.saturating_sub(st.elapsed()))
+                        && published_after_rename(&target, st, budget));
                 _rename_guard = Some(watch);
                 ready = changed
                     && st.elapsed() < budget
@@ -1803,8 +2138,11 @@ fn checked_v2_attempt(
                     && !freeze_peer_closed();
                 if ready {
                     leaf_sample(format_args!("CGFREEZER_RENAME_RESUMED pid={pid}"));
+                    if freezer_sessions::start::initial_main(&target) {
+                        println!("CGFREEZER_RESTORE_RENAME verified=true");
+                    }
                 } else {
-                    backup_scope::log_restart_boundary(format_args!(
+                    backup_scope::log_restart_boundary(log::Level::Warn, format_args!(
                         "CGFREEZER_RENAME_RECHECK_FAILED pid={pid} event={changed} identity={} sameControl={}",
                         freeze_identity_valid(pid), same_group()));
                 }
@@ -1812,12 +2150,46 @@ fn checked_v2_attempt(
         }
     }
     if !already_frozen && (!ready || matches!(proc_state_char_rs(pid), 'Z' | 'X' | 'x')) {
+        // No Binder ioctl or cgroup write yet. Only an authenticated first
+        // attempt with its own journal can ask for a fresh UID inventory.
+        if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+            guard_profile(format_args!(
+                "CGFREEZER_BEFORE_BINDER_REJECT ready={ready} retry={retry_member} watch={watch} deferred={} placeholder={before_binder_placeholder} state={} sameControl={}",
+                defer.is_some(), proc_state_char_rs(pid), same_group()));
+        }
+        let intent = !ready && retry_member && !watch && resume_pin.is_none()
+            && before_freeze == '0' && before_frozen == '0' && !freeze_peer_closed()
+            && EXPECTED_FREEZE.with(|slot| slot.borrow().as_ref().is_some_and(|t|
+                t.pid == pid && t.uid == uid && same_group()
+                && read_proc_start_time(pid) == Some(t.start_time)
+                && parse_status_uid_c(pid) == uid
+                && cg_v2_dir_for_pid(pid).as_deref() == Some(group)
+                && cgroup_lease::same_intent(t, &path, &original).unwrap_or(false)));
         if cgroup_lease::released(pid, &path.to_string_lossy()).is_err() {
             return freeze_lease_uncertain(pid, &path, 4, false);
         }
-        println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} reason=identity_changed_before_binder");
+        let proof = if intent && same_group() && !freeze_peer_closed() && !cgroup_lease::blocked()
+            && read_file_c(&path.to_string_lossy(), 64).as_deref() == Some("0")
+            && fs::read_to_string(&events_path).is_ok_and(|v| parse_events_value(&v, "frozen") == '0')
+        { " mutation=false firstAttempt=true intentReleased=true" } else { "" };
+        println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} reason=identity_changed_before_binder{proof}");
         return 4;
     }
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    let backup_before_binder = refresh_until.filter(|until|
+        retry_member && !watch && resume_pin.is_none() && !already_frozen
+        && before_freeze == '0' && before_frozen == '0' && *until > Instant::now()
+        && cgroup_lease::enabled() && !cgroup_lease::blocked()
+    ).and_then(|until| EXPECTED_FREEZE.with(|slot| {
+        let slot = slot.borrow();
+        let t = slot.as_ref().filter(|t| t.pid == pid && t.uid == uid)?;
+        let owner = backup_scope::backup_publication_owner(t)?;
+        (path.ends_with(format!("uid_{uid}/pid_{pid}/cgroup.freeze"))
+            && cgroup_lease::same_intent(t, &path, &original).unwrap_or(false))
+            .then_some((owner, until))
+    }));
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    let _ = refresh_until;
     let mut drain_hint = None;
     let binder_attempted = !already_frozen;
     let mut binder_freeze = if !already_frozen {
@@ -1868,17 +2240,54 @@ fn checked_v2_attempt(
         };
     }
 
-    if !same_group() || !freeze_identity_valid(pid) {
+    let group_stable = same_group();
+    let mut pre_write_placeholder = false;
+    if !group_stable || !timed(
+        || check_identity_observed(pid, |name| pre_write_placeholder = name == "<pre-initialized>"),
+        |t, d| t.scan += d,
+    ) {
+        if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+            guard_profile(format_args!(
+                "CGFREEZER_PRE_WRITE_REJECT stable={group_stable} placeholder={pre_write_placeholder} undo={binder_should_restore} watch={watch} frozen={already_frozen} state={}",
+                proc_state_char_rs(pid)));
+        }
+        backup_scope::log_restart_boundary(log::Level::Warn, format_args!(
+            "CGFREEZER_PRE_WRITE_CHANGED pid={pid} groupStable={group_stable} binderUndo={binder_should_restore}"));
+        if watch && !already_frozen && same_group()
+            && watch_rollback_pinned(pid, &path, &original, binder_should_restore)
+        {
+            return 4;
+        }
         if binder_should_restore && !cgroup_lease::enabled() {
             let _ = binder_freeze_set(pid, false, 0);
         }
-        return if !already_frozen {
-            freeze_lease_uncertain(pid, &path, 4, binder_should_restore)
+        let mut undo = binder_should_restore;
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        if retry_member && !watch && !already_frozen && before_freeze == '0'
+            && before_frozen == '0' && same_group()
+        {
+            let owner = backup_before_binder.filter(|_|
+                pre_write_placeholder && group_stable && binder_should_restore);
+            if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+                guard_profile(format_args!("CGFREEZER_PRE_WRITE_OWNER observer={} exact={}",
+                    refresh_until.is_some(), owner.is_some()));
+            }
+            if let Some(rc) = retry_specialization(pid, &path, &original, st, budget, &mut undo, owner) {
+                return rc;
+            }
+        }
+        let rc = if !already_frozen {
+            freeze_lease_uncertain(pid, &path, 4, undo)
         } else {
             4
         };
+        let failure = if !group_stable { "control_changed_before_write" }
+            else if pre_write_placeholder { "specialization_before_write" }
+            else { "identity_changed_before_write" };
+        println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} reason={failure}");
+        return rc;
     }
-    let write_result = control.write_all(b"1");
+    let write_result = timed(|| control.write_all(b"1"), |t, d| t.write += d);
     if let Some(binder) = device.as_ref() {
         binder.status(pid, &mut binder_freeze);
     }
@@ -1900,121 +2309,177 @@ fn checked_v2_attempt(
         };
     }
 
-    let rb = normalize_freeze(&read_file_c(&path.to_string_lossy(), 64).unwrap_or_default());
-    let (event_ok, last_frozen, wait_elapsed) =
-        leaf_stage(pid, "leaf-confirm", || wait_frozen(&path, '1', timeout_ms));
-    // Zygote can replace argv between the final preflight and the
-    // freezer write. A frozen runtime cannot finish specialization.
-    // As on v1, reject the receipt and undo only our new request.
-    let mut extra_member = None;
-    let inode_ok = event_ok && same_group();
-    let identity_ok = inode_ok && freeze_identity_valid(pid);
-    let path_ok = identity_ok && cg_v2_dir_for_pid(pid).as_deref() == Some(group);
-    let confirmed = path_ok
-        && fs::read_to_string(group.join("cgroup.procs")).is_ok_and(|s| {
-            let mut present = false;
-            for item in s.split_whitespace() {
-                let Ok(member) = item.parse::<i32>() else {
-                    return false;
-                };
-                if member == pid {
-                    present = true;
-                } else if parse_status_uid_c(member) != uid || !freeze_member_valid(member) {
-                    extra_member = Some(member);
-                    return false;
+    // The single-PID path keeps its original wait, without a heap allocation.
+    let immediate = defer.is_none().then(|| {
+        leaf_stage(pid, "leaf-confirm", || wait_frozen(&path, '1', timeout_ms))
+    });
+    let queued = defer.map(|(list, identity, before, _)| {
+        (list, identity, before, path.clone(), File::open(&events_path).ok(), Instant::now())
+    });
+    let complete = move |(event_ok, last_frozen, wait_elapsed): package_poll::Verdict| {
+        let _drain = drain_hint;
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        let _rename = _rename_guard;
+        let group = path.parent().expect("validated control");
+        let same_group = || fs::metadata(&path)
+            .is_ok_and(|m| m.ino() == original.ino() && m.dev() == original.dev());
+        let before_fields = || if sampled_before { binder_fields("before", &binder_before) }
+            else { " beforebinderSampled=false".to_owned() };
+        let rb = normalize_freeze(&read_file_c(&path.to_string_lossy(), 64).unwrap_or_default());
+        // Zygote can replace argv between the final preflight and the
+        // freezer write. A frozen runtime cannot finish specialization.
+        // As on v1, reject the receipt and undo only our new request.
+        let mut extra_member = None;
+        let uninterruptible = !event_ok && last_frozen == '0'
+            && (wait_elapsed >= timeout_ms || st.elapsed() >= budget)
+            && proc_state_char_rs(pid) == 'D';
+        let inode_ok = event_ok && same_group();
+        let identity_ok = inode_ok && freeze_identity_valid(pid);
+        let path_ok = identity_ok && cg_v2_dir_for_pid(pid).as_deref() == Some(group);
+        let confirmed = path_ok
+            && fs::read_to_string(group.join("cgroup.procs")).is_ok_and(|s| {
+                let mut present = false;
+                for item in s.split_whitespace() {
+                    let Ok(member) = item.parse::<i32>() else {
+                        return false;
+                    };
+                    if member == pid {
+                        present = true;
+                    } else if parse_status_uid_c(member) != uid || !freeze_member_valid(member) {
+                        extra_member = Some(member);
+                        return false;
+                    }
                 }
-            }
-            present
-        });
-    if event_ok && !confirmed {
-        backup_scope::log_restart_boundary(format_args!(
-            "CGFREEZER_V2_POST_FREEZE_IDENTITY_CHANGED pid={pid} uid={uid} member={extra_member:?} inodeOk={inode_ok} identityOk={identity_ok} pathOk={path_ok} state={}", proc_state_char_rs(pid)));
-    }
-    let ok = rb == '1' && confirmed && !freeze_peer_closed();
-    let mut needs_binder_undo = binder_should_restore;
-    if !ok && before_freeze == '0' {
-        // A fork can add a helper after preflight. Do not release the
-        // verified leader into userspace while Binder is still blocked.
-        // Only undo our own successful barrier for this exact identity
-        // on the original pinned group. Keep recovery armed on failure.
-        if needs_binder_undo
-            && extra_member.is_some()
-            && path_ok
-            && rb == '1'
-            && same_group()
-            && freeze_identity_valid(pid)
-            && cg_v2_dir_for_pid(pid).as_deref() == Some(group)
-        {
-            let undo = binder_barrier(pid, false, 0, &mut None, None, &mut device);
-            needs_binder_undo = !undo.ok;
-            backup_scope::log_restart_boundary(format_args!(
-                "CGFREEZER_MEMBER_ROLLBACK pid={pid} binderBeforeThaw={} errno={}",
-                undo.ok, undo.err
-            ));
+                present
+            });
+        if event_ok && !confirmed {
+            backup_scope::log_restart_boundary(log::Level::Warn, format_args!(
+                "CGFREEZER_V2_POST_FREEZE_IDENTITY_CHANGED pid={pid} uid={uid} member={extra_member:?} inodeOk={inode_ok} identityOk={identity_ok} pathOk={path_ok} state={}", proc_state_char_rs(pid)));
         }
-        // A failed barrier must not leave a newly frozen group behind.
-        if same_group()
-            && std::os::unix::fs::FileExt::write_at(&control, b"0", 0).is_ok_and(|n| n == 1)
-        {
-            let thawed = wait_frozen(&path, '0', timeout_ms).0;
-            // A helper can fork after membership validation but before the
-            // freeze. It cannot leave while suspended. Reconcile only after
-            // undoing both barriers and confirming that exact member left.
-            if let Some(member) = extra_member.filter(|&m| m > 0 && m != pid) {
-                if retry_member
-                    && thawed
-                    && before_frozen == '0'
-                    && same_group()
-                    && freeze_identity_valid(pid)
-                    && !freeze_peer_closed()
-                    && (!needs_binder_undo || {
-                        needs_binder_undo = !binder_freeze_set(pid, false, 0).ok;
-                        !needs_binder_undo
-                    })
-                    && member_departure(group, member, uid, budget.saturating_sub(st.elapsed()))
-                    && same_group()
-                    && freeze_identity_valid(pid)
-                    && !freeze_peer_closed()
-                    && cg_v2_dir_for_pid(pid).as_deref() == Some(group)
-                    && read_file_c(&path.to_string_lossy(), 64).as_deref() == Some("0")
-                    && fs::read_to_string(&events_path)
-                        .is_ok_and(|v| parse_events_value(&v, "frozen") == '0')
+        let ok = rb == '1' && confirmed && !freeze_peer_closed();
+        let check = if !event_ok { "event" } else if !inode_ok { "inode" }
+            else if !identity_ok { "identity" } else if !path_ok { "path" }
+            else if !confirmed { "membership" } else if rb != '1' { "readback" }
+            else if !ok { "peer" } else { "ok" };
+        let mut needs_binder_undo = binder_should_restore;
+        if !ok && before_freeze == '0' {
+            // A fork can add a helper after preflight. Do not release the
+            // verified leader into userspace while Binder is still blocked.
+            // Only undo our own successful barrier for this exact identity
+            // on the original pinned group. Keep recovery armed on failure.
+            if needs_binder_undo
+                && extra_member.is_some()
+                && path_ok
+                && rb == '1'
+                && same_group()
+                && freeze_identity_valid(pid)
+                && cg_v2_dir_for_pid(pid).as_deref() == Some(group)
+            {
+                let undo = binder_barrier(pid, false, 0, &mut None, None, &mut device);
+                needs_binder_undo = !undo.ok;
+                backup_scope::log_restart_boundary(log::Level::Warn, format_args!(
+                    "CGFREEZER_MEMBER_ROLLBACK pid={pid} binderBeforeThaw={} errno={}",
+                    undo.ok, undo.err
+                ));
+            }
+            // A failed barrier must not leave a newly frozen group behind.
+            if same_group()
+                && std::os::unix::fs::FileExt::write_at(&control, b"0", 0).is_ok_and(|n| n == 1)
+            {
+                let thawed = wait_frozen(&path, '0', timeout_ms).0;
+                if watch && thawed && extra_member.is_none()
+                    && watch_rollback_pinned(pid, &path, &original, needs_binder_undo)
                 {
-                    let left = budget.saturating_sub(st.elapsed()).as_millis() as i64;
-                    if left > 0 {
-                        backup_scope::log_restart_boundary(format_args!(
-                            "CGFREEZER_MEMBER_LEFT pid={pid} member={member} afterRollback=true"
-                        ));
-                        // Keep the durable intent through the retry. If it
-                        // cannot be completed, use normal lease recovery.
-                        let rc = checked_v2_attempt(pid, left, false, None);
-                        return if rc == 0 || rc == 74 || !cgroup_lease::enabled() {
-                            rc
-                        } else {
-                            freeze_lease_uncertain(pid, &path, rc, false)
-                        };
+                    return 4;
+                }
+                #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+                if retry_member && !watch && thawed && inode_ok && !identity_ok
+                    && rb == '1' && before_frozen == '0' && extra_member.is_none()
+                {
+                    if let Some(rc) = retry_specialization(
+                        pid, &path, &original, st, budget, &mut needs_binder_undo, None,
+                    ) {
+                        return rc;
+                    }
+                }
+                // A helper can fork after membership validation but before the
+                // freeze. It cannot leave while suspended. Reconcile only after
+                // undoing both barriers and confirming that exact member left.
+                if let Some(member) = extra_member.filter(|&m| m > 0 && m != pid) {
+                    if retry_member
+                        && thawed
+                        && before_frozen == '0'
+                        && same_group()
+                        && freeze_identity_valid(pid)
+                        && !freeze_peer_closed()
+                        && (!needs_binder_undo || {
+                            needs_binder_undo = !binder_freeze_set(pid, false, 0).ok;
+                            !needs_binder_undo
+                        })
+                        && member_departure(group, member, uid, budget.saturating_sub(st.elapsed()))
+                        && same_group()
+                        && freeze_identity_valid(pid)
+                        && !freeze_peer_closed()
+                        && cg_v2_dir_for_pid(pid).as_deref() == Some(group)
+                        && read_file_c(&path.to_string_lossy(), 64).as_deref() == Some("0")
+                        && fs::read_to_string(&events_path)
+                            .is_ok_and(|v| parse_events_value(&v, "frozen") == '0')
+                    {
+                        let left = budget.saturating_sub(st.elapsed()).as_millis() as i64;
+                        if left > 0 {
+                            backup_scope::log_restart_boundary(log::Level::Info, format_args!(
+                                "CGFREEZER_MEMBER_LEFT pid={pid} member={member} afterRollback=true"
+                            ));
+                            // Keep the durable intent through the retry. If it
+                            // cannot be completed, use normal lease recovery.
+                            let rc = checked_v2_attempt(pid, left, false, None, None);
+                            return if rc == 0 || rc == 74 || !cgroup_lease::enabled() {
+                                rc
+                            } else {
+                                freeze_lease_uncertain(pid, &path, rc, false)
+                            };
+                        }
                     }
                 }
             }
         }
-    }
-    if !ok && needs_binder_undo && !cgroup_lease::enabled() {
-        let _ = binder_freeze_set(pid, false, 0);
-    }
-    println!(
-        "CGFREEZER_FREEZE_DONE ok={} pid={} uid={} path={} cmdline={} beforeFreeze={} beforeFrozen={} readback={} eventOk={} frozen={} waitMs={} reason={} binderAttempted={} binderSkipped={}{}{} binderBarrierOk={} elapsedMs={}",
-        ok, pid, uid, shell_sanitize(&path.to_string_lossy()), shell_sanitize(&cmd), before_freeze, before_frozen, rb, event_ok, last_frozen, wait_elapsed,
-        if ok { "ok" } else { "verify_failed" }, binder_attempted, if already_frozen { "already_frozen" } else { "false" },
-        before_fields(), binder_fields("freeze", &binder_freeze), binder_barrier_ok, monotonic_ms(&st)
-    );
-    if ok {
+        if !ok && needs_binder_undo && !cgroup_lease::enabled() {
+            let _ = binder_freeze_set(pid, false, 0);
+        }
+        println!(
+            "CGFREEZER_FREEZE_DONE ok={} pid={} uid={} path={} cmdline={} beforeFreeze={} beforeFrozen={} readback={} eventOk={} frozen={} waitMs={} reason={} binderAttempted={} binderSkipped={}{}{} binderBarrierOk={} elapsedMs={} check={check}",
+            ok, pid, uid, shell_sanitize(&path.to_string_lossy()), shell_sanitize(&cmd), before_freeze, before_frozen, rb, event_ok, last_frozen, wait_elapsed,
+            if ok { "ok" } else if uninterruptible { "uninterruptible_io" } else { "verify_failed" }, binder_attempted, if already_frozen { "already_frozen" } else { "false" },
+            before_fields(), binder_fields("freeze", &binder_freeze), binder_barrier_ok, monotonic_ms(&st)
+        );
+        if ok {
+            0
+        } else {
+            if !already_frozen {
+                freeze_lease_uncertain(pid, &path, 6, needs_binder_undo)
+            } else {
+                6
+            }
+        }
+    };
+    if let Some((list, identity, before, path, events, issued)) = queued {
+        let warning = cgroup_lease::defer_warning();
+        list.push(package_poll::Pending {
+            identity, before, path, events, issued,
+            complete: Box::new(move |verdict| {
+                let rc = complete(verdict);
+                let slot = timed(cgroup_lease::finish_slot, |t, d| t.lease += d);
+                let warned = warning(rc);
+                if slot.is_err() || warned.is_err() {
+                    cgroup_lease::block("batch_leaf_publish_failed");
+                    return 74;
+                }
+                rc
+            }),
+        });
         0
     } else {
-        if !already_frozen {
-            freeze_lease_uncertain(pid, &path, 6, needs_binder_undo)
-        } else {
-            6
-        }
+        complete(immediate.expect("single leaf confirmation"))
     }
 }
 
@@ -2186,10 +2651,24 @@ fn valid_v1_origin(rel: &str, state: &str, value: char) -> bool {
             && matches!(fs::symlink_metadata(state), Err(e) if e.kind() == io::ErrorKind::NotFound))
 }
 
+// No task has moved. Only a confirmed empty-leaf rollback can use
+// the original non-freezable root as a publication retry hint. An
+// unknown child, a frozen origin or an unreadable control never qualifies.
+fn v1_publication_origin(rel: &str, state: &str, before: char) -> bool {
+    before == '0' || (before == '-' && valid_v1_origin(rel, state, before))
+}
+
 #[test]
 fn v1_root_without_state_is_not_an_unknown_child() {
     let absent = "/proc/self/nonexistent-freezer-control";
     assert!(valid_v1_origin("/", absent, '-'));
+    assert!(v1_publication_origin("/", absent, '-'));
+    assert!(v1_publication_origin("/child", absent, '0'));
+    assert!(!v1_publication_origin("/child", absent, '-'));
+    assert!(!v1_publication_origin("/", "/proc/self/status", '-'));
+    for state in ['1', 'P', '?'] {
+        assert!(!v1_publication_origin("/", absent, state));
+    }
     assert!(!valid_v1_origin("/child", absent, '-'));
     assert!(!valid_v1_origin("/", "/proc/self/status", '-'));
     assert!(!valid_v1_origin("/", absent, 'P'));
@@ -2210,11 +2689,82 @@ fn normalize_v1_state(v: &str) -> char {
     }
 }
 
+// Readiness is a one-shot prompt to revalidate. Never drain a shared
+// watcher here, and never spin on a level-triggered hangup. ppoll keeps
+// sub-millisecond retry windows intact, including across signals.
+fn hint_before(fd: &mut Option<i32>, until: Instant) -> bool {
+    while let Some(raw) = *fd {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return false; }
+        let timeout = libc::timespec {
+            tv_sec: left.as_secs() as _,
+            tv_nsec: left.subsec_nanos() as _,
+        };
+        let mut event = libc::pollfd { fd: raw, events: libc::POLLIN, revents: 0 };
+        let rc = unsafe { libc::ppoll(&mut event, 1, &timeout, std::ptr::null()) };
+        if rc == 0 { return false; }
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        *fd = None;
+        if rc > 0 && event.revents & (libc::POLLIN | libc::POLLHUP) != 0
+            && event.revents & (libc::POLLERR | libc::POLLNVAL) == 0
+        {
+            return true;
+        }
+    }
+    std::thread::sleep(until.saturating_duration_since(Instant::now()));
+    false
+}
+
+// Used only after a failed attachment or a joined local worker. A perf
+// HUP can precede the last live thread or the final cgroup detach.
+fn recheck_exit(
+    pid: i32, pauses: &[Duration], mut verified: impl FnMut() -> bool,
+) -> bool {
+    let limit = Instant::now() + pauses.iter().sum::<Duration>();
+    if verified() { return true; }
+    let exit = speedbackup_native_rs::ExitEvent::open(pid);
+    let mut fd = exit.as_ref().map(AsRawFd::as_raw_fd);
+    if verified() { return true; } // close the registration gap
+    for pause in pauses {
+        let until = (Instant::now() + *pause).min(limit);
+        if hint_before(&mut fd, until) {
+            if verified() { return true; }
+            // Keep the original timer check if the hint arrived too soon.
+            hint_before(&mut fd, until);
+        }
+        if verified() { return true; }
+        if Instant::now() >= limit { break; }
+    }
+    false
+}
+
+#[test]
+fn exit_hint_is_one_shot_and_never_consumes_the_watch() {
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    let mut fd = Some(reader.as_raw_fd());
+    writer.write_all(b"x").unwrap();
+    assert!(!hint_before(&mut fd, Instant::now()));
+    assert!(hint_before(&mut fd, Instant::now() + Duration::from_secs(1)));
+    assert!(fd.is_none());
+    let mut sample = [0];
+    reader.read_exact(&mut sample).unwrap();
+    assert_eq!(sample, *b"x");
+    drop(writer);
+    let mut hup = Some(reader.as_raw_fd());
+    assert!(hint_before(&mut hup, Instant::now() + Duration::from_secs(1)));
+    assert!(hup.is_none());
+}
+
 /// The v1 state is computed on read. Arm schedule-out hints only
 /// when immediate readback has not already observed convergence.
 fn wait_v1_state(state_path: &str, expected: char, timeout_ms: i64) -> (bool, char, i64) {
     let start = Instant::now();
-    let deadline_ms = timeout_ms.max(1);
+    let deadline = start + Duration::from_millis(timeout_ms.max(1) as u64);
+    let mut fallback = None;
+    let mut write_hint = None;
+    let mut delay_us = 100;
     let mut last;
     let mut immediate = 8;
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
@@ -2224,7 +2774,7 @@ fn wait_v1_state(state_path: &str, expected: char, timeout_ms: i64) -> (bool, ch
         if last == expected {
             return (true, last, start.elapsed().as_millis() as i64);
         }
-        if last == '-' || start.elapsed().as_millis() >= deadline_ms as u128 {
+        if last == '-' || Instant::now() >= deadline {
             break;
         }
         if immediate > 0 {
@@ -2234,6 +2784,14 @@ fn wait_v1_state(state_path: &str, expected: char, timeout_ms: i64) -> (bool, ch
         }
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
         if expected == '1' && last == 'P' {
+            // Give runnable threads one scheduling opportunity before
+            // paying to attach a separate perf ring to every sleeping task.
+            if notification.is_none() {
+                let pause = deadline.saturating_duration_since(Instant::now()).min(Duration::from_micros(120));
+                if !pause.is_zero() { std::thread::sleep(pause); }
+                if Instant::now() >= deadline || read_file_c(state_path, 4096)
+                    .is_none_or(|v| normalize_v1_state(&v) != 'P') { continue; }
+            }
             let progress = notification.get_or_insert_with(|| {
                 task_rename_events::BinderProgress::freezer_tasks(state_path)
             });
@@ -2242,19 +2800,51 @@ fn wait_v1_state(state_path: &str, expected: char, timeout_ms: i64) -> (bool, ch
                 if read_file_c(state_path, 4096).is_none_or(|v| normalize_v1_state(&v) != 'P') {
                     continue;
                 }
-                let left =
-                    Duration::from_millis(deadline_ms as u64).saturating_sub(start.elapsed());
-                if signal.wait(left) {
-                    continue;
+                // A thread can already be asleep or a perf event can be
+                // lost. Never let that delay a read until the full timeout.
+                let left = deadline.saturating_duration_since(Instant::now());
+                if !signal.wait(left.min(Duration::from_millis(2))) {
+                    *progress = None;
                 }
-                *progress = None;
+                continue;
             }
         }
-        // Some v1 kernels expose neither pollable state nor perf events.
-        // Yield to the target and re-read within the existing deadline.
-        std::thread::yield_now();
+        // v1 has no completion event. Observe external state changes as
+        // well, but keep a bounded fallback for internal kernel progress.
+        if fallback.is_none() {
+            let watch = speedbackup_native_rs::event_condition::PathWake::new(&[Path::new(state_path)]);
+            write_hint = watch.fd();
+            fallback = Some(watch);
+            continue; // recheck immediately after subscribing
+        }
+        let until = (Instant::now() + Duration::from_micros(delay_us)).min(deadline);
+        hint_before(&mut write_hint, until);
+        delay_us = (delay_us * 2).min(1000);
     }
     (false, last, start.elapsed().as_millis() as i64)
+}
+
+#[test]
+fn v1_state_wakeup_still_requires_exact_readback() {
+    let dir = std::env::temp_dir().join(format!("sb-v1-state-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("freezer.state");
+    let state = path.to_str().unwrap();
+    fs::write(&path, b"FREEZING\n").unwrap();
+    assert!(!wait_v1_state(state, '1', 4).0);
+    let staged = dir.join("staged");
+    fs::write(&staged, b"FROZEN\n").unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(3));
+            fs::rename(&staged, &path).unwrap();
+        });
+        assert!(wait_v1_state(state, '1', 1000).0);
+    });
+    assert!(!wait_v1_state(state, '0', 3).0);
+    fs::remove_file(&path).unwrap();
+    assert!(!wait_v1_state(state, '0', 1000).0);
+    fs::remove_dir(&dir).unwrap();
 }
 
 fn write_pid_to_procs(procs_path: &str, pid: i32) -> io::Result<()> {
@@ -2275,6 +2865,7 @@ fn cmd_freeze_pid_v1(
     timeout_ms: i64,
     mount: Option<String>,
     restore: Option<&(String, char)>,
+    pre_attach_retry: &mut bool,
 ) -> i32 {
     let st = Instant::now();
     let uid = parse_status_uid_c(pid);
@@ -2312,7 +2903,13 @@ fn cmd_freeze_pid_v1(
         .split('/')
         .any(|part| part.starts_with("speedbackup_frozen_"))
     {
-        println!("CGFREEZER_FREEZE_V1_DONE ok=false pid={} uid={} backend=v1 reason=managed_membership_requires_original_owner stateRetained=true elapsedMs={}", pid, uid, monotonic_ms(&st));
+        let check = match restore {
+            Some((path, '0')) if path == &group_procs => "thawed",
+            Some((path, '1')) if path == &group_procs => "frozen",
+            Some((path, _)) if path == &group_procs => "transition",
+            _ => "other",
+        };
+        println!("CGFREEZER_FREEZE_V1_DONE ok=false pid={} uid={} backend=v1 reason=managed_membership_requires_original_owner stateRetained=true check={check} elapsedMs={}", pid, uid, monotonic_ms(&st));
         return 16;
     }
     let before_freeze = normalize_v1_state(&read_file_c(&orig_state, 128).unwrap_or_default());
@@ -2389,7 +2986,7 @@ fn cmd_freeze_pid_v1(
             }
         }
     };
-    if let Err(e) = (&arm).write_all(b"FROZEN\n") {
+    if let Err(e) = timed(|| (&arm).write_all(b"FROZEN\n"), |t, d| t.write += d) {
         println!(
             "CGFREEZER_FREEZE_V1_DONE ok=false pid={} reason=arm_errno_{}",
             pid,
@@ -2406,41 +3003,84 @@ fn cmd_freeze_pid_v1(
         println!("CGFREEZER_FREEZE_V1_DONE ok=false pid={pid} reason=original_membership_changed");
         return 4;
     }
-    if !freeze_identity_valid(pid) {
+    let mut specializing = false;
+    if !timed(|| check_identity_observed(pid, |name| specializing = name == "<pre-initialized>"),
+        |t, d| t.scan += d) {
         release_empty();
-        backup_scope::log_restart_boundary(format_args!(
+        // Only this exact refusal predates attach. Never retry a failed
+        // move, a partial transaction, or an unconfirmed empty-leaf rollback.
+        let released = if created_here {
+            fs::symlink_metadata(&group_dir).is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT))
+        } else {
+            same_control() && read_file_c(&group_state, 128).is_some_and(|v| normalize_v1_state(&v) == '0')
+                && read_file_c(&group_procs, 4096).is_some_and(|v| v.is_empty()) && same_control()
+        };
+        if specializing && released && restore.is_some_and(|(path, state)| {
+                path == &orig_procs && *state == before_freeze
+                    && v1_publication_origin(&rel, &orig_state, *state)
+                    && parse_v1_freezer_relpath(pid).as_ref() == Some(&rel)
+                    && capture_v1_restore_path(pid).as_ref() == restore
+            })
+            && !freeze_peer_closed() && cgroup_lease::enabled() && !cgroup_lease::blocked()
+        {
+            *pre_attach_retry = true;
+            if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+                guard_profile(format_args!("CGFREEZER_V1_PRE_ATTACH_RETRY root={} state={before_freeze} released=true", rel == "/"));
+            }
+            println!("CGFREEZER_FREEZE_DONE ok=false pid={pid} uid={uid} reason=identity_mismatch mutation=false firstAttempt=true v1PreAttach=true emptyReleased=true");
+        } else {
+            // Diagnostic only. Never satisfy the pre-mutation retry parser.
+            let check = if !released { "release_unconfirmed" } else if !specializing {
+                "identity"
+            } else { "ineligible" };
+            println!("CGFREEZER_FREEZE_V1_DONE ok=false pid={pid} reason=pre_attach_rejected check={check}");
+        }
+        backup_scope::log_restart_boundary(log::Level::Warn, format_args!(
             "CGFREEZER_V1_PRE_ATTACH_IDENTITY_CHANGED pid={pid} elapsedUs={}",
             st.elapsed().as_micros()
         ));
         return 4;
     }
-    if let Err(e) = write_pid_to_procs(&group_procs, pid) {
+    if let Err(e) = timed(|| write_pid_to_procs(&group_procs, pid), |t, d| t.write += d) {
         println!("CGFREEZER_FREEZE_V1_DONE ok=false pid={} uid={} backend=v1 path={} groupProcs={} beforeFreeze={} beforeFrozen={} reason=move_errno_{} elapsedMs={}",
             pid, uid, shell_sanitize(&orig_procs), shell_sanitize(&group_procs), before_freeze, before_freeze, e.raw_os_error().unwrap_or(-1), monotonic_ms(&st));
         release_empty();
         return 13;
     }
-    let (verified, last, wait_ms) = wait_v1_state(&group_state, '1', timeout_ms);
+    let (verified, last, wait_ms) = timed(|| wait_v1_state(&group_state, '1', timeout_ms), |t, d| t.wait += d);
     // Zygote may rewrite argv[0] between the last preflight and attach.
     // A frozen specialization cannot publish its next rename until released.
-    let confirmed = verified
-        && same_control()
-        && freeze_identity_valid(pid)
+    let control_ok = verified && same_control();
+    let mut specialization = false;
+    let identity_ok = control_ok && timed(
+        || check_identity_observed(pid, |name| specialization = name == "<pre-initialized>"),
+        |t, d| t.scan += d,
+    );
+    let confirmed = identity_ok
         && read_file_c(&group_procs, 4096).is_some_and(|s| s.trim() == pid.to_string());
+    if !confirmed && std::env::var_os("SB_GUARD_PROFILE").is_some() {
+        guard_profile(format_args!(
+            "CGFREEZER_V1_ATTACHED_REJECT verified={verified} control={control_ok} identity={identity_ok} placeholder={specialization} last={last} waitMs={wait_ms} state={}",
+            proc_state_char_rs(pid)));
+    }
     if verified && !confirmed {
-        backup_scope::log_restart_boundary(format_args!(
+        backup_scope::log_restart_boundary(log::Level::Warn, format_args!(
             "CGFREEZER_V1_POST_ATTACH_IDENTITY_CHANGED pid={pid} uid={uid}"
         ));
     }
+    let check = if !verified { "readback" } else if !control_ok { "control" }
+        else if !identity_ok && specialization { "placeholder" }
+        else if !identity_ok { "identity" } else if !confirmed { "membership" }
+        else { "confirmed" };
     let ok = confirmed && !freeze_peer_closed();
     println!(
-        "CGFREEZER_FREEZE_DONE ok={} backend=v1 pid={} uid={} path={} groupState={} cmdline={} beforeFreeze={} beforeFrozen={} readback={} eventOk={} frozen={} waitMs={} reason={} binderAttempted=false binderSkipped=v1_no_binder binderBarrierOk=true elapsedMs={}",
+        "CGFREEZER_FREEZE_DONE ok={} backend=v1 pid={} uid={} path={} groupState={} cmdline={} beforeFreeze={} beforeFrozen={} readback={} eventOk={} frozen={} waitMs={} reason={} binderAttempted=false binderSkipped=v1_no_binder binderBarrierOk=true check={check} elapsedMs={}",
         ok, pid, uid, shell_sanitize(&orig_procs), shell_sanitize(&group_state), shell_sanitize(&cmd),
         before_freeze, before_freeze, last, ok, last, wait_ms, if ok { "ok_v1" } else { "v1_verify_failed" }, monotonic_ms(&st)
     );
     if ok {
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-        backup_scope::log_restart_boundary(format_args!(
+        backup_scope::log_restart_boundary(log::Level::Info, format_args!(
             "CGFREEZER_TIMING pid={pid} backend=v1 rc=0 attemptUs={} endBootUs={}",
             st.elapsed().as_micros(),
             task_rename_events::boot_us()
@@ -2475,7 +3115,28 @@ fn cmd_freeze_pid_v1(
             pid,
             EXPECTED_FREEZE.with(|s| s.borrow().as_ref().map(|id| id.start_time)),
         ) {
-            backup_scope::log_restart_boundary(format_args!(
+            // A SIGKILL racing attach can detach only the leader. A failed
+            // move is not proof of exit. Never thaw a live or shared group.
+            let birth = EXPECTED_FREEZE.with(|slot| slot.borrow().as_ref()
+                .filter(|t| t.pid == pid && t.uid == uid).map(|t| t.start_time));
+            if let Some(birth) = birth.filter(|_| same_control() && before_freeze != '1'
+                && valid_v1_origin(&rel, &orig_state, before_freeze)) {
+                let group = Path::new(&group_dir);
+                if matches!(backup_scope::release_v1_fatal(group, &arm, pid, uid, birth), Ok(true)) {
+                    if recheck_exit(pid, &[Duration::from_millis(1); 40], || {
+                        same_control() && departed_pid(pid, Some(birth))
+                            && fs::read_to_string(&group_procs).is_ok_and(|v| v.trim().is_empty())
+                            && fs::read_to_string(group.join("tasks")).is_ok_and(|v| v.trim().is_empty())
+                    }) {
+                        release_empty();
+                        backup_scope::log_restart_boundary(log::Level::Info, format_args!(
+                            "CGFREEZER_V1_FATAL_ROLLBACK_DRAINED pid={pid} uid={uid}"
+                        ));
+                        return 15;
+                    }
+                }
+            }
+            backup_scope::log_restart_boundary(log::Level::Error, format_args!(
                 "CGFREEZER_V1_ROLLBACK_UNCERTAIN pid={pid} uid={uid}"
             ));
             return 74;
@@ -2769,6 +3430,8 @@ fn cmd_thaw_path_internal(
     let binder_attempted = have_pid && target == '0';
     let binder_skipped_originally_frozen = target == '1';
     let binder_thaw = if binder_attempted {
+        // Batch preparation prevents sibling calls into a frozen endpoint.
+        // Still perform the normal final release after the kernel readback.
         binder_freeze_set(pid, false, 0)
     } else {
         BinderStatus::default()
@@ -2813,22 +3476,38 @@ fn valid_thaw_control(raw: &str, have_pid: bool) -> bool {
     if fs::canonicalize(path).ok().as_deref() != Some(path) {
         return false;
     }
-    let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
-        return false;
-    };
-    mounts.lines().any(|line| {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() < 3 {
-            return false;
-        }
-        let kind = if leaf == "cgroup.freeze" {
-            "cgroup2"
-        } else {
-            "cgroup"
-        };
-        let mount = fields[1].replace("\\040", " ").replace("\\134", "\\");
-        fields[2] == kind && path.starts_with(Path::new(&mount))
-    })
+    let kind = if leaf == "cgroup.freeze" { "cgroup2" } else { "cgroup" };
+    let Ok(file) = File::open("/proc/mounts") else { return false; };
+    thaw_mount(io::BufReader::with_capacity(4096, file), path, kind).unwrap_or(false)
+}
+
+// Consult the live mount namespace at every check. Most mounts after the
+// matching controller are unrelated Android app/data mounts. No mount or
+// absence is cached; canonical path and inode checks remain independent.
+fn thaw_mount(mut mounts: impl io::BufRead, path: &Path, kind: &str) -> io::Result<bool> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if mounts.read_line(&mut line)? == 0 { return Ok(false); }
+        let mut fields = line.split_whitespace();
+        let Some(dir) = fields.nth(1) else { continue; };
+        if fields.next() != Some(kind) { continue; }
+        let mount = dir.replace("\\040", " ").replace("\\134", "\\");
+        if path.starts_with(Path::new(&mount)) { return Ok(true); }
+    }
+}
+
+#[test]
+fn live_mount_requires_exact_kind_component_and_complete_read() {
+    let path = Path::new("/sys/fs/cgroup/uid_10032/cgroup.freeze");
+    let text = b"none /sys/fs/cg cgroup2 rw\nnone /sys/fs/cgroup cgroup rw\n";
+    assert!(!thaw_mount(&text[..], path, "cgroup2").unwrap());
+    let mut rows = b"x /data tmpfs rw\n".repeat(500);
+    rows.extend_from_slice(b"none /sys/fs/cgroup cgroup2 rw\n");
+    assert!(thaw_mount(&rows[..], path, "cgroup2").unwrap());
+    assert!(thaw_mount(&b"x /a\\040b cgroup rw\n"[..],
+        Path::new("/a b/freezer/cgroup.procs"), "cgroup").unwrap());
+    assert!(thaw_mount(&b"\xff\n"[..], path, "cgroup2").is_err());
 }
 
 fn parent_uid_freeze_candidate(control_path: &Path) -> Option<PathBuf> {
@@ -2908,7 +3587,7 @@ fn collect_uid_paths_and_pids(
         }
     }
     if let Ok(entries) = proc_scan::Scan::new() {
-        for &task in &entries.tasks {
+        for &task in entries.tasks.iter() {
             let pid = task.pid;
             let actual_uid = match entries.real(task) {
                 Ok(Some(id)) => id,
@@ -3273,6 +3952,8 @@ struct ScanItem {
 
 #[derive(Default)]
 struct ScanPackageResult {
+    // Wake hint only. No target, authorization or freeze proof.
+    pending: Option<(i32, i64)>,
     rc: i32,
     count: i32,
     csv: String,
@@ -3324,11 +4005,12 @@ fn scan_package_checked(
 // A prefix miss cannot match the package or either app zygote name.
 // Every possible match still goes through status and the full birth snapshot.
 fn refresh_rows(
-    entries: &proc_scan::Scan,
     pkg: &str,
     user: i32,
 ) -> io::Result<Vec<(i32, i32, String, Option<KillTarget>)>> {
-    entries.inspect(|task| {
+    let package = pkg.to_owned();
+    proc_scan::Scan::walk(move |entries, task| {
+        let pkg = package.as_str();
         let pid = task.pid;
         let Some(cmd) = entries.name(task, pkg)? else {
             return Ok(None);
@@ -3407,18 +4089,24 @@ fn scan_package_rows(
     exclusive: bool,
     capture_birth: bool,
 ) -> ScanPackageResult {
+    scan_rows_inner(pkg, user_id, print_lines, guard_uid, exclusive, capture_birth, false)
+}
+
+// Only a non-final, read-only v1 observer census may discard a sample
+// on positive root-to-app publication. Never a write, clear or retry gate.
+fn v1_observer_rows(pkg: &str, user: i32, uid: i32, exclusive: bool) -> ScanPackageResult {
+    scan_rows_inner(pkg, user, false, Some(uid), exclusive, true, true)
+}
+
+fn scan_rows_inner(
+    pkg: &str, user_id: i32, print_lines: bool, guard_uid: Option<i32>,
+    exclusive: bool, capture_birth: bool, publication: bool,
+) -> ScanPackageResult {
     let mut out = ScanPackageResult::default();
     let mut sandbox_owners = Vec::new();
     let mut target_uids = Vec::new();
-    let entries = match proc_scan::Scan::new() {
-        Ok(e) => e,
-        Err(_) => {
-            out.rc = -1;
-            return out;
-        }
-    };
     if capture_birth && guard_uid.is_none() && !exclusive && !print_lines {
-        let Ok(rows) = refresh_rows(&entries, pkg, user_id) else {
+        let Ok(rows) = refresh_rows(pkg, user_id) else {
             out.rc = -1;
             return out;
         };
@@ -3432,34 +4120,43 @@ fn scan_package_rows(
         }
         return out;
     }
-    for &task in &entries.tasks {
-        let pid = task.pid;
-        let (owner, ids) = match entries.identity(task) {
-            Ok(Some(pair)) => pair,
-            Ok(None) => continue,
-            Err(_) => {
-                out.rc = -1;
-                continue;
-            }
-        };
-        let Ok(uid) = i32::try_from(ids[0]) else {
-            out.rc = -1;
-            continue;
-        };
+    // Read every real/effective/saved/fs UID before filtering by user.
+    // Keep mutation, duplicate detection and CSV emission ordered after join.
+    let package = pkg.to_owned();
+    let rows = proc_scan::Scan::walk(move |entries, task| {
+        let pkg = package.as_str();
+        let publishing_uid = guard_uid.filter(|v| publication && *v >= 10000 && *v / 100000 == user_id)
+            .map(|v| v as u32);
+        let Some((owner, ids, kernel)) = entries.package_observation(task, publishing_uid)?
+            else { return Ok(None); };
+        let uid = i32::try_from(ids[0]).map_err(|_| std::io::ErrorKind::InvalidData)?;
         if let Some(target) = guard_uid.filter(|v| *v >= 0).map(|v| v as u32) {
-            if (ids.contains(&target)
-                || owner == target
-                || ids.contains(&(target + 10000))
-                || owner == target + 10000)
-                && proc_scan::stable(owner, ids).is_err()
+            if ids.contains(&target) || owner == target
+                || ids.contains(&(target + 10000)) || owner == target + 10000
             {
-                out.rc = -1;
-                continue;
+                proc_scan::stable(owner, ids)?;
             }
         }
-        if user_id_from_uid_rs(uid as u32) != user_id {
-            continue;
+        if user_id_from_uid_rs(uid as u32) != user_id
+            || kernel && guard_uid.is_some_and(|target| target > 0)
+        {
+            return Ok(None);
         }
+        let cmd = entries.name(task, pkg)?.unwrap_or_default();
+        // A nonmatching name cannot match the package or either zygote
+        // suffix. Keep every exclusive UID and sandbox candidate, even
+        // with an empty cmdline. All credential checks still ran above.
+        if !pkg.is_empty() && cmd.is_empty() && guard_uid != Some(uid)
+            && !(20000..=29999).contains(&(uid % 100000)) {
+            return Ok(None);
+        }
+        Ok(Some((task.pid, owner, ids, uid, cmd)))
+    });
+    let Ok(rows) = rows else {
+        out.rc = -1;
+        return out;
+    };
+    for (pid, owner, ids, uid, cmd) in rows {
         if guard_uid.is_some() && (20000..=29999).contains(&(uid % 100000)) {
             let owner = uid - 10000;
             if guard_uid == Some(owner) {
@@ -3468,21 +4165,23 @@ fn scan_package_rows(
             }
             sandbox_owners.push(owner);
         }
-        let cmd = match entries.name(task, pkg) {
-            Ok(cmd) => cmd.unwrap_or_default(),
-            Err(_) => {
-                out.rc = -1;
-                continue;
-            }
-        };
         if !package_process_identity(pid, uid, &cmd, pkg) {
             // A custom process name on an exclusive app UID still has access
             // to this app's data. The package-name leaf scan cannot cover it.
             if exclusive
                 && guard_uid == Some(uid)
-                && !matches!(proc_state_char_rs(pid), 'Z' | 'X' | 'x')
+                && !departed_pid(pid, read_proc_start_time(pid))
             {
-                out.rc = -4;
+                // Never overwrite a prior credential, enumeration or read failure.
+                if out.rc == 0 {
+                    out.rc = -4;
+                    if capture_birth {
+                        out.pending = read_proc_start_time(pid)
+                            .and_then(|b| i64::try_from(b).ok())
+                            .filter(|b| *b > 0)
+                            .map(|b| (pid, b));
+                    }
+                }
                 return out;
             }
             continue;
@@ -3643,7 +4342,7 @@ fn cmd_proc_snapshot(pkg: &str, user: i32) -> i32 {
             return 3;
         }
     };
-    for &task in &entries.tasks {
+    for &task in entries.tasks.iter() {
         let pid = task.pid;
         let process = match entries.name(task, pkg) {
             Ok(Some(cmd)) => cmd,
@@ -3699,12 +4398,18 @@ thread_local! {
     static EXPECTED_FREEZE: std::cell::RefCell<Option<KillTarget>> = const { std::cell::RefCell::new(None) };
 }
 fn freeze_identity_valid(pid: i32) -> bool {
+    timed(|| check_freeze_identity(pid), |t, d| t.scan += d)
+}
+fn check_freeze_identity(pid: i32) -> bool {
+    check_identity_observed(pid, |_| {})
+}
+fn check_identity_observed(pid: i32, rejected: impl FnOnce(&str)) -> bool {
     EXPECTED_FREEZE.with(|slot| {
         slot.borrow().as_ref().is_some_and(|expected| {
             let pkg = expected.process.split(':').next().unwrap_or("");
             expected.pid == pid
-                && snapshot_package_target(pid, pkg, expected.uid / 100000)
-                    .is_some_and(|now| expected.same_as(&now))
+                && snapshot_observed(pid, pkg, expected.uid / 100000, Some(expected.uid), rejected)
+                    .is_ok_and(|now| expected.same_as(&now))
         })
     })
 }
@@ -3742,7 +4447,56 @@ fn cmd_freeze_pid_checked(pid: i32, timeout: i64, pkg: &str, user: i32) -> i32 {
 /// write_freeze() path with no binder coordination and guessed the backend
 /// from the returned file name instead of actually selecting one.
 fn cmd_freeze_pid(pid: i32, timeout: i64) -> i32 {
-    freeze_pid_with_reader(pid, timeout, None, None)
+    freeze_pid_with_reader(pid, timeout, None, None, None, &mut EntryGate::default())
+}
+
+// A pinned retry can already have issued Binder or cgroup writes. Never
+// advertise a pre-mutation refusal for that path, or for a watch repair.
+fn initial_refusal(first: bool, watch: bool, pinned: bool) -> &'static str {
+    if first && !watch && !pinned { " mutation=false firstAttempt=true" } else { "" }
+}
+
+#[test]
+fn watch_and_retried_leaves_do_not_claim_clean_initial_refusal() {
+    assert!(initial_refusal(true, false, false).contains("mutation=false"));
+    for (first, watch, pinned) in [(false, false, false), (true, true, false), (true, false, true)] {
+        assert!(initial_refusal(first, watch, pinned).is_empty());
+    }
+}
+
+#[derive(Default)]
+struct EntryGate {
+    identity_refused: bool,
+    placeholder: bool,
+    pre_attach_retry: bool,
+}
+
+impl EntryGate {
+    // Only a refusal before controller selection, or the v1 controller's
+    // own pre-move refusal. Never wait out a failed or partial mutation.
+    fn can_check_managed_exit(&self, rc: i32) -> bool {
+        rc == 16 || (rc == 64 && self.identity_refused)
+    }
+
+    // The initial identity gate is before controller selection, the Binder
+    // barrier and any journal write. A publishing process is not an exit.
+    fn can_check_v2_exit(&self, rc: i32) -> bool {
+        rc == 64 && self.identity_refused && !self.placeholder && !self.pre_attach_retry
+    }
+}
+
+#[test]
+fn managed_exit_requires_a_known_read_only_refusal() {
+    for refused in [true, false] {
+        for pre_attach_retry in [true, false] {
+            let gate = EntryGate { identity_refused: refused, pre_attach_retry, placeholder: false };
+            for code in 0..=80 {
+                assert_eq!(gate.can_check_managed_exit(code), code == 16 || (code == 64 && refused));
+                assert_eq!(gate.can_check_v2_exit(code), code == 64 && refused && !pre_attach_retry);
+                assert!(!EntryGate { placeholder: true, ..gate }.can_check_v2_exit(code));
+            }
+        }
+    }
 }
 
 fn freeze_pid_with_reader(
@@ -3750,14 +4504,61 @@ fn freeze_pid_with_reader(
     timeout: i64,
     opening: Option<BinderRead>,
     restore: Option<&(String, char)>,
+    rename_until: Option<Instant>,
+    gate: &mut EntryGate,
 ) -> i32 {
-    if !freeze_identity_valid(pid) {
-        println!(
-            "CGFREEZER_FREEZE_DONE ok=false pid={} reason=identity_required",
-            pid
-        );
-        return 64;
-    }
+    let mut placeholder = false;
+    let verified = timed(
+        || check_identity_observed(pid, |name| placeholder = name == "<pre-initialized>"),
+        |t, d| t.scan += d,
+    );
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    let mut _watch = None;
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    let _ = rename_until;
+    let timeout = if verified {
+        timeout
+    } else {
+        // A full refresh can lose argv between discovery and the first
+        // controller check on either kernel. No lease or mutation exists.
+        // Only the exact scanned member and an observed placeholder may wait.
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        let resumed = rename_until.filter(|_| placeholder).and_then(|end| {
+            let old = EXPECTED_FREEZE.with(|s| s.borrow().clone())?;
+            let start = Instant::now();
+            let budget = end.saturating_duration_since(start);
+            let owner = backup_scope::scanned_member_owner(&old)?;
+            if old.pid != pid || cgroup_lease::blocked() { return None; }
+            let backend = cgfb_select_for_pid(pid, false);
+            if backend == CgFreezeBackend::V1 && !matches!(restore, Some((_, '0'))) {
+                return None;
+            }
+            let (now, watch) = resume_name_on(&old, start, budget, backend)?;
+            if !old.same_as(&now) || backup_scope::scanned_member_owner(&now) != Some(owner)
+                || (backend == CgFreezeBackend::V1 && capture_v1_restore_path(pid).as_ref() != restore)
+                || cgroup_lease::blocked() || freeze_peer_closed() || !freeze_identity_valid(pid)
+            { return None; }
+            _watch = watch;
+            let left = timeout.min(end.saturating_duration_since(Instant::now()).as_millis() as i64);
+            if left <= 0 { return None; }
+            backup_scope::log_restart_boundary(log::Level::Info, format_args!(
+                "CGFREEZER_RENAME_RESUMED stage=before_controller pid={pid} waitUs={}",
+                start.elapsed().as_micros()));
+            Some(left)
+        });
+        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        let resumed = None;
+        let Some(left) = resumed else {
+            gate.identity_refused = true;
+            gate.placeholder = placeholder;
+            println!(
+                "CGFREEZER_FREEZE_DONE ok=false pid={} reason=identity_required mutation=false firstAttempt=true placeholder={placeholder}",
+                pid
+            );
+            return 64;
+        };
+        left
+    };
     if freeze_peer_closed() {
         return 75;
     }
@@ -3766,12 +4567,12 @@ fn freeze_pid_with_reader(
     if cgfb_ensure_global(true) == CgFreezeBackend::V1 {
         let (ok, _, mount) = cgfb_v1_global_available();
         if ok {
-            return cmd_freeze_pid_v1(pid, timeout, Some(mount), restore);
+            return cmd_freeze_pid_v1(pid, timeout, Some(mount), restore, &mut gate.pre_attach_retry);
         }
     }
     match cgfb_select_for_pid(pid, true) {
-        CgFreezeBackend::V2 => cmd_freeze_pid_v2(pid, timeout, opening),
-        CgFreezeBackend::V1 => cmd_freeze_pid_v1(pid, timeout, None, restore),
+        CgFreezeBackend::V2 => run_v2_leaf(pid, timeout, opening, false, rename_until),
+        CgFreezeBackend::V1 => cmd_freeze_pid_v1(pid, timeout, None, restore, &mut gate.pre_attach_retry),
         _ => {
             let st = Instant::now();
             let uid = parse_status_uid_c(pid);
@@ -3884,19 +4685,325 @@ fn cmd_freeze_package_mode(pkg: &str, user_id: i32, timeout_in: i64, refresh: bo
     )
 }
 
+// A v1 observer (including a direct rename event) can see the main argv briefly before Android writes
+// <pre-initialized>. Once moved into the armed group the app cannot finish
+// publishing. Observe only a new, single-member backup before the first
+// controller check. This is a scheduling hint, never an identity receipt.
+fn fresh_v1_main(boot_us: u64, birth: u64, hz: i64) -> bool {
+    if birth == 0 || hz <= 0 { return false; }
+    let started = u128::from(birth) * 1_000_000 / hz as u128;
+    u128::from(boot_us).checked_sub(started).is_some_and(|age| age < 220_000)
+}
+
+// Only wait on a bulk scan or the exact target independently admitted by
+// the inline watcher. An ordinary PID command has no such admission.
+fn observe_v1_candidate(
+    requested: Option<(i32, u64)>, inline: bool, pid: i32, birth: u64,
+) -> bool {
+    pid > 1 && birth != 0 && match requested {
+        None => !inline,
+        Some(pair) => inline && pair == (pid, birth),
+    }
+}
+
+#[test]
+fn v1_publication_excludes_other_targets_and_unadmitted_calls() {
+    assert!(observe_v1_candidate(None, false, 123, 88));
+    assert!(observe_v1_candidate(Some((123,88)), true, 123, 88));
+    assert!(!observe_v1_candidate(Some((123,88)), false, 123, 88));
+    assert!(!observe_v1_candidate(None, true, 123, 88));
+    for (pid,birth) in [(0,88),(1,88),(123,0),(123,89),(124,88)] {
+        assert!(!observe_v1_candidate(Some((123,88)), true, pid, birth));
+    }
+}
+
+#[test]
+fn v1_settle_only_new_unambiguous_births() {
+    assert!(fresh_v1_main(10_050_000, 1000, 100));
+    assert!(fresh_v1_main(10_219_999, 2500, 250));
+    assert!(!fresh_v1_main(10_220_000, 1000, 100));
+    for (now, b, hz) in [(0, 1, 100), (1, 0, 100), (10, 1, 0), (10, 1, -1),
+                         (u64::MAX, u64::MAX, 100)] {
+        assert!(!fresh_v1_main(now, b, hz));
+    }
+}
+
+fn parked_observation_end(start: Instant, parked: Instant, until: Instant) -> Instant {
+    until.min(parked + Duration::from_millis(32)).min(start + Duration::from_millis(2))
+}
+
+// The result is for diagnostics only. The ordinary entry gate always
+// takes a new snapshot and decides whether the operation may proceed.
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn observe_publication_until(old: &KillTarget, end: Instant) -> bool {
+    let mut changed = false;
+    while Instant::now() < end {
+        if freeze_peer_closed() || cgroup_lease::blocked()
+            || read_proc_start_time(old.pid) != Some(old.start_time)
+            || parse_status_uid_c(old.pid) != old.uid
+        { break; }
+        let name = read_cmdline_c(old.pid, 512);
+        if name.as_deref() != Some(old.process.as_str()) {
+            changed = name.as_deref() == Some("<pre-initialized>");
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(250).min(end.saturating_duration_since(Instant::now())));
+    }
+    changed
+}
+
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn observe_v1_publication(old: &KillTarget, until: Instant, inline: bool) {
+    let start = Instant::now();
+    let changed = observe_publication_until(old, until.min(start + Duration::from_millis(6)));
+    if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+        guard_profile(format_args!("CGFREEZER_V1_PUBLICATION_WINDOW placeholder={changed} inline={inline} elapsedUs={}", start.elapsed().as_micros()));
+    }
+}
+
+// A 1/1 observation does not imply ownership. An exiting task can lose
+// both controls after this read. For unowned leaves check for departure
+// BEFORE the first write, under the same shared budget as split states.
+fn probe_v2_departure(prior: (char, char), owned: bool) -> bool {
+    matches!(prior, ('1','0') | ('0','1')) || (prior == ('1','1') && !owned)
+}
+
+#[test]
+fn unowned_v2_frozen_pair_only_adds_a_prewrite_probe() {
+    for owned in [true, false] {
+        assert!(probe_v2_departure(('1','0'), owned));
+        assert!(probe_v2_departure(('0','1'), owned));
+        assert_eq!(probe_v2_departure(('1','1'), owned), !owned);
+        for prior in [('0','0'), ('1','-'), ('-','1'), ('-','-')] {
+            assert!(!probe_v2_departure(prior, owned));
+        }
+    }
+}
+
+// The event fd, the control and /proc can disappear in any order. Both
+// synchronous and deferred refreshes use the same departure proof *after*
+// leaf completion. A failed event read never constitutes proof. A new
+// barrier with uncertain rollback is fatal (74) before reaching this point.
+// A live, publishing UID member is not a departing PID. Do not wait
+// for its death while the coordinator owns the refresh transaction.
+// Returning false here never discards the failure or accepts a receipt.
+fn refresh_exit_candidate(t: &KillTarget, bulk: bool, rc: i32, prior: (char, char)) -> bool {
+    if !refresh_exit_wait(bulk, rc, prior, cgroup_lease::enabled()) { return false; }
+    !(rc == 4 && prior == ('0','0') && read_proc_start_time(t.pid) == Some(t.start_time)
+        && parse_status_uid_c(t.pid) == t.uid
+        && read_cmdline_c(t.pid, 512).is_some_and(|v| v == t.process || v == "<pre-initialized>")
+        && !matches!(proc_state_char_rs(t.pid), 'Z' | 'X' | 'x' | '-'))
+}
+
+fn refresh_exit_wait(bulk: bool, rc: i32, prior: (char, char), leased: bool) -> bool {
+    bulk && (rc == 4 || (rc == 6 && prior == ('1', '1') && leased))
+}
+
+#[test]
+fn refresh_exit_wait_never_retires_a_failed_or_live_leaf() {
+    for rc in [4, 5, 6, 10, 74, 75] {
+        assert_eq!(refresh_exit_wait(true, rc, ('1','1'), true), matches!(rc, 4 | 6));
+        assert!(!refresh_exit_wait(false, rc, ('1','1'), true));
+    }
+    for prior in [('1','0'), ('0','1'), ('0','0'), ('-', '-') ] {
+        assert!(!refresh_exit_wait(true, 6, prior, true));
+    }
+    assert!(!refresh_exit_wait(true, 6, ('1','1'), false));
+    let pid = std::process::id() as i32;
+    assert!(!wait_departure(pid, read_proc_start_time(pid).unwrap(), Instant::now()));
+}
+
+// Neither a death callback nor a missing control proves both absences.
+fn transitioning_leaf_gone(pid: i32, uid: i32, leaf: &Path, proc_dir: &Path) -> bool {
+    let Some(base) = leaf.parent().and_then(Path::parent) else { return false; };
+    pid > 1 && uid >= 10000 && leaf.ends_with(format!("uid_{uid}/pid_{pid}"))
+        && fs::symlink_metadata(base).is_ok_and(|m| m.is_dir())
+        && fs::symlink_metadata(leaf).is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT))
+        && fs::symlink_metadata(proc_dir).is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT))
+}
+
+// A positively identified SIGKILL-only v1 retirement can outlast the
+// normal short grace period. The original journal and owner remain intact.
+// On old kernels even a dead leader may retain live threads. Require both
+// ENOENT and empty tasks/procs, within the original refresh deadline.
+fn wait_v1_retirement(
+    pkg: &str, old: &KillTarget, procs: &Path, until: Instant,
+) -> bool {
+    let Some(key) = backup_scope::draining_v1(pkg, old, procs) else { return false; };
+    let Some(dir) = procs.parent() else { return false; };
+    let proc = PathBuf::from(format!("/proc/{}", old.pid));
+    let end = until.min(Instant::now() + Duration::from_millis(480));
+    for ms in [0, 1, 2, 4, 8, 16, 32, 48, 48, 48, 48, 48, 48, 48, 48, 33] {
+        if freeze_peer_closed() || cgroup_lease::blocked() || Instant::now() >= end { return false; }
+        if ms != 0 {
+            std::thread::sleep(Duration::from_millis(ms).min(end.saturating_duration_since(Instant::now())));
+        }
+        if freeze_peer_closed() || cgroup_lease::blocked()
+            || backup_scope::draining_v1(pkg, old, procs) != Some(key)
+            || !fs::read_to_string(dir.join("freezer.state")).is_ok_and(|s| normalize_v1_state(&s) == '0')
+        { return false; }
+        match fs::symlink_metadata(&proc) {
+            Ok(_) => {
+                if read_proc_start_time(old.pid).is_some_and(|b| b != old.start_time) { return false; }
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                if fs::read_to_string(dir.join("tasks")).is_ok_and(|s| s.trim().is_empty())
+                    && empty_v1_after_exit(old.pid, procs, &proc)
+                    && backup_scope::draining_v1(pkg, old, procs) == Some(key)
+                    && !freeze_peer_closed() && !cgroup_lease::blocked() && Instant::now() < end
+                { return true; }
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn empty_v1_after_exit(pid: i32, group_procs: &Path, proc_dir: &Path) -> bool {
+    pid > 1 && group_procs.ends_with(format!("speedbackup_frozen_{pid}/cgroup.procs"))
+        && fs::read_to_string(group_procs).is_ok_and(|s| s.trim().is_empty())
+        && fs::symlink_metadata(proc_dir).is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT))
+}
+
+// A refresh can see argv disappear in the middle of its read-only
+// discovery. An exit notification alone never proves departure. Missing
+// identity must be handled by a new read-only scan before any mutation.
+fn discovery_departed(t: &ScanItem, prior: Option<&KillTarget>, bulk: bool, until: Instant) -> bool {
+    let matches = prior.filter(|old| old.pid == t.pid && old.uid == t.uid
+        && old.process == t.process && old.start_time > 0);
+    if matches.is_some_and(|old| departed_pid(t.pid, Some(old.start_time))) {
+        return true;
+    }
+    if !bulk || t.pid <= 1 || matches.is_none()
+        || freeze_peer_closed() || cgroup_lease::blocked()
+    {
+        return false;
+    }
+    let start = Instant::now();
+    let Some(prior) = matches else { return false; };
+    let mut departed = wait_departure(t.pid, prior.start_time, until);
+    // On Android 9 the leader can remain a zombie with one last exiting
+    // thread beyond the normal 160 ms window. Only this read-only, untargeted
+    // discovery can extend the wait, never beyond the original RPC deadline.
+    // A zombie leader is a reason to wait, not a receipt for the group.
+    if !departed && !freeze_peer_closed() && !cgroup_lease::blocked()
+        && proc_birth_state(t.pid).is_some_and(|(birth, state)|
+            birth == prior.start_time && matches!(state, 'Z' | 'X' | 'x'))
+    {
+        let limit = until.min(start + Duration::from_millis(480));
+        for delay_ms in [1, 2, 4, 8, 16, 32, 48, 48, 48, 48, 48, 17] {
+            if freeze_peer_closed() || cgroup_lease::blocked() || Instant::now() >= limit { break; }
+            std::thread::sleep(Duration::from_millis(delay_ms)
+                .min(limit.saturating_duration_since(Instant::now())));
+            if freeze_peer_closed() || cgroup_lease::blocked() { break; }
+            if departed_pid(t.pid, Some(prior.start_time)) {
+                departed = true;
+                break;
+            }
+        }
+        if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+            guard_profile(format_args!(
+                "CGFREEZER_EXIT_DRAIN departed={departed} totalUs={}", start.elapsed().as_micros()));
+        }
+    }
+    if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+        guard_profile(format_args!(
+            "CGFREEZER_EXIT_PROOF departed={departed} waitUs={} same={} state={} threads={:?} peer={} blocked={}",
+            start.elapsed().as_micros(), matches.is_some_and(|old| read_proc_start_time(t.pid) == Some(old.start_time)),
+            proc_state_char_rs(t.pid), fs::read_dir(format!("/proc/{}/task", t.pid)).ok().map(|it|it.count()),
+            freeze_peer_closed(), cgroup_lease::blocked()));
+    }
+    backup_scope::log_restart_boundary(log::Level::Info, format_args!(
+        "CGFREEZER_REFRESH_EXIT_CHECK pid={} departed={departed}", t.pid));
+    departed
+}
+
+// A wakeup, signal bit, or zombie leader alone cannot prove group exit.
+fn wait_departure(pid: i32, start_time: u64, until: Instant) -> bool {
+    if pid <= 1 || start_time == 0 || freeze_peer_closed() || cgroup_lease::blocked() { return false; }
+    let birth = Some(start_time);
+    if departed_pid(pid, birth) { return true; }
+    let start = Instant::now();
+    let deadline = until.min(start + Duration::from_millis(160));
+    let left = deadline.saturating_duration_since(start);
+    if !left.is_zero() {
+        // On v1 without pidfd the perf exit can already be behind the
+        // subscription. Don't spend the full proof window on a missed hint.
+        // Keep asynchronous retirement, bounded backoff and the original
+        // deadline. The independently verified birth/group is still decisive.
+        let hint = if cgfb_ensure_global(false) == CgFreezeBackend::V1 {
+            left.min(Duration::from_millis(8))
+        } else { left };
+        let _ = speedbackup_native_rs::event_condition::pid_exit_event(pid, hint, false);
+        // Old kernels can signal a leader exit before its threads leave.
+        // Only the unchanged, independently checked group can retire.
+        for ms in [1, 2, 4, 8, 16, 32, 48, 48] {
+            if freeze_peer_closed() || cgroup_lease::blocked() { return false; }
+            if departed_pid(pid, birth) { return true; }
+            if Instant::now() >= deadline { break; }
+            std::thread::sleep(Duration::from_millis(ms).min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+    !freeze_peer_closed() && !cgroup_lease::blocked() && departed_pid(pid, birth)
+}
+
+#[test]
+fn discovery_window_never_accepts_a_live_or_replaced_identity() {
+    let t = ScanItem { pid: std::process::id() as i32, uid: 10001, process: "a.b".into() };
+    let mut old = KillTarget { pid: t.pid, uid: t.uid, start_time: read_proc_start_time(t.pid).unwrap(), process: t.process.clone() };
+    assert!(!discovery_departed(&t, None, true, Instant::now()));
+    assert!(!discovery_departed(&t, Some(&old), true, Instant::now()));
+    old.uid += 1;
+    assert!(!discovery_departed(&t, Some(&old), true, Instant::now()));
+    let gone = ScanItem {pid: i32::MAX, ..t};
+    assert!(!discovery_departed(&gone, None, false, Instant::now()));
+    assert!(!discovery_departed(&gone, None, true, Instant::now()));
+}
+
+// A leader can have reached zombie-only status while the numeric
+// /proc directory still exists. For an inherited, non-mutating leaf keep
+// the original deadline and require actual ENOENT after the exit proof.
+// A new birth, ambiguous read or disconnected owner is never sufficient.
+fn inherited_exit(old: &KillTarget, until: Instant) -> bool {
+    let at = Instant::now();
+    let end = until.min(at + Duration::from_millis(48));
+    let pid = old.pid;
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let proof = wait_departure(pid, old.start_time, end);
+    let mut checks = 0;
+    let mut gone = false;
+    if proof {
+        for ms in [1, 2, 4, 8, 16, 17, 0] {
+            if freeze_peer_closed() || cgroup_lease::blocked() { break; }
+            checks += 1;
+            match fs::symlink_metadata(&proc) {
+                Err(e) => { gone = e.raw_os_error() == Some(libc::ENOENT); break; }
+                Ok(_) if read_proc_start_time(pid).is_some_and(|now| now != old.start_time) => break,
+                Ok(_) => (),
+            }
+            if Instant::now() >= end { break; }
+            std::thread::sleep(Duration::from_millis(ms).min(end.saturating_duration_since(Instant::now())));
+        }
+    }
+    if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+        guard_profile(format_args!("CGFREEZER_INHERITED_EXIT proof={proof} gone={gone} checks={checks} waitUs={}",at.elapsed().as_micros()));
+    }
+    gone && !freeze_peer_closed() && !cgroup_lease::blocked()
+}
+
 fn departed_pid(pid: i32, birth: Option<u64>) -> bool {
     let process = format!("/proc/{pid}");
     if matches!(fs::metadata(&process), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         return true;
     }
-    let Some((old, now)) = birth.zip(read_proc_start_time(pid)) else {
+    let Some((old, (now, state))) = birth.zip(proc_birth_state(pid)) else {
         return false;
     };
     if old != now {
         return true;
     }
     // A thread-group leader can be a zombie while other threads still run.
-    matches!(proc_state_char_rs(pid), 'Z' | 'X' | 'x')
+    matches!(state, 'Z' | 'X' | 'x')
         && fs::read_dir(Path::new(&process).join("task")).is_ok_and(|mut tasks| {
             tasks.all(|entry| {
                 entry
@@ -3972,20 +5079,89 @@ fn resume_observer_discovery(
     started: Instant,
     budget: Duration,
 ) -> Option<(KillTarget, Option<task_rename_events::LeaderRename>)> {
+    if !backup_scope::can_follow_rename(old) {
+        return None;
+    }
+    resume_exact_name(old, started, budget)
+}
+
+// task_rename can wake us before Android publishes argv. A notification
+// is not a receipt. Only the known specialization placeholder can wait.
+// None means lost identity, a different name or a closed peer.
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn settle_argv(start: Instant, budget: Duration, mut sample: impl FnMut() -> Option<bool>) -> bool {
+    for us in [0, 80, 160, 320, 640, 1280, 2000] {
+        let pause = Duration::from_micros(us);
+        if budget.saturating_sub(start.elapsed()) <= pause { return false; }
+        if us > 0 { std::thread::sleep(pause); }
+        if start.elapsed() >= budget { return false; }
+        match sample() {
+            Some(true) => return start.elapsed() < budget,
+            Some(false) => (),
+            None => return false,
+        }
+    }
+    false
+}
+
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn published_after_rename(old: &KillTarget, start: Instant, budget: Duration) -> bool {
+    settle_argv(start, budget, || {
+        if freeze_peer_closed() || read_proc_start_time(old.pid) != Some(old.start_time)
+            || parse_status_uid_c(old.pid) != old.uid
+        { return None; }
+        let name = read_cmdline_c(old.pid, 512)?;
+        if name == old.process { Some(true) }
+        else if name == "<pre-initialized>" { Some(false) }
+        else { None }
+    })
+}
+
+#[cfg(all(test, target_os = "android", target_arch = "aarch64"))]
+#[test]
+fn rename_publication_requires_exact_sample_within_budget() {
+    let check = |values: &[Option<bool>]| {
+        let mut iter = values.iter().copied();
+        settle_argv(Instant::now(), Duration::from_secs(1), || iter.next().unwrap())
+    };
+    assert!(check(&[Some(true)]));
+    assert!(check(&[Some(false), Some(false), Some(true)]));
+    assert!(!check(&[Some(false), None, Some(true)]));
+    assert!(!check(&[Some(false); 7]));
+    assert!(!settle_argv(Instant::now(), Duration::ZERO, || panic!("expired")));
+}
+
+// Both callers establish scope ownership first. The package is only the
+// lookup key. same_as must still match the complete original process name.
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn resume_exact_name(
+    old: &KillTarget,
+    started: Instant,
+    budget: Duration,
+) -> Option<(KillTarget, Option<task_rename_events::LeaderRename>)> {
+    resume_name_on(old, started, budget, CgFreezeBackend::V2)
+}
+
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn resume_name_on(
+    old: &KillTarget, started: Instant, budget: Duration, backend: CgFreezeBackend,
+) -> Option<(KillTarget, Option<task_rename_events::LeaderRename>)> {
+    if !matches!(backend, CgFreezeBackend::V1 | CgFreezeBackend::V2) {
+        return None;
+    }
     let pid = old.pid;
+    let pkg = old.process.split(':').next()?;
     let user = old.uid / 100000;
-    if old.process.contains(':')
-        || !backup_scope::sole_idle_pid_owner(old)
-        || freeze_peer_closed()
+    if freeze_peer_closed()
         || started.elapsed() >= budget
         || read_proc_start_time(pid) != Some(old.start_time)
         || parse_status_uid_c(pid) != old.uid
-        || cgfb_select_for_pid(pid, false) != CgFreezeBackend::V2
+        || cgfb_select_for_pid(pid, false) != backend
     {
         return None;
     }
     let snapshot =
-        || snapshot_package_target(pid, &old.process, user).filter(|now| old.same_as(now));
+        || snapshot_package_target(pid, pkg, user).filter(|now| old.same_as(now));
     let name = read_cmdline_c(pid, 512)?;
     if name == old.process {
         return Some((snapshot()?, None));
@@ -3996,19 +5172,140 @@ fn resume_observer_discovery(
     let mut watch = task_rename_events::LeaderRename::arm(pid)?;
     let peer = FREEZE_PEER.with(|fd| fd.get());
     if read_cmdline_c(pid, 512)?.as_str() == "<pre-initialized>"
-        && !watch.changed(pid, peer, budget.saturating_sub(started.elapsed()))
+        && (!watch.changed(pid, peer, budget.saturating_sub(started.elapsed()))
+            || !published_after_rename(old, started, budget))
     {
         return None;
     }
     if freeze_peer_closed()
         || started.elapsed() >= budget
-        || cgfb_select_for_pid(pid, false) != CgFreezeBackend::V2
+        || cgfb_select_for_pid(pid, false) != backend
     {
         return None;
     }
     // Closing the perf fd can synchronize RCU. Keep the subscription
     // local to this call, but detach only after verification or rollback.
     Some((snapshot()?, Some(watch)))
+}
+
+// The first package scan already captured this birth. A later observation
+// of the specialization placeholder can only restart read-only discovery.
+// Never substitute a successful sibling or an unverified UID.
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn scanned_member_rename(
+    old: &KillTarget, row: &ScanItem, pkg: &str, user: i32, specializing: bool,
+) -> bool {
+    specializing && old.pid == row.pid && old.pid > 1 && old.uid == row.uid
+        && old.uid / 100000 == user && old.start_time > 0 && old.process == row.process
+        && (old.process == pkg || old.process.strip_prefix(pkg).and_then(|n| n.strip_prefix(':'))
+            .is_some_and(|child| !child.is_empty() && !child.contains(':')))
+}
+
+#[cfg(all(test, target_os = "android", target_arch = "aarch64"))]
+#[test]
+fn scanned_child_rename_requires_prior_exact_name_and_placeholder() {
+    let pkg = "com.example.test";
+    let mut old = KillTarget { pid: 123, uid: 10542, start_time: 77, process: format!("{pkg}:MSF") };
+    let mut row = ScanItem { pid: 123, uid: 10542, process: old.process.clone() };
+    assert!(scanned_member_rename(&old, &row, pkg, 0, true));
+    assert!(!scanned_member_rename(&old, &row, pkg, 0, false));
+    assert!(!scanned_member_rename(&old, &row, pkg, 1, true));
+    row.uid += 1;
+    assert!(!scanned_member_rename(&old, &row, pkg, 0, true));
+    row.uid = old.uid;
+    row.pid += 1;
+    assert!(!scanned_member_rename(&old, &row, pkg, 0, true));
+    row.pid = old.pid;
+    row.process = format!("{pkg}:other");
+    assert!(!scanned_member_rename(&old, &row, pkg, 0, true));
+    for bad in ["com.example.test:", "com.example.test:a:b", "com.other:MSF"] {
+        old.process = bad.into();
+        row.process = old.process.clone();
+        assert!(!scanned_member_rename(&old, &row, pkg, 0, true));
+    }
+}
+
+#[cfg(all(test, target_os = "android", target_arch = "aarch64"))]
+#[test]
+fn scanned_main_rename_needs_explicit_placeholder_and_exact_row() {
+    let pkg = "com.example.test";
+    let old = KillTarget { pid: 123, uid: 10542, start_time: 77, process: pkg.into() };
+    let mut row = ScanItem { pid: 123, uid: 10542, process: pkg.into() };
+    assert!(scanned_member_rename(&old, &row, pkg, 0, true));
+    assert!(!scanned_member_rename(&old, &row, pkg, 0, false));
+    assert!(!scanned_member_rename(&old, &row, pkg, 1, true));
+    row.pid += 1;
+    assert!(!scanned_member_rename(&old, &row, pkg, 0, true));
+    row.pid -= 1;
+    row.uid += 1;
+    assert!(!scanned_member_rename(&old, &row, pkg, 0, true));
+    row.uid -= 1;
+    row.process.push_str(":child");
+    assert!(!scanned_member_rename(&old, &row, pkg, 0, true));
+}
+
+fn identity_exit_deadline(now: Instant, until: Instant) -> Instant {
+    until.min(now + Duration::from_millis(96))
+}
+
+#[test]
+fn v2_identity_exit_has_its_own_bounded_window() {
+    let start = Instant::now();
+    let end = start + Duration::from_millis(210);
+    let second = identity_exit_deadline(start, end);
+    assert_eq!(second, start + Duration::from_millis(96));
+    assert_eq!(identity_exit_deadline(second, end), second + Duration::from_millis(96));
+    assert_eq!(identity_exit_deadline(second + Duration::from_millis(90), end), end);
+    assert_eq!(identity_exit_deadline(end, end), end);
+}
+
+// An exit notification only wakes us. A reused PID, one missing path, a
+// surviving leaf or any metadata error other than ENOENT cannot retire a row.
+#[test]
+fn v2_late_leaf_must_vanish_within_its_own_window() -> io::Result<()> {
+    // A private directory stands in for a delayed kernfs unlink. No cgroup
+    // is changed. The absent PID is outside Linux's allocatable range.
+    let old = KillTarget {
+        pid: i32::MAX,
+        uid: 10242,
+        start_time: 1,
+        process: "test".into(),
+    };
+    let fixture = std::env::temp_dir().join(format!("late-leaf-{}", std::process::id()));
+    fs::create_dir(&fixture)?;
+    let leaf = fixture.join(format!("uid_{}/pid_{}", old.uid, old.pid));
+    fs::create_dir_all(&leaf)?;
+    let exhausted = Instant::now();
+    assert!(!wait_v2_leaf_departure(&old, &leaf, exhausted, exhausted));
+    let target = leaf.clone();
+    let delayed = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(8));
+        fs::remove_dir(target)
+    });
+    let stop = identity_exit_deadline(Instant::now(), exhausted + Duration::from_secs(1));
+    let gone = wait_v2_leaf_departure(&old, &leaf, stop, stop);
+    delayed.join().unwrap()?;
+    assert!(gone);
+    assert!(!transitioning_leaf_gone(old.pid, old.uid, &leaf, Path::new("/proc/self")));
+    fs::remove_dir_all(fixture)
+}
+
+fn wait_v2_leaf_departure(old: &KillTarget, leaf: &Path, probe: Instant, stop: Instant) -> bool {
+    if !wait_departure(old.pid, old.start_time, probe) {
+        return false;
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{}", old.pid));
+    for ms in [1, 2, 4, 8, 16, 32, 33] {
+        if read_proc_start_time(old.pid).is_some_and(|b| b != old.start_time) {
+            return false;
+        }
+        if Instant::now() >= stop || freeze_peer_closed() || cgroup_lease::blocked()
+            || transitioning_leaf_gone(old.pid, old.uid, leaf, &proc_dir)
+        { break; }
+        std::thread::sleep(Duration::from_millis(ms).min(stop.saturating_duration_since(Instant::now())));
+    }
+    transitioning_leaf_gone(old.pid, old.uid, leaf, &proc_dir)
+        && !freeze_peer_closed() && !cgroup_lease::blocked()
 }
 
 fn freeze_package_pass(
@@ -4089,16 +5386,31 @@ fn freeze_package_pass(
             count: 1,
             csv: format!("{}:{}:{}", pid, identity.uid, identity.process),
             identities: std::collections::HashMap::from([(pid, identity)]),
+            pending: None,
         }
     } else {
         let mut scan = scan_package_rows(pkg, user_id, false, None, false, true);
+        // A process can leave between the name filter and the birth read.
+        // Restart discovery before the first lease only. Never replay a
+        // partial transaction or infer departure from a missing identity.
+        if refresh && scan.rc == 0 && scan.count as usize != scan.identities.len()
+            && !freeze_peer_closed() && !cgroup_lease::blocked()
+        {
+            scan = scan_package_rows(pkg, user_id, false, None, false, true);
+            if scan.rc == 0 && scan.count as usize != scan.identities.len() {
+                scan.rc = -1;
+            }
+        }
         if !refresh && scan.count > 1 && cgfb_ensure_global(false) == CgFreezeBackend::V2 {
             initial_v2_order(pkg, &mut scan);
         }
         scan
     };
+    FREEZE_TIMES.with(|slot| slot.set(FreezeTimes {
+        scan: scan_start.elapsed(), ..Default::default()
+    }));
     if scan_start.elapsed() >= Duration::from_millis(25) {
-        backup_scope::log_restart_boundary(format_args!(
+        backup_scope::log_restart_boundary(log::Level::Warn, format_args!(
             "CGFREEZER_GUARD_STAGE_SLOW stage=freeze-scan target={} elapsedUs={}",
             target.is_some(),
             scan_start.elapsed().as_micros()
@@ -4144,7 +5456,12 @@ fn freeze_package_pass(
                 .map(|v| (v, parse_scan_csv_item_rs(v))),
         );
     let mut departed = 0;
+    let mut removal_end = None;
     let mut owned: Vec<(KillTarget, String)> = Vec::new();
+    let parallel = scan.count > 1 && cgfb_ensure_global(false) == CgFreezeBackend::V2;
+    let mut pending = Vec::new();
+    let mut fatal = false;
+    let until = start + Duration::from_millis(timeout_ms as u64);
     for (item, parsed) in freeze_items {
         if freeze_peer_closed() {
             break;
@@ -4163,19 +5480,66 @@ fn freeze_package_pass(
         // for read-only controller discovery. All receipts and mutations
         // below still require fresh, full snapshots (including before and
         // after attach). Forked workers cannot share this optimization.
+        let discover_at = Instant::now();
+        let mut specializing = false;
         let discovery = if local_snapshot {
             scan.identities.get(&t.pid).cloned()
         } else {
-            snapshot_package_target(t.pid, pkg, user_id)
+            snapshot_observed(t.pid, pkg, user_id, None, |name| {
+                specializing = name == "<pre-initialized>";
+            }).ok()
         };
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
         let mut discovery_watch = None;
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
         let discovery = discovery.or_else(|| {
             let old = scan.identities.get(&t.pid)?;
+            if refresh && target.is_none()
+                && scanned_member_rename(old, &t, pkg, user_id, specializing)
+                && !freeze_peer_closed() && !cgroup_lease::blocked()
+            {
+                // Discovery has not authorized a mutation on this member.
+                // A forked package reader may not have a local Scope. In
+                // either case wait only for publication, then reconstruct a
+                // complete, fresh inventory independently of the event.
+                let owner = backup_scope::scanned_member_owner(old);
+                let since = Instant::now();
+                let backend = cgfb_select_for_pid(t.pid, false);
+                if !matches!(backend, CgFreezeBackend::V1 | CgFreezeBackend::V2) {
+                    return None;
+                }
+                let pending = || !freeze_peer_closed() && !cgroup_lease::blocked()
+                    && read_proc_start_time(t.pid) == Some(old.start_time)
+                    && parse_status_uid_c(t.pid) == old.uid
+                    && read_cmdline_c(t.pid, 512).as_deref() == Some("<pre-initialized>");
+                if pending() {
+                    task_rename_events::wait_publication(t.pid, until, pending);
+                }
+                let fresh = scan_package_rows(pkg, user_id, false, None, false, true);
+                let current = fresh.identities.get(&t.pid)?;
+                if fresh.rc != 0 || fresh.count as usize != fresh.identities.len()
+                    || !old.same_as(current) || freeze_peer_closed() || cgroup_lease::blocked()
+                    || backup_scope::scanned_member_owner(current) != owner
+                    || cgfb_select_for_pid(t.pid, false) != backend
+                    || Instant::now() >= until
+                {
+                    return None;
+                }
+                let current = snapshot_package_target(t.pid, pkg, user_id)
+                    .filter(|now| old.same_as(now))?;
+                discovery_watch = Some((since.elapsed(), None));
+                return Some(current);
+            }
+            if !refresh && target.is_none() && freezer_sessions::start::initial_main(old) {
+                let since = Instant::now();
+                let (current, watch) = resume_exact_name(old, start, Duration::from_millis(timeout_ms as u64))?;
+                discovery_watch = Some((since.elapsed(), watch));
+                println!("CGFREEZER_RESTORE_RENAME verified=true");
+                return Some(current);
+            }
             if !refresh
                 || reader.is_none()
-                || old.process != pkg
+                || old.process.split(':').next() != Some(pkg)
                 || target != Some((t.pid, old.start_time))
             {
                 return None;
@@ -4198,21 +5562,34 @@ fn freeze_package_pass(
                 identity
             }
             _ if refresh
-                && scan.identities.get(&t.pid).is_some_and(|old| {
-                    old.uid == t.uid
-                        && old.process == t.process
-                        && departed_pid(t.pid, Some(old.start_time))
-                }) =>
+                && discovery_departed(&t, scan.identities.get(&t.pid), target.is_none(), until) =>
             {
                 departed += 1;
                 continue;
             }
             _ => {
                 failed += 1;
-                println!(
-                    "CGFREEZER_FREEZE_PKG_ENTRY ok=false pid={} reason=identity_unverified",
-                    t.pid
-                );
+                // The first scan may have observed the full main name just
+                // before Android switched argv to <pre-initialized>. A hint
+                // identifies only that birth, never a freeze receipt.
+                let prior = scan.identities.get(&t.pid).filter(|old| {
+                    specializing && refresh && target.is_none() && scan.count == 1 && old.process == pkg
+                        && old.uid == t.uid && old.process == t.process
+                        && read_proc_start_time(t.pid) == Some(old.start_time)
+                        && parse_status_uid_c(t.pid) == old.uid
+                        && read_proc_start_time(t.pid) == Some(old.start_time)
+                });
+                if refresh {
+                    backup_scope::log_restart_boundary(log::Level::Warn, format_args!(
+                        "CGFREEZER_DISCOVERY_REFUSED pid={} targeted={} placeholder={} exactScan={} count={}",
+                        t.pid, target.is_some(), specializing, prior.is_some(), scan.count));
+                }
+                if let Some(old) = prior {
+                    println!("CGFREEZER_FREEZE_PKG_ENTRY ok=false pid={} reason=identity_unverified package={} user={} uid={} process={} startTime={} mutation=false specialization=true",
+                        t.pid, pkg, user_id, old.uid, pkg, old.start_time);
+                } else {
+                    println!("CGFREEZER_FREEZE_PKG_ENTRY ok=false pid={} reason=identity_unverified", t.pid);
+                }
                 continue;
             }
         };
@@ -4221,6 +5598,7 @@ fn freeze_package_pass(
         // v1_capture/v1_before snapshots taken ahead of cmd_freeze_pid().
         // Both report paths must describe the same instant, including on
         // hybrid kernels. Mutating code still reopens the live controller.
+        charge(|t| t.scan += discover_at.elapsed());
         let controllers = File::open(format!("/proc/{}/cgroup", t.pid))
             .ok()
             .and_then(|file| {
@@ -4247,6 +5625,10 @@ fn freeze_package_pass(
                 v2_before_frozen = parse_events_value(&ev, "frozen");
             }
         }
+        let owned_before = refresh && target.is_none() && (v2_before_freeze, v2_before_frozen) == ('1','1')
+            && v2_path.as_ref().is_some_and(|p| cgroup_lease::owns_frozen_leaf(
+                t.pid, t.uid, identity.start_time, p));
+        let no_v1_controller = v1_rel.is_none();
         let v1_capture = v1_rel.and_then(capture_v1_restore_rel);
         // The framework may clear a child's request while our UID ancestor
         // still holds it. This observation owns no per-PID thaw or Binder state.
@@ -4264,12 +5646,49 @@ fn freeze_package_pass(
                         already += 1;
                         println!("CGFREEZER_FREEZE_PKG_ENTRY ok=true package={} user={}{} backend=v2 path={} beforeFreeze=0 beforeFrozen=1 inheritedManaged=true mutation=false scopeToken={} parent={} rc=0",
                                  shell_sanitize(pkg), user_id, identity.fields(), shell_sanitize(&path.to_string_lossy()), token, shell_sanitize(&parent.to_string_lossy()));
-                    } else if departed_pid(t.pid, Some(identity.start_time)) {
+                    } else if departed_pid(t.pid, Some(identity.start_time))
+                        || (target.is_none() && scan.identities.get(&t.pid).is_some_and(|old| old.same_as(&identity))
+                            && inherited_exit(&identity, until))
+                    {
                         departed += 1;
                     } else {
                         failed += 1;
+                        if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+                            guard_profile(format_args!(
+                                "CGFREEZER_INHERITED_REJECT targeted={} exact={} same={} state={}",
+                                target.is_some(), scan.identities.get(&t.pid).is_some_and(|old| old.same_as(&identity)),
+                                read_proc_start_time(t.pid) == Some(identity.start_time), proc_state_char_rs(t.pid)));
+                        }
                         println!("CGFREEZER_FREEZE_PKG_ENTRY ok=false pid={} reason=inherited_identity_changed", t.pid);
                     }
+                    continue;
+                }
+            }
+        }
+        // Only after inherited coverage was ruled out. A dying v2 leaf
+        // can lose either the request or the effective bit first. The
+        // mismatch never proves ownership. Resolve departure during
+        // discovery, before issuing any request or touching a lease. A live
+        // task, reused PID or surviving leaf gets no exemption.
+        if refresh && target.is_none() && no_v1_controller
+            && probe_v2_departure((v2_before_freeze, v2_before_frozen), owned_before)
+            && !freeze_peer_closed() && cgroup_lease::enabled() && !cgroup_lease::blocked()
+            && scan.identities.get(&t.pid).is_some_and(|old| old.same_as(&identity))
+        {
+            if let Some(leaf) = v2_path.as_deref().and_then(Path::parent)
+                .filter(|p| p.ends_with(format!("uid_{}/pid_{}", t.uid, t.pid)))
+            {
+                let stop = *removal_end.get_or_insert_with(||
+                    until.min(Instant::now() + Duration::from_millis(96)));
+                // Keep any live member on the ordinary path. Only cleanup
+                // after actual departure may use the remaining package budget.
+                let probe = stop.min(Instant::now() + Duration::from_millis(12));
+                if wait_v2_leaf_departure(&identity, leaf, probe, stop) {
+                    departed += 1;
+                    if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+                        guard_profile(format_args!("CGFREEZER_V2_PREWRITE_GONE prior={v2_before_freeze}{v2_before_frozen} owned={owned_before} doubleEnoent=true"));
+                    }
+                    println!("CGFREEZER_REFRESH_TRANSITION_EXIT pid={} mutation=false", t.pid);
                     continue;
                 }
             }
@@ -4301,6 +5720,19 @@ fn freeze_package_pass(
             );
             continue;
         }
+        // Record the independently discovered birth before Binder. This
+        // grants no receipt and cannot cover a writer or a sibling scope.
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        if refresh && target.is_none()
+            && v2_before_freeze == '0' && v2_before_frozen == '0'
+            && cgfb_select_for_pid(t.pid, false) == CgFreezeBackend::V2
+            && scan.identities.get(&t.pid).is_some_and(|prior| {
+                backup_scope::track_scanned_member(prior, &identity)
+            })
+        {
+            backup_scope::log_restart_boundary(log::Level::Info, format_args!(
+                "CGFREEZER_SCAN_PENDING pid={} birth={}", t.pid, identity.start_time));
+        }
         EXPECTED_FREEZE.with(|slot| *slot.borrow_mut() = Some(identity.clone()));
         let opening = if target == Some((t.pid, identity.start_time)) {
             reader.take()
@@ -4308,21 +5740,83 @@ fn freeze_package_pass(
             None
         };
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-        let leaf_timeout = if discovery_watch.is_some() {
+        let leaf_timeout = if discovery_watch.is_some() || (parallel && refresh) {
             timeout_ms.saturating_sub(start.elapsed().as_millis() as i64)
         } else {
             timeout_ms
         };
         #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
         let leaf_timeout = timeout_ms;
+        let issued = pending.len();
+        // The ordinary entry check (and all subsequent checks) still takes
+        // its own snapshot. Never reinterpret rc=15 or replay a move.
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        let leaf_timeout = if refresh && scan.count == 1 && t.process == pkg
+            && observe_v1_candidate(target, local_snapshot, identity.pid, identity.start_time)
+            && v1_capture.as_ref().is_some_and(|(_, state)| matches!(state, '0' | '-'))
+            && scan.identities.get(&t.pid).is_some_and(|old| old.same_as(&identity))
+            && cgfb_ensure_global(false) == CgFreezeBackend::V1
+            && cgroup_lease::enabled() && !cgroup_lease::blocked() && !freeze_peer_closed()
+            && backup_scope::backup_publication_owner(&identity).is_some()
+            && fresh_v1_main(task_rename_events::boot_us(), identity.start_time,
+                unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+        {
+            observe_v1_publication(&identity, until, local_snapshot);
+            leaf_timeout.min(until.saturating_duration_since(Instant::now()).as_millis() as i64)
+        } else { leaf_timeout };
+        // A just-released v2 child can briefly expose the package name
+        // before reverting to <pre-initialized>. Give it a bounded chance
+        // to do so before Binder. Never retry a post-mutation failure here.
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        let leaf_timeout = if refresh && rescan && target.is_none() && !local_snapshot
+            && scan.count == 1 && scan.identities.len() == 1 && t.process == pkg
+            && (v2_before_freeze, v2_before_frozen) == ('0', '0')
+            && scan.identities.get(&t.pid).is_some_and(|old| old.same_as(&identity))
+            && cgroup_lease::enabled() && !cgroup_lease::blocked() && !freeze_peer_closed()
+        {
+            if let Some(parked) = backup_scope::parked_publication_hint(&identity)
+                .filter(|_| cgfb_select_for_pid(t.pid, false) == CgFreezeBackend::V2)
+            {
+                let before = Instant::now();
+                let end = parked_observation_end(before, parked, until);
+                let changed = observe_publication_until(&identity, end);
+                if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+                    guard_profile(format_args!("CGFREEZER_PARK_WINDOW elapsedUs={} windowUs={} changed={changed}",
+                        before.saturating_duration_since(parked).as_micros(), before.elapsed().as_micros()));
+                }
+                leaf_timeout.min(until.saturating_duration_since(Instant::now()).as_millis() as i64)
+            } else { leaf_timeout }
+        } else { leaf_timeout };
+        let mut gate = EntryGate::default();
         let rc = if leaf_timeout <= 0 {
             10
+        } else if parallel && freeze_identity_valid(t.pid) && !freeze_peer_closed()
+            && cgfb_select_for_pid(t.pid, true) == CgFreezeBackend::V2
+        {
+            // The full scan and independent discovery must agree. Carry
+            // only a wait deadline, never another process's authority.
+            let child_until = (refresh && target.is_none() && !local_snapshot
+                && scan.identities.get(&t.pid).is_some_and(|old| old.same_as(&identity)))
+                .then_some(until);
+            let code = checked_v2_attempt(t.pid, leaf_timeout, true, opening,
+                Some((&mut pending, identity.clone(), (v2_before_freeze, v2_before_frozen), child_until)));
+            // Complete the durable slot before preparing the next PID. Its
+            // deferred warning belongs exclusively to the issued leaf.
+            let slot = timed(cgroup_lease::finish_slot, |t, d| t.lease += d);
+            let warning = cgroup_lease::finish_warning(code);
+            if slot.is_err() || warning.is_err() {
+                cgroup_lease::block("batch_leaf_publish_failed");
+                74
+            } else { code }
         } else {
-            freeze_pid_with_reader(t.pid, leaf_timeout, opening, v1_capture.as_ref())
+            let rename_until = (refresh && !inline_v1 && target.is_none()
+                && scan.identities.get(&t.pid)
+                    .is_some_and(|prior| prior.same_as(&identity))).then_some(until);
+            freeze_pid_with_reader(t.pid, leaf_timeout, opening, v1_capture.as_ref(), rename_until, &mut gate)
         };
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
         if let Some((elapsed, _watch)) = discovery_watch {
-            backup_scope::log_restart_boundary(format_args!(
+            backup_scope::log_restart_boundary(log::Level::Info, format_args!(
                 "CGFREEZER_RENAME_RESUMED stage=discovery pid={} waitUs={} rc={rc}",
                 t.pid,
                 elapsed.as_micros()
@@ -4330,15 +5824,99 @@ fn freeze_package_pass(
         }
         EXPECTED_FREEZE.with(|slot| *slot.borrow_mut() = None);
         if rc == 74 {
-            return 74;
+            fatal = true;
+            break;
         }
-        if rc != 0 && refresh && departed_pid(t.pid, Some(identity.start_time)) {
+        if pending.len() != issued { continue; }
+        // Concurrent force-stop can drain several members between discovery
+        // and the first identity gate. Reconcile only this read-only refusal,
+        // not the entire package response. Keep all previous leases and let
+        // the normal departure path invalidate coverage and rescan the UID.
+        let mut probed_v2_exit = false;
+        if gate.can_check_v2_exit(rc) && refresh && target.is_none() && no_v1_controller
+            && cgfb_ensure_global(false) == CgFreezeBackend::V2
+            && !freeze_peer_closed() && cgroup_lease::enabled() && !cgroup_lease::blocked()
+            && scan.identities.get(&t.pid).is_some_and(|old| old.same_as(&identity))
+        {
+            if let Some(leaf) = v2_path.as_deref().and_then(Path::parent)
+                .filter(|p| p.ends_with(format!("uid_{}/pid_{}", t.uid, t.pid)))
+            {
+                // A prior member can consume the shared pre-write grace period.
+                // This read-only refusal gets its own window, never past the package deadline.
+                let stop = identity_exit_deadline(Instant::now(), until);
+                probed_v2_exit = true;
+                let gone = wait_v2_leaf_departure(&identity, leaf, stop, stop);
+                if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+                    guard_profile(format_args!("CGFREEZER_REFRESH_IDENTITY_EXIT mutation=false doubleEnoent={gone}"));
+                }
+                backup_scope::log_restart_boundary(log::Level::Info, format_args!(
+                    "CGFREEZER_REFRESH_IDENTITY_EXIT pid={} mutation=false doubleEnoent={gone}", t.pid));
+                if gone {
+                    departed += 1;
+                    continue;
+                }
+            }
+        }
+        // During death argv may disappear just before the first controller
+        // check or at the v1 pre-move check. Both are read-only. Require the
+        // captured frozen group to be empty AND the original proc entry gone.
+        // Keep the original journal intact. No coverage or release is granted.
+        if gate.can_check_managed_exit(rc) && refresh && target.is_none() && !freeze_peer_closed()
+            && cgroup_lease::enabled() && !cgroup_lease::blocked()
+            && cgfb_ensure_global(false) == CgFreezeBackend::V1
+            && scan.identities.get(&t.pid).is_some_and(|old| old.same_as(&identity))
+            && v1_capture.as_ref().is_some_and(|(path, state)| {
+                let procs = Path::new(path);
+                if !procs.ends_with(format!("speedbackup_frozen_{}/cgroup.procs", t.pid)) {
+                    return false;
+                }
+                let retired = (*state == '0').then(||
+                    backup_scope::draining_v1(pkg, &identity, procs)).flatten();
+                let gone = if retired.is_some() {
+                    wait_v1_retirement(pkg, &identity, procs, until)
+                } else {
+                    *state == '1' && inherited_exit(&identity, until)
+                        && empty_v1_after_exit(t.pid, procs, Path::new(&format!("/proc/{}", t.pid)))
+                        && procs.parent().is_some_and(|dir|
+                            fs::read_to_string(dir.join("tasks")).is_ok_and(|s| s.trim().is_empty()))
+                };
+                if std::env::var_os("SB_GUARD_PROFILE").is_some() {
+                    guard_profile(format_args!(
+                        "CGFREEZER_V1_MANAGED_DRAIN state={state} retiring={} gone={gone} leader={} rc={rc}",
+                        retired.is_some(), proc_state_char_rs(t.pid)));
+                }
+                gone
+            }) && !freeze_peer_closed() && !cgroup_lease::blocked()
+        {
+            departed += 1;
+            println!("CGFREEZER_V1_MANAGED_EXIT pid={} mutation=false", t.pid);
+            continue;
+        }
+        // A single, non-mutating placeholder refusal needs a fresh scan,
+        // not a 160ms wait for the live publisher to die. Still recheck
+        // departure now. Never convert a refusal into a successful receipt.
+        if gate.identity_refused && std::env::var_os("SB_GUARD_PROFILE").is_some() {
+            if let Some((path, state)) = &v1_capture {
+                guard_profile(format_args!(
+                    "CGFREEZER_V1_GATE_REFUSED rc={rc} state={state} leader={} sameBirth={} matched={} managed={}",
+                    proc_state_char_rs(t.pid),
+                    read_proc_start_time(t.pid) == Some(identity.start_time),
+                    scan.identities.get(&t.pid).is_some_and(|old| old.same_as(&identity)),
+                    path.ends_with(&format!("/speedbackup_frozen_{}/cgroup.procs", t.pid))));
+            }
+        }
+        let retry_publication = gate.pre_attach_retry && target.is_none() && scan.count == 1;
+        // After a bounded v2 probe do not fall back to the instantaneous
+        // leader check: PID reuse or a surviving leaf is still a refusal.
+        if rc != 0 && refresh && !probed_v2_exit && discovery_departed(&t, Some(&identity),
+            !retry_publication && refresh_exit_candidate(&identity, target.is_none(), rc,
+                (v2_before_freeze, v2_before_frozen)), until) {
             departed += 1;
             continue;
         }
         if rc != 0 {
             failed += 1;
-            println!("CGFREEZER_FREEZE_PKG_ENTRY ok=false package={} user={} pid={} uid={} process={} rc={} reason=freeze_failed", shell_sanitize(pkg), user_id, t.pid, t.uid, shell_sanitize(&t.process), rc);
+            println!("CGFREEZER_FREEZE_PKG_ENTRY ok=false package={} user={} pid={} uid={} process={} rc={} reason=freeze_failed startTime={}", shell_sanitize(pkg), user_id, t.pid, t.uid, shell_sanitize(&t.process), rc, identity.start_time);
             continue;
         }
 
@@ -4351,6 +5929,46 @@ fn freeze_package_pass(
             let ev = read_file_c(&events_path_for_freeze(p).to_string_lossy(), MAX_TEXT)
                 .unwrap_or_default();
             v2_frozen = normalize_freeze(&rb) == '1' && parse_events_value(&ev, "frozen") == '1';
+        }
+        // A previously frozen, journalled v2 member can exit after the
+        // controller returns success but before we construct its row. Never
+        // synthesize a backend or a restore path. Require BOTH absences;
+        // leave every journal entry to its usual recovery path.
+        if !v2_frozen && owned_before && refresh && target.is_none() && no_v1_controller
+            && (v2_before_freeze, v2_before_frozen) == ('1', '1')
+            && cgroup_lease::enabled() && !cgroup_lease::blocked() && !freeze_peer_closed()
+            && scan.identities.get(&t.pid).is_some_and(|old| old.same_as(&identity))
+            && v2_path.as_ref().and_then(|p| p.parent()).is_some_and(|leaf| {
+                let Some(root) = leaf.parent() else { return false; };
+                if !leaf.ends_with(format!("uid_{}/pid_{}", t.uid, t.pid))
+                    || !root.parent().is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.is_dir()))
+                    || !wait_departure(t.pid, identity.start_time, until) { return false; }
+                // Android may reclaim the leaf after the process has exited.
+                // Keep the same deadline and require both independent ENOENTs.
+                // One bounded removal budget for all already-owned leaves.
+                // kernfs may not support an unlink watch. A poll wakeup or
+                // disappearance of only one path never certifies departure.
+                let stop = *removal_end.get_or_insert_with(||
+                    until.min(Instant::now() + Duration::from_millis(96)));
+                cgroup_lease::wait_for_unlink(leaf, stop);
+                for ms in [1, 2, 4, 8, 16, 32, 33] {
+                    if Instant::now() >= stop || cgroup_lease::blocked() || freeze_peer_closed() { break; }
+                    match fs::symlink_metadata(format!("/proc/{}", t.pid)) {
+                        Ok(_) if read_proc_start_time(t.pid) == Some(identity.start_time) => (),
+                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                            if fs::symlink_metadata(leaf).is_err() { break; }
+                        }
+                        _ => return false,
+                    }
+                    std::thread::sleep(Duration::from_millis(ms).min(stop.saturating_duration_since(Instant::now())));
+                }
+                fs::symlink_metadata(leaf).is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT))
+                    && fs::symlink_metadata(format!("/proc/{}", t.pid))
+                        .is_err_and(|e| e.raw_os_error() == Some(libc::ENOENT))
+            }) && !cgroup_lease::blocked() && !freeze_peer_closed()
+        {
+            departed += 1;
+            continue;
         }
         if v2_frozen {
             backend = "v2";
@@ -4366,6 +5984,13 @@ fn freeze_package_pass(
             before_freeze = *v1_before;
             before_frozen = *v1_before;
         }
+        if backend == "unknown" && refresh {
+            // Never report a frozen member without a verified restore path.
+            failed += 1;
+            println!("CGFREEZER_FREEZE_PKG_ENTRY ok=false pid={} reason=missing_restore_path priorOwned={} priorRequest={} priorFrozen={} legacy={} noRetry=true",
+                t.pid, owned_before, v2_before_freeze, v2_before_frozen, !no_v1_controller);
+            continue;
+        }
         if before_freeze == '1' || before_frozen == '1' {
             already += 1;
         }
@@ -4378,6 +6003,28 @@ fn freeze_package_pass(
             shell_sanitize(pkg), user_id, identity.pid, identity.uid, shell_sanitize(&identity.process), backend, shell_sanitize(&restore_path), before_freeze, before_frozen, identity.start_time
         );
     }
+    package_poll::finish(pending, until, fatal, |identity, path, (prior, effective), rc| {
+        let pid = identity.pid;
+        if rc == 74 { fatal = true; return; }
+        if rc != 0 {
+            if refresh && discovery_departed(&ScanItem {
+                pid, uid: identity.uid, process: identity.process.clone(),
+            }, Some(&identity), refresh_exit_candidate(&identity, target.is_none(), rc, (prior, effective)), until) {
+                departed += 1;
+            } else {
+                failed += 1;
+                println!("CGFREEZER_FREEZE_PKG_ENTRY ok=false package={} user={} pid={} uid={} process={} rc={} reason=freeze_failed", shell_sanitize(pkg), user_id, pid, identity.uid, shell_sanitize(&identity.process), rc);
+            }
+            return;
+        }
+        if prior == '1' || effective == '1' { already += 1; }
+        else { owned.push((identity.clone(),path.to_string_lossy().into_owned())); }
+        frozen += 1;
+        println!("CGFREEZER_FREEZE_PKG_ENTRY ok=true package={} user={} pid={} uid={} process={} backend=v2 path={} beforeFreeze={} beforeFrozen={} startTime={} rc=0",
+            shell_sanitize(pkg), user_id, pid, identity.uid, shell_sanitize(&identity.process),
+            shell_sanitize(&path.to_string_lossy()), prior, effective, identity.start_time);
+    });
+    if fatal { return 74; }
     if freeze_peer_closed() {
         // Restore only this request's changes, never a pre-existing freeze.
         for (identity, path) in owned.iter().rev() {
@@ -4406,6 +6053,12 @@ fn freeze_package_pass(
         checked -= departed;
     }
     let ok = frozen > 0;
+    if !refresh {
+        let t = FREEZE_TIMES.with(|slot| slot.get());
+        println!("CGFREEZER_PHASES scanUs={} leaseUs={} binderUs={} cgWriteUs={} waitFrozenUs={} leaseSyncUs={} packageUs={}",
+            t.scan.as_micros(), t.lease.as_micros(), t.binder.as_micros(),
+            t.write.as_micros(), t.wait.as_micros(), t.sync.as_micros(), start.elapsed().as_micros());
+    }
     println!(
         "CGFREEZER_FREEZE_PKG_DONE ok={} package={} user={} scanned={} checked={} frozen={} alreadyFrozen={} failed={} reason={} requestAtomic=true transactionalRollback=false elapsedMs={}",
         ok, shell_sanitize(pkg), user_id, scan.count, checked, frozen, already, failed,
@@ -4451,15 +6104,22 @@ impl KillTarget {
 /// (starttime), counted from after the last ')' to survive process names
 /// containing spaces/parens.
 fn read_proc_start_time(pid: i32) -> Option<u64> {
+    proc_birth_state(pid).map(|(birth, _)| birth)
+}
+
+// Both fields are from the same bounded record. Never share a record
+// across PID checks, mutation, kernel acknowledgement or a new event.
+fn proc_birth_state(pid: i32) -> Option<(u64, char)> {
     if pid <= 0 {
         return None;
     }
     let mut storage = [0u8; 4096];
     let buf = read_proc_bounded(File::open(format!("/proc/{pid}/stat")).ok()?, &mut storage)?;
-    speedbackup_native_rs::proc_stat::starttime(&String::from_utf8_lossy(buf))?
-        .parse::<u64>()
-        .ok()
-        .filter(|v| *v > 0)
+    let text = String::from_utf8_lossy(buf);
+    let mut fields = speedbackup_native_rs::proc_stat::split(&text)?.1.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let birth = fields.nth(18)?.parse::<u64>().ok().filter(|v| *v > 0)?;
+    Some((birth, state))
 }
 
 /// Validate the Android user and package identity, then record the process
@@ -4487,6 +6147,12 @@ fn snapshot_observed(
     expected_uid: Option<i32>,
     rejected: impl FnOnce(&str),
 ) -> Result<KillTarget, i32> {
+    snapshot_with_state(pid, pkg, user_id, expected_uid, rejected).map(|(target, _)| target)
+}
+fn snapshot_with_state(
+    pid: i32, pkg: &str, user_id: i32, expected_uid: Option<i32>,
+    rejected: impl FnOnce(&str),
+) -> Result<(KillTarget, char), i32> {
     if pid <= 0 || !is_valid_pkg_name(pkg) || user_id < 0 {
         return Err(-1);
     }
@@ -4507,13 +6173,8 @@ fn snapshot_observed(
         rejected(&process);
         return Err(-4);
     }
-    let start_time = read_proc_start_time(pid).filter(|v| *v > 0).ok_or(-5)?;
-    Ok(KillTarget {
-        pid,
-        uid,
-        start_time,
-        process,
-    })
+    let (start_time, state) = proc_birth_state(pid).ok_or(-5)?;
+    Ok((KillTarget { pid, uid, start_time, process }, state))
 }
 
 #[test]
@@ -4536,7 +6197,7 @@ fn rejected_argv_observation_cannot_authorize_a_target() {
 fn direct_binder_fd_is_consumed_once_without_a_counter_snapshot() {
     let file = File::open("/dev/null").unwrap();
     let mut opening = BinderRead::Direct(Some(LeafBinder {
-        fd: file.into(),
+        fd: std::sync::Arc::new(file.into()),
         dev: "/dev/null",
     }));
     let (_, counters) = opening.receive(1).unwrap();
@@ -4593,7 +6254,7 @@ fn collect_package_targets(pkg: &str, user_id: i32) -> TargetScan {
             return out;
         }
     };
-    for &task in &entries.tasks {
+    for &task in entries.tasks.iter() {
         let pid = task.pid;
         match entries.name(task, pkg) {
             Ok(Some(_)) => {}
@@ -5089,6 +6750,112 @@ fn render_kill_target_pids(targets: &[KillTarget]) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
+// Only schedules the next full scan. An exit event never authorizes a signal
+// or changes the outcome of the mandatory final package/user scan.
+fn kill_target_departed(target: &KillTarget) -> bool {
+    match read_proc_start_time(target.pid) {
+        Some(birth) => birth != target.start_time,
+        None => fs::metadata(format!("/proc/{}", target.pid))
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound),
+    }
+}
+
+fn poll_kill_exits(
+    fds: &mut [DaemonPollFd],
+    until: Instant,
+    mut confirm: impl FnMut(usize) -> bool,
+) -> bool {
+    // A first exit must not consume another kill pass while siblings are
+    // still exiting. Retire each ready fd once under a single absolute limit.
+    while fds.iter().any(|fd| fd.fd >= 0) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        let rc = unsafe { poll(fds.as_mut_ptr(), fds.len(), ms) };
+        if rc < 0 && errno_now() == EINTR {
+            continue;
+        }
+        if rc <= 0 {
+            return false;
+        }
+        for (index, fd) in fds.iter_mut().enumerate() {
+            if fd.fd < 0 || fd.revents == 0 {
+                continue;
+            }
+            if fd.revents & !(POLLIN | POLLHUP) != 0 || !confirm(index) {
+                return false;
+            }
+            fd.fd = -1;
+        }
+    }
+    true
+}
+
+fn wait_kill_exits(targets: &[KillTarget], deadline: Instant, slice_ms: u64) {
+    let until = deadline.min(Instant::now() + Duration::from_millis(slice_ms));
+    let mut pending = Vec::with_capacity(targets.len());
+    let mut fds = Vec::with_capacity(targets.len());
+    let mut complete = true;
+    for target in targets {
+        if Instant::now() >= until {
+            return;
+        }
+        let event = ExitEvent::open(target.pid);
+        if kill_target_departed(target) {
+            continue;
+        }
+        let Some(event) = event else {
+            complete = false;
+            break;
+        };
+        fds.push(DaemonPollFd { fd: event.as_raw_fd(), events: POLLIN, revents: 0 });
+        pending.push((target, event));
+    }
+    // A perf hangup can mean only the leader exited. Unsupported monitors,
+    // invalid descriptors and uncertain hints keep the original timer budget.
+    if complete && poll_kill_exits(&mut fds, until, |i| {
+        let (target, event) = &pending[i];
+        !event.is_hint() || kill_target_departed(target)
+    }) {
+        return;
+    }
+    let remaining = until.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        std::thread::sleep(remaining);
+    }
+}
+
+#[test]
+fn kill_exits_do_not_advance_a_pass_on_the_first_pid() {
+    let (first, first_peer) = UnixStream::pair().unwrap();
+    let (last, last_peer) = UnixStream::pair().unwrap();
+    let mut fds = [&first, &last].map(|s| DaemonPollFd {
+        fd: s.as_raw_fd(), events: POLLIN, revents: 0,
+    });
+    drop(first_peer);
+    let limit = || Instant::now() + Duration::from_millis(100);
+    assert!(!poll_kill_exits(&mut fds, limit(), |i| {
+        assert_eq!(i, 0);
+        true
+    }));
+    assert_eq!(fds[0].fd, -1);
+    assert!(fds[1].fd >= 0);
+    drop(last_peer);
+    assert!(poll_kill_exits(&mut fds, limit(), |i| i == 1));
+}
+
+#[test]
+fn kill_exits_reject_unconfirmed_hints_and_expired_deadlines() {
+    let (reader, writer) = UnixStream::pair().unwrap();
+    let mut fds = [DaemonPollFd { fd: reader.as_raw_fd(), events: POLLIN, revents: 0 }];
+    drop(writer);
+    assert!(!poll_kill_exits(&mut fds, Instant::now(), |_| panic!("expired")));
+    assert!(!poll_kill_exits(&mut fds, Instant::now() + Duration::from_secs(1), |_| false));
+    assert_eq!(fds[0].fd, reader.as_raw_fd());
+}
+
 /// Faithful port of cmd_kill_package(): an event-pid-first optimization
 /// (immediately signal a specific triggering pid, e.g. from a death
 /// notification, before the general sweep), then up to max_passes rounds
@@ -5144,7 +6911,7 @@ pub(crate) fn cmd_kill_package(pkg: &str, user: i32, event_pid: i32, timeout_in:
                     sr.signaled || sr.disappeared, shell_sanitize(pkg), user, t.fields(), sr.method, sr.signaled, sr.disappeared, sr.identity_mismatch, sr.err
                 );
                 if sr.signaled {
-                    std::thread::sleep(Duration::from_millis(5));
+                    wait_kill_exits(std::slice::from_ref(&t), deadline, 5);
                 }
             }
             Err(snapshot_rc) => {
@@ -5192,9 +6959,7 @@ pub(crate) fn cmd_kill_package(pkg: &str, user: i32, event_pid: i32, timeout_in:
                 sr.signaled || sr.disappeared, shell_sanitize(pkg), user, pass, t.fields(), sr.method, sr.signaled, sr.disappeared, sr.identity_mismatch, sr.err
             );
         }
-        if Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        wait_kill_exits(&targets, deadline, 25);
     }
 
     let final_scan = collect_package_targets(pkg, user);
@@ -5369,7 +7134,7 @@ pub(crate) fn cmd_kill_pid_list(user: i32, target: &str, sig: i32) -> i32 {
 fn uid_pids(uid: u32) -> io::Result<Vec<i32>> {
     let entries = proc_scan::Scan::new()?;
     let mut pids = Vec::new();
-    for &task in &entries.tasks {
+    for &task in entries.tasks.iter() {
         let Some(owner) = entries.owner(task)? else {
             continue;
         };
@@ -5492,6 +7257,50 @@ fn classify_wchan_freeze_kind(wchan: &str) -> &'static str {
     "not-frozen"
 }
 
+fn exact_v1_threads(pid: i32, mut threads: Vec<i32>, raw: &str) -> bool {
+    let Ok(mut members) = raw.split_ascii_whitespace().map(str::parse::<i32>)
+        .collect::<Result<Vec<_>, _>>() else { return false; };
+    threads.sort_unstable();
+    members.sort_unstable();
+    threads.contains(&pid) && threads == members
+}
+
+#[test]
+fn v1_wchan_needs_the_entire_thread_group() {
+    for raw in ["", "11", "11 12 13", "11 11", "bad", "12 13"] {
+        assert!(!exact_v1_threads(11, vec![11, 12], raw));
+    }
+    assert!(exact_v1_threads(11, vec![12, 11], "11\n12\n"));
+}
+
+// A freezable epoll waiter may keep its original wchan on Android 9.
+// A name or a cgroup path alone is never proof of task suspension.
+fn confirmed_v1_group(pid: i32, uid: i32, process: &str) -> Option<()> {
+    if pid <= 1 || process.is_empty() { return None; }
+    let group = format!("/speedbackup_frozen_{pid}");
+    if parse_v1_freezer_relpath(pid)? != group { return None; }
+    let pkg = process.split(':').next()?;
+    let target = snapshot_package_target(pid, pkg, uid / 100000)?;
+    if target.uid != uid || target.process != process { return None; }
+    let dir = PathBuf::from(find_v1_freezer_mount()?).join(group.strip_prefix('/')?);
+    let check = || {
+        fs::read_to_string(dir.join("freezer.state")).is_ok_and(|v| v.trim() == "FROZEN")
+            && fs::read_to_string(dir.join("cgroup.procs")).is_ok_and(|s| s.trim() == pid.to_string())
+    };
+    let before = fs::metadata(&dir).ok()?;
+    if !check() { return None; }
+    let threads = fs::read_dir(format!("/proc/{pid}/task")).ok()?
+        .map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if !exact_v1_threads(pid, threads, &fs::read_to_string(dir.join("tasks")).ok()?) {
+        return None;
+    }
+    let after = fs::metadata(&dir).ok()?;
+    (before.dev() == after.dev() && before.ino() == after.ino()
+        && check() && parse_v1_freezer_relpath(pid)? == group
+        && target.same_as(&snapshot_package_target(pid, pkg, uid / 100000)?)).then_some(())
+}
+
 fn wchan_kind_is_frozen(kind: &str) -> bool {
     kind == "v1" || kind == "v2"
 }
@@ -5547,6 +7356,9 @@ fn write_wchan_entry<W: Write>(args: WriteWchanEntryArgs<'_, W>) {
         wchan_raw
     };
     let kind = classify_wchan_freeze_kind(&wchan);
+    let kind = if matches!(kind, "unknown" | "not-frozen")
+        && confirmed_v1_group(pid, uid, process).is_some()
+    { "v1" } else { kind };
     stats.checked += 1;
     if wchan_kind_is_frozen(kind) {
         stats.frozen += 1;
@@ -5778,7 +7590,8 @@ const SIGINT_LOGD: c_int = 2;
 
 static G_RUNNING: AtomicBool = AtomicBool::new(true);
 extern "C" fn on_signal_logd(_sig: c_int) {
-    G_RUNNING.store(false, Ordering::Relaxed);
+    G_RUNNING.store(false, Ordering::Release);
+    subscription_watch::wake();
 }
 
 #[repr(C)]
@@ -5964,30 +7777,21 @@ fn emit_logd_event(args: EmitLogdEventArgs<'_>) {
         shell_sanitize(event_type), tag, user, pid, uid, shell_sanitize(proc), cache.pids.len(), cache.uid, shell_sanitize(reason));
 }
 
-/// Faithful port of cmd_watch_logd(): watches the Android EventLog
-/// (LOG_ID_EVENTS) via liblog.so's private android_logger_list_open/_read/
-/// _free ABI (accessed through dlopen/dlsym since there is no public C
-/// header for it), looking for am_proc_start (tag 30014) and am_proc_died
-/// (tag 30011) entries matching this package+user, to track the live pid
-/// set without polling /proc. This entire feature is Android-liblog
-/// specific and CANNOT be exercised on a non-Android host - there is no
-/// liblog.so, no logd, and no real EventLog here. Only the dlopen-failure
-/// graceful-exit path (reason=dlopen_liblog_failed) has actually been run;
-/// the binary TLV parsing and the tag 30014/30011 field-matching logic
-/// were translated field-for-field from c/cgfreezer.c and must be verified
-/// on a real device before being trusted.
-fn cmd_watch_logd(pkg: &str, user_id: i32, duration_ms: i64) -> i32 {
-    watch_logd_cursor(pkg, user_id, duration_ms, false)
+// SUBSCRIBE runs in a dedicated process with a separate SubscriptionWatch.
+// Only that process can block in liblog: peer loss or expiry terminates it
+// even if no more events arrive. The standalone CLI has no such watchdog.
+fn follow_logd(pkg: &str, user_id: i32, duration_ms: i64) -> i32 {
+    watch_logd_cursor(pkg, user_id, duration_ms, false, true)
 }
 #[test]
 #[ignore = "requires test app event injection"]
 fn legacy_logd_android() {
     assert_eq!(
-        watch_logd_cursor("local.speedbackup.picker1580", 0, 5000, true),
+        watch_logd_cursor("local.speedbackup.picker1580", 0, 5000, true, false),
         0
     );
 }
-fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) -> i32 {
+fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool, mut follow: bool) -> i32 {
     let start = Instant::now();
     let mut live_since = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6066,7 +7870,9 @@ fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) ->
     let logger_id_sym = c"android_logger_open".to_owned();
     let alloc_time_ptr = unsafe { dlsym(liblog, alloc_time_sym.as_ptr()) };
     let logger_id_ptr = unsafe { dlsym(liblog, logger_id_sym.as_ptr()) };
-    let open_since = |since: Duration| {
+    let open_since = |since: Duration, streaming: bool| {
+        let mode = if streaming { 0 } else { 0x800 }; // O_RDONLY or O_NONBLOCK
+
         if !legacy && !alloc_time_ptr.is_null() && !logger_id_ptr.is_null() {
             if let Ok(sec) = u32::try_from(since.as_secs()) {
                 let alloc_time: FnLoggerAllocTime = unsafe { std::mem::transmute(alloc_time_ptr) };
@@ -6075,7 +7881,7 @@ fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) ->
                     sec,
                     nsec: since.subsec_nanos(),
                 };
-                let list = unsafe { alloc_time(0x800, when, 0) };
+                let list = unsafe { alloc_time(mode, when, 0) };
                 if !list.is_null() {
                     if !unsafe { open_id(list, LOG_ID_EVENTS) }.is_null() {
                         return (list, "timestamp");
@@ -6087,7 +7893,7 @@ fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) ->
             }
         }
         (
-            unsafe { logger_open(LOG_ID_EVENTS, 0x800, 2048, 0) },
+            unsafe { logger_open(LOG_ID_EVENTS, mode, 2048, 0) },
             "legacy-filter",
         )
     };
@@ -6097,7 +7903,11 @@ fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) ->
         signal(SIGINT_LOGD, on_signal_logd as *const () as usize);
     }
 
-    let (mut list, mut cursor) = open_since(live_since);
+    let (mut list, mut cursor) = open_since(live_since, follow);
+    if follow && list.is_null() {
+        follow = false;
+        (list, cursor) = open_since(live_since, false);
+    }
     if list.is_null() {
         println!(
             "CGFREEZER_LOGD_WATCH_DONE ok=false reason=open_events_failed elapsedMs={}",
@@ -6120,7 +7930,7 @@ fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) ->
     let mut recovery_failed = false;
     let mut reconnect_pending = false;
     let launch = live_since;
-    let mut seen = std::collections::HashMap::<(Duration, Vec<u8>), (usize, usize)>::new();
+    let mut seen = std::collections::BTreeMap::<(Duration, Vec<u8>), (usize, usize)>::new();
     let mut buf = vec![0u8; LOGGER_ENTRY_MAX_LEN + 1];
 
     while G_RUNNING.load(Ordering::Relaxed) {
@@ -6135,7 +7945,7 @@ fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) ->
             continue;
         }
         // NONBLOCK uses dumpAndClose. Each completed dump needs a fresh reader.
-        if ret == -EAGAIN || ret == 0 {
+        if !follow && (ret == -EAGAIN || ret == 0) {
             unsafe {
                 logger_free(list);
             }
@@ -6144,7 +7954,7 @@ fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) ->
             } else {
                 250
             }));
-            (list, cursor) = open_since(live_since);
+            (list, cursor) = open_since(live_since, follow);
             if list.is_null() {
                 recovery_failed = true;
                 break;
@@ -6160,6 +7970,9 @@ fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) ->
                 logger_free(list);
             }
             list = std::ptr::null_mut();
+            // EOF on a continuous reader is a gap, never a successful dump.
+            // Reconcile through the original cursor and gap notification.
+            follow = false;
             reconnects += 1;
             println!(
                 "CGFREEZER_LOGD_DISCONNECTED error={} reconnects={}",
@@ -6191,7 +8004,7 @@ fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) ->
                     *count = 0;
                     *time >= live_since
                 });
-                (list, cursor) = open_since(live_since);
+                (list, cursor) = open_since(live_since, follow);
                 if !list.is_null() {
                     break;
                 }
@@ -6271,6 +8084,13 @@ fn watch_logd_cursor(pkg: &str, user_id: i32, duration_ms: i64, legacy: bool) ->
             )
         {
             continue;
+        }
+        // A live reader may stay open for hours. Prune by the same replay
+        // horizon as the dump path, without losing same-timestamp multiplicity.
+        if follow {
+            while seen.first_key_value().is_some_and(|((time, _), _)| *time < live_since) {
+                seen.pop_first();
+            }
         }
         let (previous, count) = seen
             .entry((stamp, buf[4..payload_end].to_vec()))
@@ -6555,11 +8375,7 @@ fn daemon_child_add(
     }
     // The daemon cannot reap this child until it returns to the event loop.
     // Older kernels can leave the watch absent and still use waitpid.
-    let exit_watch = if command != "SUBSCRIBE" {
-        speedbackup_native_rs::ExitEvent::open(pid)
-    } else {
-        None
-    };
+    let exit_watch = speedbackup_native_rs::ExitEvent::open(pid);
     let command = command
         .chars()
         .take(63)
@@ -6669,6 +8485,36 @@ fn reap_children_nonblock(stats: &mut DaemonStats) {
     }
 }
 
+// An exit fd hints at waitpid readiness. A perf hangup may precede final
+// exit. Consume a level-triggered hint once to avoid starving the listener.
+fn child_hints(stats: &mut DaemonStats, ready: &[DaemonPollFd]) -> bool {
+    let mut changed = false;
+    for (child, fd) in stats.children.iter_mut().filter(|c| c.exit_watch.is_some()).zip(ready) {
+        if fd.revents != 0 {
+            child.exit_watch = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn drain_children(stats: &mut DaemonStats, deadline: Instant) {
+    loop {
+        reap_children_nonblock(stats);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if stats.children.is_empty() || left.is_zero() { return; }
+        let mut fds: Vec<_> = stats.children.iter().filter_map(|c| c.exit_watch.as_ref())
+            .map(|fd| DaemonPollFd { fd: fd.as_raw_fd(), events: 1, revents: 0 }).collect();
+        let slice = left.min(Duration::from_millis(10));
+        let rc = unsafe { poll(fds.as_mut_ptr(), fds.len(), slice.as_nanos().div_ceil(1_000_000) as i32) };
+        if rc > 0 {
+            child_hints(stats, &fds);
+        } else if rc < 0 && errno_now() != EINTR {
+            std::thread::sleep(slice.min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+}
+
 fn daemon_stop_children_bounded(stats: &mut DaemonStats) {
     reap_children_nonblock(stats);
     for child in &stats.children {
@@ -6676,21 +8522,13 @@ fn daemon_stop_children_bounded(stats: &mut DaemonStats) {
             kill(child.pid, SIGTERM_DAEMON);
         }
     }
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while stats.active_children() > 0 && Instant::now() < deadline {
-        reap_children_nonblock(stats);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    drain_children(stats, Instant::now() + Duration::from_millis(500));
     for child in &stats.children {
         unsafe {
             kill(child.pid, SIGKILL);
         }
     }
-    let deadline = Instant::now() + Duration::from_millis(200);
-    while stats.active_children() > 0 && Instant::now() < deadline {
-        reap_children_nonblock(stats);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    drain_children(stats, Instant::now() + Duration::from_millis(200));
     reap_children_nonblock(stats);
 }
 
@@ -6958,7 +8796,7 @@ fn handle_worker_to<W: Write>(args: &[String], out: &mut W, admitted: Option<Kil
                     if duration < 0 {
                         duration = 0;
                     }
-                    cmd_watch_logd(
+                    follow_logd(
                         args.get(1).map(String::as_str).unwrap_or(""),
                         parse_i(args.get(2), 0),
                         duration,
@@ -7015,7 +8853,7 @@ fn guard_stage<T>(stage: &str, action: impl FnOnce() -> T) -> T {
             25
         })
     {
-        backup_scope::log_restart_boundary(format_args!(
+        backup_scope::log_restart_boundary(log::Level::Warn, format_args!(
             "CGFREEZER_GUARD_STAGE_SLOW stage={stage} elapsedUs={}",
             elapsed.as_micros()
         ));
@@ -7030,7 +8868,7 @@ fn handle_parent(line: &str, stats: &DaemonStats, socket: &str) -> Option<(bool,
     let cmd = daemon_ascii_fields(line, 1).into_iter().next()?;
     match cmd {
         "SESSION_V1"=>Some((false,freezer_sessions::reply(socket,line))),
-        "SCOPE_OBSERVER_EVENT"|"SCOPE_PID_COVERED"|"SCOPE_PROCESS_DIED"|"SCOPE_BEGIN"|"SCOPE_END"|"ATTEMPT_STATUS"|"ATTEMPT_WRITER"|"ATTEMPT_BEGIN"|"ATTEMPT_FINISH"|"ATTEMPT_ABORT"=>{
+        "SCOPE_OBSERVER_EVENT"|"SCOPE_PID_COVERED"|"SCOPE_BEGIN"|"SCOPE_END"|"ATTEMPT_STATUS"|"ATTEMPT_WRITER"|"ATTEMPT_BEGIN"|"ATTEMPT_FINISH"|"ATTEMPT_ABORT"=>{
             // Only exact observer events may run alongside a checked worker
             // for a different exclusive scope. Reader and cleanup barriers
             // still see all mutations, including unscoped recovery.
@@ -7155,6 +8993,10 @@ fn daemon_owner_lock(socket_path: &str) -> io::Result<File> {
 
 // Do not replace a live socket from an older daemon that predates owner locks.
 fn daemon_socket_available(socket_path: &str) -> io::Result<bool> {
+    if socket_path.len() >= UNIX_SUN_PATH_MAX {
+        let (_dir, short) = crate::unixsock::scope_client::legacy_address(socket_path)?;
+        return daemon_socket_available(&short);
+    }
     match fs::symlink_metadata(socket_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e),
@@ -7195,8 +9037,25 @@ fn daemon_socket_available(socket_path: &str) -> io::Result<bool> {
     }
 }
 
+// Linux nice applies to the calling thread. Set it after affinity on
+// both the owner and the coordinator that spawns the event handlers.
+pub(super) fn prioritize_guard() {
+    unsafe { let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -10); }
+    // Only this runnable guard and its children, never a device policy.
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    proc_scan::scan_hint();
+}
+
 fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i32 {
-    if socket_path.is_empty() || socket_path.len() >= UNIX_SUN_PATH_MAX {
+    prioritize_guard();
+    let legacy = if socket_path.len() >= UNIX_SUN_PATH_MAX && inbox.is_some() {
+        match crate::unixsock::scope_client::legacy_address(socket_path) {
+            Ok(pair) => Some(pair),
+            Err(_) => return 2,
+        }
+    } else { None };
+    let address = legacy.as_ref().map_or(socket_path, |(_, s)| s.as_str());
+    if address.is_empty() || address.len() >= UNIX_SUN_PATH_MAX {
         println!("CGFREEZER_DAEMON_START ok=false reason=bad_socket_path");
         return 2;
     }
@@ -7210,7 +9069,7 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
             return 6;
         }
     };
-    match daemon_socket_available(socket_path) {
+    match daemon_socket_available(address) {
         Ok(true) => {}
         Ok(false) => {
             println!("CGFREEZER_DAEMON_START ok=false reason=already_running");
@@ -7255,12 +9114,12 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
         );
         return 3;
     }
-    let _ = fs::remove_file(socket_path); // Only stale sockets, under the lifetime owner lock.
+    let _ = fs::remove_file(address); // Only stale sockets, under the lifetime owner lock.
     let mut addr = SockAddrUn {
         sun_family: C_AF_UNIX as u16,
         sun_path: [0; UNIX_SUN_PATH_MAX],
     };
-    for (i, &b) in socket_path.as_bytes().iter().enumerate() {
+    for (i, &b) in address.as_bytes().iter().enumerate() {
         addr.sun_path[i] = b as c_char;
     }
     // This daemon is single-threaded at startup. Restrict creation permissions
@@ -7313,7 +9172,19 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
     }
 
     let mut stats = DaemonStats::default();
-    cgfb_ensure_global(inbox.is_none());
+    let detected = cgfb_ensure_global(inbox.is_none());
+    if matches!(detected, CgFreezeBackend::V1 | CgFreezeBackend::V2) {
+        let _ = WARM_BACKEND.set((detected,
+            G_FREEZE_BACKEND_REASON.with(|v|v.borrow().clone()),
+            G_FREEZE_BACKEND_V1_MOUNT.with(|v|v.borrow().clone())));
+    }
+    if inbox.is_some() && matches!(detected, CgFreezeBackend::V1 | CgFreezeBackend::V2) {
+        proc_scan::prewarm();
+    }
+    if detected == CgFreezeBackend::V2 && inbox.is_some() {
+        WARM_OWNER.store(std::process::id(), Ordering::Release);
+        let _ = LeafBinder::open();
+    }
     let backend_probe_ms = G_FREEZE_BACKEND_PROBE_MS.with(|c| *c.borrow());
     let (backend_preferred, backend_reason) = preferred_backend();
     if inbox.is_none(){println!("CGFREEZER_DAEMON_START ok=true pid={} socket={} protocol={} parentControl=true backendPreferred={} backendReason={} backendProbeMs={}",
@@ -7327,6 +9198,8 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
     if let Some(bus)=inbox.as_mut(){bus.ready();}
     let mut deferred: Option<(i32, local_core::Reply, String, Instant)> = None;
     let mut lease_owner_check = Instant::now();
+    let mut owner_watch = cgroup_lease::external_owner_watch();
+    let mut owner_hint = owner_watch.is_some(); // close open-vs-exit race
     let mut prefer_local=true;
     while G_RUNNING.load(Ordering::Relaxed) {
         reap_children_nonblock(&mut stats);
@@ -7334,7 +9207,7 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
             if let Err(e) = guard_stage("scope-service", || {
                 backup_scope::service(stats.active_mutators() == 0)
             }) {
-                backup_scope::log_restart_boundary(format_args!(
+                backup_scope::log_restart_boundary(log::Level::Error, format_args!(
                     "CGFREEZER_UID_GUARD_SERVICE_FAILED error={e}"
                 ));
                 cgroup_lease::block(&format!(
@@ -7351,7 +9224,8 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
                 ));
             }
         }
-        if lease_owner_check.elapsed() >= Duration::from_secs(1) {
+        if owner_hint || lease_owner_check.elapsed() >= Duration::from_secs(1) {
+            owner_hint = false;
             lease_owner_check = Instant::now();
             if cgroup_lease::owner_gone() {
                 // A prewarmed daemon can outlive a replaceable Root DEX JVM.
@@ -7382,8 +9256,12 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
                 cgfreezer_stderr(format_args!("CGFREEZER_SCOPE_WATCH_FAILED error={e}"));
             }
         }
+        let pending_begin = deferred.as_ref().and_then(|(_, _, line, since)| {
+            line.starts_with("SCOPE_BEGIN ").then_some(*since + Duration::from_millis(2))
+        });
         let resume = deferred.as_ref().is_some_and(|(pid, _, _, since)| {
             !stats.children.iter().any(|child| child.pid == *pid)
+                || pending_begin.is_some_and(|end| Instant::now() >= end)
                 || since.elapsed() >= Duration::from_secs(1)
         });
         let (mut stream, line, resumed) = if resume {
@@ -7416,6 +9294,10 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
             if let Some(bus)=inbox.as_ref(){
                 ready.push(DaemonPollFd{fd:bus.fd(),events:1,revents:0});
             }
+            let owner_index = ready.len();
+            if let Some(event) = &owner_watch {
+                ready.push(DaemonPollFd { fd: event.as_raw_fd(), events: 1, revents: 0 });
+            }
             let child_events = ready.len();
             ready.extend(
                 stats
@@ -7428,13 +9310,22 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
                         revents: 0,
                     }),
             );
-            let count = unsafe { poll(ready.as_mut_ptr(), ready.len(), 100) };
+            // 100ms remains the fail-safe for lost notifications, lease
+            // deadlines, epoch checks, stale v1 groups and unavailable pidfds.
+            let timeout = pending_begin.map_or(100, |end| {
+                end.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min(100) as i32
+            });
+            let count = unsafe { poll(ready.as_mut_ptr(), ready.len(), timeout) };
             if count <= 0 {
                 continue;
             }
             // Reap the finished workers and service pending UID scopes before
             // accepting another command that would otherwise see them as busy.
-            if ready[child_events..].iter().any(|fd| fd.revents != 0) {continue}
+            if owner_watch.is_some() && ready[owner_index].revents != 0 {
+                owner_hint = true;
+                owner_watch = None;
+            }
+            if child_hints(&mut stats, &ready[child_events..]) || owner_hint {continue}
             let local_ready=inbox.is_some() && ready[local_index].revents & 1 !=0;
             if local_ready && (prefer_local || ready[0].revents & 1 == 0){
                 prefer_local=false;
@@ -7506,6 +9397,18 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
                 cgroup_lease::block("request_boundary_recovery_or_watch_failed");
             }
         }
+        // Only the isolated CLI daemon forks mutating workers. Let the first
+        // short BEGIN retry wake on worker exit, without blocking STOP or
+        // granting admission. Resume through the exact original command checks.
+        if !resumed && deferred.is_none() && line.starts_with("SCOPE_BEGIN ") {
+            if let Some(child) = stats.children.iter().find(|child| {
+                child.exit_watch.is_some()
+                    && (child.command.starts_with("FREEZE") || child.command.starts_with("THAW"))
+            }) {
+                deferred = Some((child.pid, stream, line, Instant::now()));
+                continue;
+            }
+        }
         if !resumed && deferred.is_none() && line.starts_with("FREEZE_PKG_REFRESH ") {
             let fields = daemon_ascii_fields(&line, 9);
             if fields.len() == 8
@@ -7527,7 +9430,7 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
                 }) {
                     // No authorization is carried across the boundary.
                     // Replay through normal token, birth and lease checks.
-                    backup_scope::log_restart_boundary(format_args!(
+                    backup_scope::log_restart_boundary(log::Level::Warn, format_args!(
                         "CGFREEZER_REFRESH_DEFERRED pid={} worker={}",
                         fields[4], child.pid
                     ));
@@ -7568,7 +9471,15 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
                 continue;
             }
         }
+        if cmd_name == "SCOPE_BEGIN" {
+            // Both entry points already carry the owner decision. Recovery
+            // without a host stays on the original system policy.
+            crate::cpu_affinity::work_event();
+        }
         if let Some((stop, mut resp)) = handle_parent(&line, &stats, socket_path) {
+            if stop || matches!(cmd_name.as_str(), "SCOPE_BEGIN" | "SCOPE_END") {
+                backup_scope::cancel_pending();
+            }
             stats.direct += 1;
             if stop {
                 let before = stats.active_children();
@@ -7781,6 +9692,13 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
                     }
                 }
             }else{
+                if detected == CgFreezeBackend::V2 {
+                    if cmd_name == "FREEZE_SESSION" {
+                        backup_scope::prestart(&args);
+                    } else if cmd_name == "THAW_SESSION" {
+                        backup_scope::cancel_pending();
+                    }
+                }
                 local_core::operation(&mut stream,socket_path,&line,&args,admitted,&mut stats,class,cmd_start);
             }
             continue;
@@ -7790,7 +9708,10 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
         let mut stream=stream;
         let child = unsafe { fork() };
         if child == 0 {
+            // No lock or Arc access in the fork child, even before exec.
+            WARM_OWNER.store(0, Ordering::Release);
             drop(deferred.take());
+            drop(owner_watch.take());
             for record in &mut stats.children {
                 drop(record.exit_watch.take());
             }
@@ -7907,6 +9828,7 @@ fn cmd_daemon(socket_path: &str, mut inbox:Option<&mut local_core::Inbox>) -> i3
         close(listen_fd);
     }
     let _ = fs::remove_file(socket_path);
+    backup_scope::cancel_pending();
     daemon_stop_children_bounded(&mut stats);
     let parent_clean = backup_scope::abort_writers().is_ok() && backup_scope::release_all().is_ok();
     let clean =
@@ -8123,7 +10045,7 @@ fn main_rc(args: &[String]) -> i32 {
                 return 64;
             }
             let duration = parse_ms(args.get(4), 0).max(0);
-            cmd_watch_logd(args[2].as_str(), parse_i(args.get(3), 0), duration)
+            watch_logd_cursor(args[2].as_str(), parse_i(args.get(3), 0), duration, false, false)
         }
         "daemon" => {
             if args.len() < 3 {
@@ -8255,6 +10177,19 @@ mod subscription_cleanup_tests {
         assert_eq!(stats.active_children(), 0);
         assert_eq!(stats.classes[5].completed, 65);
         assert_eq!(stats.classes[5].failed, 0);
+    }
+    #[test]
+    fn exit_hint_cannot_remove_a_worker_or_authorize_scope() {
+        let mut stats = DaemonStats::default();
+        let (read, _write) = std::io::pipe().unwrap();
+        let pid = std::process::id() as i32;
+        daemon_child_add(&mut stats, pid, 1, Instant::now(), "FREEZE");
+        stats.children[0].exit_watch = Some(speedbackup_native_rs::ExitEvent::native(read.into()));
+        let fd = stats.children[0].exit_watch.as_ref().unwrap().as_raw_fd();
+        assert!(child_hints(&mut stats, &[DaemonPollFd { fd, events: 1, revents: 16 }]));
+        assert!(stats.scope_mutating(None));
+        assert!(stats.children[0].exit_watch.is_none());
+        assert_eq!(stats.active_children(), 1);
     }
     #[test]
     fn stop_receipt_cannot_claim_cleanup_with_children_remaining() {

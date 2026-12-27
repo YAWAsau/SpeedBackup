@@ -166,7 +166,7 @@ impl Drop for Stage {
 }
 pub(super) fn timeout() -> Duration {
     // An absolute ceiling, not an inactivity timer: a slow remote sink may apply backpressure.
-    let seconds = std::env::var("SPEEDBACKUP_ARCHIVE_TIMEOUT_SEC")
+    let seconds = crate::session_config::inputs().text_speedbackup_archive_timeout_sec()
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|s| (1..=604800).contains(s))
@@ -179,6 +179,7 @@ pub(super) fn index_stream(
     list: &std::path::Path,
     sink: Stdio,
 ) -> io::Result<()> {
+    crate::cpu_affinity::work_event();
     let mut tar = speedbackup_native_rs::archive_command("tar")?;
     tar.args(["--null", "--warning=no-file-ignored", "-cf", "-", "-C"])
         .arg(root)
@@ -290,6 +291,7 @@ pub(super) fn decode(
     use std::os::fd::AsRawFd;
     use std::os::fd::OwnedFd;
     cmd.stdout(Stdio::piped());
+    crate::cpu_affinity::work_event();
     let mut decoder = Stage::spawn(cmd)?;
     let output = decoder
         .child
@@ -406,7 +408,7 @@ pub(super) fn produce_bound(
                 tar.env("SPEEDBACKUP_TAR_WORKER", key);
             }
             let worker = binding.worker.is_some()
-                || std::env::var_os("SPEEDBACKUP_TAR_WORKER").is_some_and(|s| !s.is_empty());
+                || crate::session_config::inputs().os_speedbackup_tar_worker().is_some_and(|s| !s.is_empty());
             tar.env("SPEEDBACKUP_TAR_PROGRESS_KEY", binding.key).env(
                 "SPEEDBACKUP_TAR_PROGRESS_ORIGIN",
                 if worker { "" } else { binding.origin },
@@ -442,6 +444,7 @@ pub(super) fn produce_bound(
         producer.receipt("tar", tt, perf, code, ms())?;
         return Ok(code);
     }
+    crate::cpu_affinity::work_event();
     let params = Options::parse(
         [level, threads, small, limit, planned, enabled].map(|s| s.to_str().unwrap_or("")),
     );
@@ -450,7 +453,7 @@ pub(super) fn produce_bound(
         .stdout(out)
         .stderr(log.try_clone()?);
     if !debug.is_empty() {
-        let _=append(debug,format!("[{}] ZSTD_EFFECTIVE_PARAMS key={} level={} threads={} plannedBytes={} sizeHint={} source=existing-batch-plan\n",hms.to_string_lossy(),key.to_string_lossy(),params.level,params.threads,if planned.is_empty(){"unknown".into()}else{planned.to_string_lossy()},params.hint.map(|n|n.to_string()).unwrap_or_else(||"none".into())));
+        crate::sblog::at(std::path::Path::new(debug),true,||log::info!("[{}] ZSTD_EFFECTIVE_PARAMS key={} level={} threads={} plannedBytes={} sizeHint={} source=existing-batch-plan\n",hms.to_string_lossy(),key.to_string_lossy(),params.level,params.threads,if planned.is_empty(){"unknown".into()}else{planned.to_string_lossy()},params.hint.map(|n|n.to_string()).unwrap_or_else(||"none".into())));
     }
     pair_monitored(tar, zstd, perf, tt, zt, timeout(), monitor)
 }

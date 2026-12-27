@@ -68,7 +68,7 @@ fn read(path: &Path) -> io::Result<String> {
         .custom_flags(O_NOFOLLOW_NATIVE | O_NONBLOCK)
         .open(path)?;
     let m = file.metadata()?;
-    require(m.is_file() && m.uid() == 0 && m.nlink() == 1 && m.len() <= 512)?;
+    require(m.is_file() && m.uid() == 0 && m.nlink() == 1 && m.mode() & 0o022 == 0 && m.len() <= 512)?;
     let mut s = String::new();
     file.take(513).read_to_string(&mut s)?;
     require(s.len() <= 512)?;
@@ -134,6 +134,24 @@ pub(super) fn owner(run: &Path, value: &str) -> io::Result<()> {
             && read(&run.join("owner.identity"))? == identity(value)?,
     )
 }
+// Both run-scope finish and the legacy eventwait entry reach this boundary.
+// An owner PID check cannot stand in for a completed drain.
+pub(crate) fn retire_owned(run: &Path, value: &str) -> io::Result<()> {
+    retire_checked(run, value, None)
+}
+
+fn retire_checked(run: &Path, value: &str, pin: Option<&crate::unixsock::guard_pin::IdlePin>) -> io::Result<()> {
+    let pinned = run_dir(run)?;
+    let before = pinned.metadata()?;
+    owner(run, value)?;
+    let locks = run_recovery::retirement_locks(run)?;
+    owner(run, value)?;
+    let after = run_dir(run)?.metadata()?;
+    require(before.dev() == after.dev() && before.ino() == after.ino())?;
+    locks.verify(run, pin)?;
+    fs::remove_dir_all(run)
+}
+
 fn receipt(p: &Path, text: &str) -> io::Result<()> {
     let mut f = OpenOptions::new()
         .create_new(true)
@@ -181,28 +199,30 @@ fn create(root: &Path, value: &str) -> io::Result<PathBuf> {
     }
     Ok(run)
 }
-fn stale(dir: &Path) -> io::Result<bool> {
+// Keep the receipt in the ticket as well as the inode. A missing PID alone
+// cannot authorize recovery, and an owner change invalidates an earlier claim.
+fn stale_receipt(dir: &Path) -> io::Result<Option<String>> {
     let owner = read(&dir.join("owner.pid"))?;
-    let pid = pid(&owner)?;
-    if !Path::new(&format!("/proc/{pid}")).try_exists()? {
-        return Ok(true);
-    }
-    match read(&dir.join("owner.identity")) {
-        Ok(saved) => {
-            require(!saved.is_empty())?;
-            Ok(identity(&owner)? != saved)
+    let number = pid(&owner)?;
+    let saved = read(&dir.join("owner.identity"))?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let changed_boot = boot_changed(&saved, boot.trim()).ok_or(io::ErrorKind::InvalidData)?;
+    if !changed_boot && Path::new(&format!("/proc/{number}")).try_exists()? {
+        let actual = identity(&owner)?;
+        if actual == saved {
+            return Ok(None);
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            // With no birth receipt a live process cannot be distinguished from PID reuse.
-            Ok(false)
-        }
-        Err(e) => Err(e),
+        require(boot_changed(&actual, boot.trim()) == Some(false))?;
     }
+    Ok(Some(format!("{owner}:{saved}")))
 }
 fn ticket(dir: &Path) -> io::Result<String> {
-    let m = run_dir(dir)?.metadata()?;
-    require(stale(dir)?)?;
-    Ok(format!("{}:{}", m.dev(), m.ino()))
+    let pinned = run_dir(dir)?;
+    let m = pinned.metadata()?;
+    let saved = stale_receipt(dir)?.ok_or(io::ErrorKind::WouldBlock)?;
+    let now = run_dir(dir)?.metadata()?;
+    require(m.dev() == now.dev() && m.ino() == now.ino())?;
+    Ok(format!("{}:{}:{saved}", m.dev(), m.ino()))
 }
 fn list(current: &Path) -> io::Result<()> {
     for parent in [base(), legacy()] {
@@ -251,20 +271,153 @@ pub(super) mod blocks;
 mod run_recovery;
 
 fn locked_ticket(path: &Path, value: &str) -> io::Result<()> {
+    check_ticket_fd(path, value, 7)
+}
+
+fn check_ticket_fd(path: &Path, value: &str, fd: i32) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     unsafe extern "C" {
         fn flock(fd: i32, op: i32) -> i32;
     }
     let expected = Path::new("/data/misc/speedbackup-operation.lock").symlink_metadata()?;
-    let actual = fs::metadata("/proc/self/fd/7")?;
+    let actual = fs::metadata(format!("/proc/self/fd/{fd}"))?;
     require(
         expected.is_file() && expected.dev() == actual.dev() && expected.ino() == actual.ino(),
     )?;
     // Same inherited open description as the parent. A competing lock must fail.
-    require(unsafe { flock(7, 2 | 4) } == 0)?;
+    require(unsafe { flock(fd, 2 | 4) } == 0)?;
     let dir = run_dir(path)?;
-    require(dir.as_raw_fd() != 7 && ticket(path)? == value)
+    require(dir.as_raw_fd() != fd && ticket(path)? == value)
 }
+
+// Standalone Dex owners publish only in the current private root. A scan
+// result alone never grants retirement authority.
+pub(super) fn retire_idle_dex(path: &Path, value: &str, lock: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    if path.parent() != Some(base()) {
+        return Ok(false);
+    }
+    run_recovery::idle_dex(path, || check_ticket_fd(path, value, lock.as_raw_fd()))
+}
+
+pub(super) fn sweep_pending(path: &Path, value: &str, lock: &File,
+    sweep: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    run_recovery::sweep_pending(path, || check_ticket_fd(path, value, lock.as_raw_fd()), sweep)
+}
+
+// Not exported as a run-scope command. The controller retains the operation
+// lock across claim, worker drain, recovery, daemon shutdown and this call.
+pub(super) fn complete_recovery(path: &Path, value: &str, lock: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    check_ticket_fd(path, value, lock.as_raw_fd())?;
+    let locks = run_recovery::retirement_locks(path)?;
+    check_ticket_fd(path, value, lock.as_raw_fd())?;
+    locks.verify_recovered(path)?;
+    check_ticket_fd(path, value, lock.as_raw_fd())?;
+    fs::remove_dir_all(path)
+}
+// Called only under the operation lock after validating the stale run ticket.
+// PID records do not all carry a boot ID. Never replay even a parseable PID
+// record against a different kernel. Keep the old ledger with the run until
+// *all* recovery services succeed. A retry must not move a new recovery ledger.
+fn boot_changed(saved: &str, current: &str) -> Option<bool> {
+    fn uuid(s: &str) -> bool {
+        s.len() == 36 && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            14 => b == b'4',
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+            _ => b.is_ascii_digit() || matches!(b, b'a'..=b'f'),
+        })
+    }
+    let (boot, birth) = saved.split_once(':')?;
+    (uuid(boot) && uuid(current)
+        && birth.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == birth))
+        .then_some(boot != current)
+}
+fn prior_boot(saved: &str, current: &str) -> bool {
+    boot_changed(saved, current) == Some(true)
+}
+fn quarantine_old_freezer(run: &Path) -> io::Result<()> {
+    let dir = run.join(".cgroup_leases");
+    let archived = run.join(".cgroup_leases.previous_boot");
+    if !dir.try_exists()? || archived.try_exists()? { return Ok(()); }
+    let owner = run.join("owner.identity");
+    let Ok(saved) = read(&owner) else { return Ok(()) };
+    if !prior_boot(&saved, fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim()) {
+        return Ok(());
+    }
+    require(owner.symlink_metadata()?.mode() & 0o7777 == 0o600)?;
+    let pinned = private(&dir)?;
+    for item in fs::read_dir(&dir)? {
+        let m = item?.path().symlink_metadata()?;
+        require(m.is_file() && m.uid() == 0 && m.nlink() == 1 && m.mode() & 0o077 == 0)?;
+    }
+    let same = private(&dir)?.metadata()?;
+    require(same.dev() == pinned.metadata()?.dev() && same.ino() == pinned.metadata()?.ino()
+        && read(&owner)? == saved)?;
+    fs::rename(&dir, &archived)?;
+    private(run)?.sync_all()
+}
+#[test]
+fn old_boot_evidence_requires_complete_identity() {
+    let now = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let old = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    assert!(prior_boot(&format!("{old}:99"), now));
+    for bad in [format!("{now}:99"), format!("{old}:"), format!("{old}:0"),
+        format!("{old}:22:1"), "bad:1".into(), String::new()] {
+        assert!(!prior_boot(&bad,now));
+    }
+}
+#[test]
+#[ignore = "root Android fixture"]
+fn old_boot_empty_journals_are_isolated_once() -> io::Result<()> {
+    let run = temporary(&std::env::temp_dir(), "oldboot_")?;
+    let owner = run.join("owner.identity");
+    receipt(&owner, &identity(&std::process::id().to_string())?)?;
+    let dir = run.join(".cgroup_leases");
+    ensure(&dir, false)?;
+    for name in ["uid-10500.hold","123-1-2-3.lease"] { receipt(&dir.join(name), "")?; fs::write(dir.join(name), "")?; }
+    quarantine_old_freezer(&run)?;
+    assert!(dir.exists());
+    fs::write(&owner,"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:99")?;
+    std::os::unix::fs::symlink(&owner, dir.join("trap.lease"))?;
+    assert!(quarantine_old_freezer(&run).is_err());
+    fs::remove_file(dir.join("trap.lease"))?;
+    quarantine_old_freezer(&run)?;
+    assert!(!dir.exists() && run.join(".cgroup_leases.previous_boot/uid-10500.hold").exists());
+    ensure(&dir, false)?;
+    receipt(&dir.join("live.lease"), "current")?;
+    quarantine_old_freezer(&run)?;
+    assert_eq!(read(&dir.join("live.lease"))?, "current");
+    fs::remove_dir_all(run)
+}
+pub(super) fn finish(
+    path: &str, id: &str, debug: &str, pin: Option<&crate::unixsock::guard_pin::IdlePin>,
+) -> io::Result<()> {
+    let p = Path::new(path);
+    owner(p, id)?;
+    let root = p.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if !debug.is_empty() && private(Path::new(debug)).is_ok() {
+        if let Some(out) = Path::new(debug)
+            .join("native_run_tmpdir_facts.tsv")
+            .to_str()
+        {
+            let _ =
+                super::cmd_run_tmpdir_facts(&root.to_string_lossy(), out, Some(".run_"));
+        }
+    }
+    owner(p, id)?;
+    if let Some(verified) = pin {
+        retire_checked(p, id, Some(verified))?;
+    } else {
+        require(crate::eventwait::cleanup_owned(id, path) == 0)?;
+    }
+    require(!p.try_exists()?)?;
+    let _ = prune(root);
+    Ok(())
+}
+
 fn execute(args: &[String]) -> io::Result<()> {
     let [op, path, rest @ ..] = args else {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -286,30 +439,24 @@ fn execute(args: &[String]) -> io::Result<()> {
             println!("{}", run.display());
         }
         ("list", []) => list(p)?,
-        ("claim", [value]) => locked_ticket(p, value)?,
+        ("claim", [value]) => {
+            locked_ticket(p, value)?;
+            run_recovery::check_journals(p, false)?;
+            quarantine_old_freezer(p)?;
+        }
         ("apk", args) => apk_workspace::execute(p, args)?,
         ("release", args) => run_recovery::execute(p, args)?,
         ("recovered", [token]) => {
             locked_ticket(p, token)?;
+            // The controller has already drained workers and run every recovery.
+            // Keep guard and journal exclusion through the final receipt check.
+            let locks = run_recovery::retirement_locks(p)?;
+            locked_ticket(p, token)?;
+            locks.verify(p, None)?;
             fs::remove_dir_all(p)?;
         }
         ("check", [id]) => owner(p, id)?,
-        ("finish", [id, debug]) => {
-            owner(p, id)?;
-            let root = p.parent().ok_or(io::ErrorKind::InvalidInput)?;
-            if !debug.is_empty() && private(Path::new(debug)).is_ok() {
-                if let Some(out) = Path::new(debug)
-                    .join("native_run_tmpdir_facts.tsv")
-                    .to_str()
-                {
-                    let _ =
-                        super::cmd_run_tmpdir_facts(&root.to_string_lossy(), out, Some(".run_"));
-                }
-            }
-            owner(p, id)?;
-            require(crate::eventwait::cleanup_owned(id, path) == 0 && !p.try_exists()?)?;
-            let _ = prune(root);
-        }
+        ("finish", [id, debug]) => finish(path, id, debug, None)?,
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     }
     Ok(())
@@ -334,15 +481,24 @@ mod tests {
         let root = temporary(&std::env::temp_dir(), "scope_")?;
         let id = std::process::id().to_string();
         let dir = create(&root, &id)?;
-        assert!(!stale(&dir)?);
+        assert!(stale_receipt(&dir)?.is_none());
         let receipt = dir.join("owner.identity");
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        fs::write(&receipt, format!("{}:1", boot.trim()))?;
+        assert!(stale_receipt(&dir)?.is_some());
+        fs::write(&receipt, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:123\n")?;
+        assert!(stale_receipt(&dir)?.is_some());
+        // Even a PID guaranteed to be absent needs a complete receipt.
+        fs::write(dir.join("owner.pid"), "2147483647")?;
+        assert!(stale_receipt(&dir)?.is_some());
         fs::write(&receipt, "previous-boot:123\n")?;
-        assert!(stale(&dir)?);
+        assert!(stale_receipt(&dir).is_err());
         fs::write(&receipt, "")?;
-        assert!(stale(&dir).is_err());
+        assert!(stale_receipt(&dir).is_err());
         fs::remove_file(&receipt)?;
+        assert!(stale_receipt(&dir).is_err());
         std::os::unix::fs::symlink("owner.pid", &receipt)?;
-        assert!(stale(&dir).is_err());
+        assert!(stale_receipt(&dir).is_err());
         fs::write(root.join(".restore_media_space_skips"), "keep")?;
         fs::write(root.join(".restore_install_issues"), "")?;
         assert_eq!(prune(&root)?, 1);

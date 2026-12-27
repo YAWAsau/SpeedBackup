@@ -60,7 +60,7 @@ pub(super) fn token(mode: &str) -> io::Result<()> {
     )
 }
 
-pub(super) fn append(run: &Path, name: &str, source: Option<&str>, text: &str) -> io::Result<()> {
+pub(super) fn append(level: log::Level, run: &Path, name: &str, source: Option<&str>, text: &str) -> io::Result<()> {
     ensure(
         name.ends_with(".log")
             && !name.starts_with('.')
@@ -71,8 +71,13 @@ pub(super) fn append(run: &Path, name: &str, source: Option<&str>, text: &str) -
     let dest = run.join(name);
     let prefix = text.lines().map(redact).collect::<Vec<_>>().join("\n");
     let Some(source) = source else {
-        let entry = format!("[{}] {prefix}\n", stamp()?);
-        return log(&dest, true)?.write_all(entry.as_bytes());
+        let now=stamp()?;
+        if name.ends_with("_raw.log") {
+            return writeln!(log(&dest,true)?, "[{now}] {prefix}");
+        }
+        #[cfg(test)]
+        crate::sblog::init();
+        return crate::sblog::checked(&dest,true,||super::diagnostic(level, &now, &prefix));
     };
     let input = OpenOptions::new()
         .read(true)
@@ -125,7 +130,7 @@ pub(super) fn run(dir: &Path, args: &[String]) -> io::Result<()> {
         [name, src] => (name, Some(src.as_str())),
         _ => return ensure(false),
     };
-    append(dir, name, source, &message()?)
+    append(log::Level::Info, dir, name, source, &message()?)
 }
 
 #[cfg(test)]
@@ -150,17 +155,17 @@ mod tests {
         bytes.extend_from_slice(b"hidden\nok\nPassword=hidden\n");
         std::fs::write(&src, bytes)?;
         let src = src.to_str().ok_or_else(|| io::Error::other("path"))?;
-        append(&dir, "test.log", Some(src), "start")?;
+        append(log::Level::Info, &dir, "test.log", Some(src), "start")?;
         let dest = dir.join("test.log");
         assert_eq!(
             std::fs::read_to_string(&dest)?,
             "start\n[oversized diagnostic line omitted]\nok\nPassword=[REDACTED]\n"
         );
-        assert!(append(&dir, "test.log", dest.to_str(), "copy").is_err());
-        assert!(append(&dir, "../bad.log", None, "test").is_err());
+        assert!(append(log::Level::Info, &dir, "test.log", dest.to_str(), "copy").is_err());
+        assert!(append(log::Level::Info, &dir, "../bad.log", None, "test").is_err());
         symlink(&dest, dir.join("bad.log"))?;
-        assert!(append(&dir, "bad.log", None, "test").is_err());
-        append(&dir, "test.log", None, "finish")?;
+        assert!(append(log::Level::Info, &dir, "bad.log", None, "test").is_err());
+        append(log::Level::Info, &dir, "test.log", None, "finish")?;
         assert!(std::fs::read_to_string(dest)?.ends_with("] finish\n"));
         std::fs::remove_dir_all(dir)
     }

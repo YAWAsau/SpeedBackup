@@ -14,6 +14,7 @@ pub(super) struct Timing {
 impl Timing {
     pub(super) fn record(
         &self,
+        level: log::Level,
         job: &Session,
         pkg: &str,
         label: &str,
@@ -41,7 +42,7 @@ impl Timing {
                     reason,
                 ],
             );
-            let _ = log(&row);
+            let _ = log(level, &row);
         }
     }
 }
@@ -75,20 +76,20 @@ pub(super) fn next_seq() -> u64 {
     SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 pub(super) fn target(user: &str) -> bool {
-    use crate::native_ui::env;
-    let configured = env("_SPEEDBACKUP_CONF_USER");
-    env("USER_ID") == user
+    let config = crate::session_config::current();
+    let configured = &config.conf_user;
+    config.user_id == user
         && (configured.is_empty() || configured == user)
-        && env("user") == user
-        && env("path2") == format!("/data/user/{user}")
-        && env("path3") == format!("/data/user_de/{user}")
-        && env("path") == format!("/data/media/{user}/Android")
-        && Path::new(&env("path2")).is_dir()
+        && config.user == user
+        && config.ce == format!("/data/user/{user}")
+        && config.de == format!("/data/user_de/{user}")
+        && config.external == format!("/data/media/{user}/Android")
+        && Path::new(&config.ce).is_dir()
 }
 pub(super) fn workspace(job: &Session) -> Result<PathBuf> {
     let root = crate::speedscan::run_scope::apk_root(
         job.tmp,
-        &crate::native_ui::env("SPEED_DEBUG_CMD_LOG"),
+        &job.config.speed_debug_cmd_log,
     )?;
     *job.restore_docs.apk.borrow_mut() = root.clone();
     Ok(root)
@@ -101,8 +102,7 @@ pub(super) fn clear(job: &Session) -> Result {
     crate::speedscan::restore_helpers::clear_apk(&root, &root.join("work"))
 }
 pub(super) fn progress() -> &'static str {
-    use crate::native_ui::env;
-    if env("SPEEDBACKUP_TAR_PROGRESS") != "0" && env("_SPEEDBACKUP_TAR_PROGRESS_READY") == "1" {
+    if crate::session_config::current().progress_ready {
         "1"
     } else {
         "0"
@@ -130,7 +130,7 @@ pub(super) fn extracted(name: &str, code: u8) -> Result {
 }
 fn journal(job: &Session) -> Result<PathBuf> {
     crate::speedscan::run_scope::run_dir(job.tmp)?;
-    if job.tmp != Path::new(&crate::native_ui::env("SPEEDBACKUP_RUN_TMPDIR")) {
+    if job.tmp != Path::new(&job.config.run_tmpdir) {
         return Err(invalid());
     }
     Ok(Path::new("/data/misc/speedbackup-verification")
@@ -150,6 +150,11 @@ fn verification(socket: &str, args: &[&str]) -> Result<String> {
         }
     }
     if rc != 0 {
+        let stage = match args.first().copied() {
+            Some(op @ ("prepare" | "recover" | "disable" | "restore" | "begin" | "clear")) => op,
+            _ => "other",
+        };
+        log::error!("INSTALL_SETTINGS_TRANSACTION_FAILED stage={stage} rc={rc}");
         return Err(error("verification ledger transaction failed"));
     }
     Ok(body)
@@ -161,19 +166,19 @@ pub(super) fn recover(job: &Session, user: &str) -> Result {
     let path = journal(job)?;
     startup::start(job.tmp).trace("install.start", "RootDaemon")?;
     verification(
-        &crate::native_ui::env("SB_ROOT_SOCKET"),
+        &job.config.sb_root_socket,
         &["recover", text(&path)?],
     )
     .map(drop)
 }
 pub(super) fn prepare(job: &Session) -> Result {
-    use crate::native_ui::env;
-    let path = journal(job)?;
+    let path = journal(job).inspect_err(|_| log::error!("INSTALL_SETTINGS_FAILED stage=journal"))?;
     let file = text(&path)?;
-    let socket = env("SB_ROOT_SOCKET");
-    let owner = env("SPEEDBACKUP_MAIN_PID");
-    let user = startup::user()?;
+    let socket = job.config.sb_root_socket.clone();
+    let owner = job.config.main_pid.clone();
+    let user = startup::user().inspect_err(|_| log::error!("INSTALL_SETTINGS_FAILED stage=user"))?;
     if !target(&user) || !owner.parse::<i32>().is_ok_and(|id| id > 1) {
+        log::error!("INSTALL_SETTINGS_FAILED stage=identity target_ok={}", target(&user));
         return Err(invalid());
     }
     startup::start(job.tmp).trace("install.start", "RootDaemon")?;
@@ -185,7 +190,7 @@ pub(super) fn prepare(job: &Session) -> Result {
     let mode = fields.next().unwrap_or("unknown");
     let policy = fields.next().unwrap_or("unknown");
     *job.restore_docs.verify.borrow_mut() = mode.into();
-    log(&format!(
+    log(log::Level::Info, &format!(
         "INSTALL_VERIFICATION_PLAN user={user} developer={mode} policy={policy}"
     ))?;
     match (mode, policy) {
@@ -198,18 +203,17 @@ pub(super) fn prepare(job: &Session) -> Result {
             "2",
             "Android 開發者驗證：未提供可用介面或驗證服務；按原流程安裝",
         )?,
-        _ => ui("2", "Android 開發者驗證：無法確認目前狀態；按原流程安裝")?,
+        _ => ui((log::Level::Warn, "2"), "Android 開發者驗證：無法確認目前狀態；按原流程安裝")?,
     }
     ui("2", "是否放行，以各 App 的系統安裝結果為準")
 }
 fn min_sdk(probe: &str, dex: &str) -> Option<u32> {
-    use crate::native_ui::env;
     if let Some(result) = crate::speedscan::applist_web::snapshot("apk-min-sdk", probe, 24, 20) {
         return result.ok()?.trim().parse().ok().filter(|v: &u32| *v > 0);
     }
-    let mut command = std::process::Command::new(env("DEX_APP_PROCESS_BIN"));
+    let mut command = std::process::Command::new(crate::session_config::current().dex_app_process_bin.clone());
     command.env("CLASSPATH", dex).args([
-        &env("DEX_APP_PROCESS_BASE"),
+        &crate::session_config::current().dex_app_process_base,
         "com.xayah.dex.ApkMinimumSdk",
         probe,
     ]);
@@ -230,7 +234,7 @@ fn store(job: &Session, socket: &str, user: &str, pkg: &str, kind: &str) -> Resu
     for attempt in 0..2 {
         match crate::install_facts::lookup(socket,user,pkg,kind,text(job.debug)?){
             Ok(Ok((uid,data)))=>{
-                log(&format!("RESTORE_INSTALL_CONTEXT package={pkg} uid={uid} source=restoreInstallFacts"))?;
+                log(log::Level::Info, &format!("RESTORE_INSTALL_CONTEXT package={pkg} uid={uid} source=restoreInstallFacts"))?;
                 return Ok(Some(Store{uid:uid.to_string(),data}))
             }
             Err(125) if attempt==0 && startup::ensure_root(job.tmp,true).is_ok()=>continue,
@@ -243,9 +247,9 @@ fn store(job: &Session, socket: &str, user: &str, pkg: &str, kind: &str) -> Resu
                     _=>"",
                 };
                 if !msg.is_empty(){ui("2",msg)?}
-                log(&format!("RESTORE_INSTALL_CONTEXT_SKIP package={pkg} reason={reason}"))?;
+                log(log::Level::Info, &format!("RESTORE_INSTALL_CONTEXT_SKIP package={pkg} reason={reason}"))?;
             }
-            Err(code)=>log(&format!("RESTORE_INSTALL_CONTEXT_SKIP package={pkg} reason=dex_facts_unavailable code={code}"))?,
+            Err(code)=>log(log::Level::Warn, &format!("RESTORE_INSTALL_CONTEXT_SKIP package={pkg} reason=dex_facts_unavailable code={code}"))?,
         }
         break;
     }
@@ -264,23 +268,22 @@ pub(super) fn execute(
         return Ok(1);
     }
     let kind = if count == 1 { "single" } else { "split" };
-    use crate::native_ui::env;
     let file = journal(job)?;
     let user = startup::user()?;
     if !target(&user) {
         return Err(invalid());
     }
     let dex = connection::tool("classes.dex")?;
-    let allow = env("restore_allow_low_target_sdk");
-    let attribute = env("restore_pm_install_with_installer");
-    let sdk = env("sdk");
+    let allow = crate::session_config::options().opt_restore_allow_low_target_sdk().to_owned();
+    let attribute = crate::session_config::options().opt_restore_pm_install_with_installer().to_owned();
+    let sdk = crate::session_config::options().opt_sdk().to_owned();
     let mode = job.restore_docs.verify.borrow().clone();
     if mode.is_empty() {
         return Err(invalid());
     }
     startup::start(job.tmp).trace("install.start", "RootDaemon")?;
-    let socket = env("SB_ROOT_SOCKET");
-    let owner = env("USER_ID");
+    let socket = job.config.sb_root_socket.clone();
+    let owner = job.config.user_id.clone();
     let journal = text(&file)?;
     let auto = if job.restore_docs.auto.get() {
         "1"
@@ -332,10 +335,10 @@ pub(super) fn execute(
                 },
             )?;
         }
-        let receipt = pm_install::install_receipt(&[
-            route, &user, pkg, path, installer, uid, data, &dex, &sdk, allow, attribute, &socket,
-            journal, plan, &mode, auto, &owner,
-        ]);
+        let receipt = pm_install::install_receipt(pm_install::InstallInput {
+            route,user:&user,pkg,stage:path,installer,uid,data,dex:&dex,sdk:&sdk,allow,
+            attribute,socket:&socket,journal,plan,mode:&mode,auto,auto_user:&owner,
+        }).unwrap_or_else(|failed|failed);
         timing.commit = receipt.ms;
         let mut code = match receipt.rc {
             0 => 0,
@@ -421,7 +424,7 @@ pub(super) fn execute(
         }
         hybrid = false;
         ui(
-            "3",
+            (log::Level::Warn, "3"),
             if policy.failures >= 2 {
                 "混合安裝來源連續兩個應用失敗，本輪後續全部回退原生 pm"
             } else {

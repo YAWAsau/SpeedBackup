@@ -188,6 +188,64 @@ impl Drop for Pending<'_> {
         }
     }
 }
+// Only a complete revalidation returns None. A pending leader can supply a
+// one-shot scheduling hint, never evidence of SIGSTOP or process identity.
+fn await_stopped<T: std::os::fd::AsRawFd>(
+    mut pending_pid: impl FnMut() -> io::Result<Option<i32>>,
+    arm: impl FnOnce(i32) -> Option<T>,
+) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    let deadline = start + Duration::from_millis(100);
+    let Some(pid) = pending_pid()? else { return Ok(()) };
+    let now = std::time::Instant::now();
+    if now >= deadline { return Err(invalid()); }
+    let mut until = (now + Duration::from_millis(1)).min(deadline);
+    let watch = arm(pid);
+    let mut fd = watch.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
+    if fd.is_some() && pending_pid()?.is_none() { return Ok(()); }
+    let mut delay = [2, 5].into_iter();
+    loop {
+        if super::hint_before(&mut fd, until) {
+            if pending_pid()?.is_none() { return Ok(()); }
+            // Spurious switch, HUP or a different leader still running.
+            // Preserve the scheduled check even if the hint was early.
+            super::hint_before(&mut fd, until);
+        }
+        if pending_pid()?.is_none() { return Ok(()); }
+        let now = std::time::Instant::now();
+        if now >= deadline { return Err(invalid()); }
+        until = (now + Duration::from_millis(delay.next().unwrap_or(10))).min(deadline);
+    }
+}
+
+#[test]
+fn pause_fast_convergence() {
+    let mut n = 0;
+    await_stopped(|| { n += 1; Ok(None) }, |_| -> Option<File> { panic!("already stopped") }).unwrap();
+    assert_eq!(n, 1);
+    await_stopped(|| { n += 1; Ok((n != 3).then_some(42)) }, |_| None::<File>).unwrap();
+    assert_eq!(n, 3);
+    assert!(await_stopped(|| Err(invalid()), |_| None::<File>).is_err());
+    assert!(await_stopped(|| Ok(Some(42)), |_| None::<File>).is_err());
+}
+
+#[test]
+fn pause_hint_rechecks_after_registration_and_never_proves_stop() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"x").unwrap();
+    let mut observations = [Ok(Some(42)), Ok(Some(42)), Err(invalid())].into_iter();
+    let result = await_stopped(|| observations.next().unwrap(), |pid| {
+        assert_eq!(pid, 42);
+        Some(reader)
+    });
+    assert!(result.is_err());
+    assert!(observations.next().is_none());
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let mut states = [Some(42), None].into_iter();
+    await_stopped(|| Ok(states.next().unwrap()), |_| Some(reader)).unwrap();
+    assert!(states.next().is_none());
+}
+
 fn pause(path: &Path, pkg: &str, user: i32) -> io::Result<()> {
     let scan = collect_package_targets(pkg, user);
     if scan.rc != 0 || scan.overflow != 0 || scan.targets.is_empty() {
@@ -232,18 +290,29 @@ fn pause(path: &Path, pkg: &str, user: i32) -> io::Result<()> {
         id.signal(19)?;
         pending.held.push(id);
     }
-    std::thread::sleep(Duration::from_millis(100));
-    let check = collect_package_targets(pkg, user);
-    if check.rc != 0
-        || check.overflow != 0
-        || check.targets.len() != pending.held.len()
-        || check
-            .targets
-            .iter()
-            .any(|t| !pending.held.contains(&Id::new(t)) || proc_state_char_rs(t.pid) != 'T')
-    {
-        return Err(invalid());
-    }
+    await_stopped(|| {
+        // Only repeat the package scan once every original task is stopped.
+        for id in &pending.held {
+            if read_proc_start_time(id.pid) != Some(id.birth) { return Err(invalid()); }
+            if proc_state_char_rs(id.pid) != 'T' { return Ok(Some(id.pid)); }
+        }
+        let check = collect_package_targets(pkg, user);
+        if check.rc != 0 || check.overflow != 0
+            || check.targets.len() != pending.held.len()
+            || check.targets.iter().any(|t| !pending.held.contains(&Id::new(t)))
+        { return Err(invalid()); }
+        for t in &check.targets {
+            let stopped = proc_state_char_rs(t.pid) == 'T';
+            if read_proc_start_time(t.pid) != Some(t.start_time) { return Err(invalid()); }
+            if !stopped { return Ok(Some(t.pid)); }
+        }
+        Ok(None)
+    }, |pid| {
+        #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+        { super::task_rename_events::switch_hint(pid) }
+        #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+        { let _ = pid; None::<File> }
+    })?;
     pending.committed = true;
     Ok(())
 }
@@ -260,7 +329,20 @@ fn apply(args: &[String]) -> io::Result<()> {
     let [op, dir, rest @ ..] = args else {
         return Err(invalid());
     };
-    let root = PathBuf::from(dir);
+    let action = match (op.as_str(), rest) {
+        ("pause", [pkg, user]) => PauseAction::Hold(pkg, user),
+        ("resume", [pkg]) => PauseAction::Resume(pkg),
+        ("recover", []) => PauseAction::Recover,
+        _ => return Err(invalid()),
+    };
+    change(Path::new(dir), action)
+}
+pub(crate) enum PauseAction<'a> {
+    Hold(&'a str, &'a str),
+    Resume(&'a str),
+    Recover,
+}
+pub(crate) fn change(root: &Path, action: PauseAction<'_>) -> io::Result<()> {
     if !root.is_absolute() {
         return Err(invalid());
     }
@@ -276,15 +358,15 @@ fn apply(args: &[String]) -> io::Result<()> {
         return Err(invalid());
     }
     lock.lock()?;
-    match (op.as_str(), rest) {
-        ("pause", [pkg, user]) if is_valid_pkg_name(pkg) => {
+    match action {
+        PauseAction::Hold(pkg, user) if is_valid_pkg_name(pkg) => {
             let user = user.parse().map_err(|_| invalid())?;
             pause(&root.join(format!(".pause-{pkg}.lease")), pkg, user)
         }
-        ("resume", [pkg]) if is_valid_pkg_name(pkg) => {
+        PauseAction::Resume(pkg) if is_valid_pkg_name(pkg) => {
             recover(&root.join(format!(".pause-{pkg}.lease")))
         }
-        ("recover", []) => {
+        PauseAction::Recover => {
             let mut result = Ok(());
             for entry in fs::read_dir(root)? {
                 let entry = entry?;

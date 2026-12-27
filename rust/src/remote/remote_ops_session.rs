@@ -186,16 +186,19 @@ fn prompt_receipt(code: i32) -> Result<bool> {
     }
 }
 fn confirm(title: &str, yes: &str, no: &str) -> Result<bool> {
-    use crate::native_ui::{binary_choice, env};
-    if !env("SPEEDBACKUP_SCHEDULE_ID").is_empty() {
+    confirm_with_preview(title, yes, no, &[])
+}
+fn confirm_with_preview(title: &str, yes: &str, no: &str, items: &[&str]) -> Result<bool> {
+    use crate::native_ui::binary_choice;
+    if !crate::session_config::current().schedule_id.is_empty() {
         ui("0", &format!("排程遇到需要使用者確認的步驟：{title}"))?;
         return prompt_receipt(65);
     }
-    if env("_SPEEDBACKUP_WEBMENU_ENABLED") != "1" {
+    if crate::session_config::options().opt_speedbackup_webmenu_enabled() != "1" {
         crate::native_ui::required(&tr(&format!("{title}\n 可選擇「{yes}」或「{no}」。")))?;
     }
-    let mode = env("_menu_mode");
-    let root = env("SPEEDBACKUP_RUN_TMPDIR");
+    let mode = crate::session_config::options().opt_menu_mode().to_owned();
+    let root = crate::session_config::current().run_tmpdir.clone();
     if !Path::new(&root).is_absolute() || !Path::new(&root).is_dir() {
         ui("0", "無法開啟確認選單，工作暫存目錄無效")?;
         return prompt_receipt(65);
@@ -211,10 +214,11 @@ fn confirm(title: &str, yes: &str, no: &str) -> Result<bool> {
             } else {
                 mode
             },
-            env("conf_path"),
-            env("_SPEEDBACKUP_WEB_DESCRIPTION"),
+            crate::session_config::current().conf_path.clone(),
+            crate::session_config::options().opt_speedbackup_web_description().to_owned(),
         ],
         false,
+        items,
     ))
 }
 #[test]
@@ -238,14 +242,39 @@ fn need(op: &str, args: &[&str]) -> Result<String> {
 fn tr(message: &str) -> String {
     super::super::applist_web::session_text(message)
 }
-fn ui_raw(level: &str, message: &str) -> Result {
+fn affinity_update() {
+    let affinity = crate::cpu_affinity::console_summary();
+    let _ = ui_raw("1", &format!(" {}: {affinity}", tr("核心排程")));
+    let _ = log(log::Level::Info, &format!(
+        "CPU_AFFINITY_SUMMARY decision={} summary={affinity}",
+        crate::cpu_affinity::worker_decision()
+    ));
+}
+
+// UI colours are a wire contract. Warnings and instructions can also be red.
+struct DisplayLevel<'a> {
+    severity: log::Level,
+    color: &'a str,
+}
+impl<'a> From<&'a str> for DisplayLevel<'a> {
+    fn from(color: &'a str) -> Self {
+        Self { severity: crate::sblog::outcome(color != "0"), color }
+    }
+}
+impl<'a> From<(log::Level, &'a str)> for DisplayLevel<'a> {
+    fn from((severity, color): (log::Level, &'a str)) -> Self {
+        Self { severity, color }
+    }
+}
+fn ui_raw<'a>(level: impl Into<DisplayLevel<'a>>, message: &str) -> Result {
     emit_display(level, message, false)
 }
-fn emit_display(level: &str, message: &str, template: bool) -> Result {
+fn emit_display<'a>(level: impl Into<DisplayLevel<'a>>, message: &str, template: bool) -> Result {
+    let DisplayLevel { severity, color: level } = level.into();
     if !clean(message) {
         return Err(invalid());
     }
-    if crate::native_ui::console_line(template, level, message, log)? {
+    if crate::native_ui::console_line(template, severity, level, message, log)? {
         return Ok(());
     }
     match send_frame("ui", &[level.into(), message.into()])? {
@@ -253,15 +282,20 @@ fn emit_display(level: &str, message: &str, template: bool) -> Result {
         (rc, _) => Err(error(&format!("remote action ui rc={rc}"))),
     }
 }
-fn ui(level: &str, message: &str) -> Result {
+fn cleanup_result(level: &str, message: &str) -> Result {
+    let detail = tr(message);
+    crate::speedscan::applist_web::session_note(&detail);
+    emit_display(level, &detail, true)
+}
+fn ui<'a>(level: impl Into<DisplayLevel<'a>>, message: &str) -> Result {
     emit_display(level, &tr(message), true)
 }
 fn fail_raw(message: &str) -> Result {
     ui_raw("0", message)?;
     Err(error(message))
 }
-fn log(s: &str) -> Result {
-    let _ = crate::speedscan::debug_archive::session_log(s);
+fn log(level: log::Level, s: &str) -> Result {
+    let _ = crate::speedscan::debug_archive::session_log(level, s);
     Ok(())
 }
 fn read_tool(mut cmd: std::process::Command, mut consume: impl FnMut(&[u8]) -> Result) -> Result {
@@ -353,21 +387,21 @@ fn read_tool(mut cmd: std::process::Command, mut consume: impl FnMut(&[u8]) -> R
     Ok(())
 }
 fn operation_problem(reason: &str) -> Result {
-    let env = crate::native_ui::env;
-    let job = env("_POWER_JOB");
-    if job.is_empty() && env("_SPEEDBACKUP_OPERATION_KIND").is_empty() {
+    log::error!("OPERATION_INCOMPLETE reason={reason}");
+    let job = crate::session_config::options().opt_power_job().to_owned();
+    if job.is_empty() && crate::session_config::options().opt_speedbackup_operation_kind().is_empty() {
         return Ok(());
     }
     let dir = if job.is_empty() {
-        env("SPEED_DEBUG_RUN_DIR")
+        crate::session_config::current().speed_debug_run_dir.clone()
     } else {
         format!("/data/adb/speedbackup-power/{job}")
     };
-    if crate::speedscan::operation_result::execute(&["report".into(), dir.clone(), reason.into()])
+    if crate::speedscan::operation_result::report(Path::new(&dir), reason)
         .is_err()
     {
         // A missing partial-result marker must never leave power actions eligible.
-        let _ = log(&format!("OPERATION_RESULT_UNAVAILABLE reason={reason}"));
+        let _ = log(log::Level::Warn, &format!("OPERATION_RESULT_UNAVAILABLE reason={reason}"));
         crate::speedscan::operation_result::mark_unavailable(Path::new(&dir))?;
     }
     Ok(())
@@ -375,20 +409,20 @@ fn operation_problem(reason: &str) -> Result {
 // Only terminal ownership stays with the launcher. Counters, translations,
 // throttling and notification delivery share one path in all controllers.
 fn progress_step(notify: bool, [current, total, msg, tag]: [&str; 4]) -> Result {
-    use crate::native_ui::{env, session_notify};
-    let mode = if env("SPEEDBACKUP_CONSOLE_DIR").is_empty() {
+    use crate::native_ui::session_notify;
+    let mode = if crate::session_config::current().console_dir.is_empty() {
         "full"
     } else {
         "compact"
     };
     let settings = format!(
         "{mode}:{}:{}:{}",
-        env("SPEEDBACKUP_PROGRESS_NOTIFY_SMALL_TOTAL"),
-        env("SPEEDBACKUP_PROGRESS_NOTIFY_MIN_PCT"),
+        crate::session_config::options().opt_speedbackup_progress_notify_small_total().to_owned(),
+        crate::session_config::options().opt_speedbackup_progress_notify_min_pct().to_owned(),
         u8::from(notify)
     );
     let Some(row) = super::super::progress_steps::fields(
-        Path::new(&env("TMPDIR")),
+        Path::new(&crate::session_config::options().opt_tmpdir().to_owned()),
         current,
         total,
         tag,
@@ -403,7 +437,7 @@ fn progress_step(notify: bool, [current, total, msg, tag]: [&str; 4]) -> Result 
     if *total == "0" {
         if !msg.is_empty() {
             ui("3", msg)?;
-            log(&format!("PROGRESS_HINT tag={tag} msg={}", tr(msg)))?;
+            log(log::Level::Info, &format!("PROGRESS_HINT tag={tag} msg={}", tr(msg)))?;
         }
         return Ok(());
     }
@@ -419,7 +453,7 @@ fn progress_step(notify: bool, [current, total, msg, tag]: [&str; 4]) -> Result 
     };
     let line = format!(" {label} {cur}/{total} {bar}");
     crate::native_ui::redraw(&line, cur != total);
-    log(&format!("PROGRESS_STEP tag={tag} current={cur} total={total} pct={pct} msg={msg} label={label} mode=singleline-clear notify=throttle"))?;
+    log(log::Level::Info, &format!("PROGRESS_STEP tag={tag} current={cur} total={total} pct={pct} msg={msg} label={label} mode=singleline-clear notify=throttle"))?;
     if notify {
         let (event, suffix) = if *send == "1" {
             session_notify(
@@ -432,7 +466,7 @@ fn progress_step(notify: bool, [current, total, msg, tag]: [&str; 4]) -> Result 
         } else {
             ("SKIP", " reason=small-or-pct-throttle")
         };
-        log(&format!("PROGRESS_NOTIFY_{event} tag={tag} current={cur} total={total} pct={pct} notify=107 mode=throttle{suffix}"))?;
+        log(log::Level::Info, &format!("PROGRESS_NOTIFY_{event} tag={tag} current={cur} total={total} pct={pct} notify=107 mode=throttle{suffix}"))?;
     }
     Ok(())
 }
@@ -472,7 +506,7 @@ fn show_endpoint() -> Result {
     for line in endpoint_lines(
         &link.protocol,
         &link.raw,
-        &crate::native_ui::env("remote_keep_local"),
+        crate::session_config::options().opt_remote_keep_local(),
     ) {
         ui_raw("", &line)?;
     }
@@ -489,6 +523,16 @@ fn endpoint_frames_preserve_path_and_reject_injected_lines() {
 #[derive(Default)]
 struct ReportRows(Vec<(&'static str, String)>);
 impl ReportSink for ReportRows {
+    fn incomplete_size(&mut self, message: std::fmt::Arguments<'_>) -> io::Result<()> {
+        self.row("size_warning", message)
+    }
+    fn diagnostic(&mut self, level: log::Level, message: std::fmt::Arguments<'_>) -> io::Result<()> {
+        self.row(match level {
+            log::Level::Warn => "warn",
+            log::Level::Error => "error",
+            _ => "log",
+        }, message)
+    }
     fn row(&mut self, tag: &'static str, message: std::fmt::Arguments<'_>) -> io::Result<()> {
         let text = message.to_string();
         if !clean(&text) {
@@ -506,11 +550,38 @@ fn show(data: ReportRows) -> Result {
 }
 fn show_row(tag: &str, msg: &str) -> Result {
     match tag {
-        "log" => log(msg),
+        "log" => log(log::Level::Info, msg),
+        "size_warning" => ui((log::Level::Warn, "0"), msg),
+        "warn" => log(log::Level::Warn, msg),
+        "error" => log(log::Level::Error, msg),
         "0" | "1" | "2" | "3" => ui(tag, msg),
         _ => Err(invalid()),
     }
 }
+#[test]
+fn structured_severity_preserves_color_and_protocol() -> Result {
+    for (failed, partial, expected) in [
+        (false, false, log::Level::Info),
+        (false, true, log::Level::Warn),
+        (true, false, log::Level::Error),
+        (true, true, log::Level::Error),
+    ] {
+        let display = DisplayLevel::from((crate::sblog::summary(failed, partial), "0"));
+        assert_eq!(display.color, "0");
+        assert_eq!(display.severity, expected);
+    }
+    let mut cli = Vec::<u8>::new();
+    let mut rows = ReportRows::default();
+    for sink in [&mut cli as &mut dyn ReportSink, &mut rows] {
+        sink.diagnostic(log::Level::Warn, format_args!("rc=0"))?;
+        sink.incomplete_size(format_args!("size"))?;
+    }
+    assert_eq!(cli, b"log\trc=0\n0\tsize\n");
+    assert_eq!(rows.0[0].0, "warn");
+    assert_eq!(rows.0[1].0, "size_warning");
+    Ok(())
+}
+
 #[test]
 fn typed_rows_preserve_fields_and_cli() {
     let mut rows = ReportRows::default();
@@ -636,16 +707,17 @@ struct DataRoots {
 impl Session<'_> {
     fn data_roots(&self) -> &DataRoots {
         self.roots.get_or_init(|| {
-            let env = crate::native_ui::env;
             DataRoots {
-                external: env("path"),
-                ce: env("path2"),
-                de: env("path3"),
+                external: self.config.external.clone(),
+                ce: self.config.ce.clone(),
+                de: self.config.de.clone(),
             }
         })
     }
 }
 struct Session<'a> {
+    smb_reader: std::cell::RefCell<Option<crate::speedscan::smb_runtime::Reader>>,
+    config: &'static crate::session_config::SessionConfig,
     roots: std::cell::OnceCell<DataRoots>,
     tmp: &'a Path,
     work: &'a Path,
@@ -683,6 +755,8 @@ impl Session<'_> {
             protocol: self.protocol.clone(),
             dir: self.dir.clone(),
             resume: Default::default(),
+            config: self.config,
+            smb_reader: Default::default(),
             roots: Default::default(),
             restore_docs: Default::default(),
             dav_delete: Default::default(),
@@ -694,7 +768,7 @@ impl Session<'_> {
         self.resume
             .get()
             .cloned()
-            .unwrap_or_else(|| crate::native_ui::env("_OP_RESUME_DIR"))
+            .unwrap_or_else(|| crate::session_config::options().opt_op_resume_dir().to_owned())
     }
     fn begin_resume(&self, kind: &str, source: &str, selection: &str) -> Result<String> {
         self.open_resume(kind, source, selection, false)
@@ -706,20 +780,19 @@ impl Session<'_> {
         selection: &str,
         download: bool,
     ) -> Result<String> {
-        use crate::native_ui::env;
         let endpoint = Endpoint::current()?;
         let url = &endpoint.raw;
-        let root = Path::new(&env("SPEEDBACKUP_FILES")).join(".speedbackup/resume");
+        let root = Path::new(&crate::session_config::current().files).join(".speedbackup/resume");
         let args = [
             startup::user()?,
             self.protocol.clone(),
-            env("SPEEDBACKUP_SCHEDULE_ID"),
-            env("_PICKER_CONFIRMED_EXTRAS"),
-            env("ssaid_mode"),
+            crate::session_config::current().schedule_id.clone(),
+            crate::session_config::current().picker_confirmed_extras.clone(),
+            crate::session_config::current().ssaid_mode.clone(),
         ];
         let dir = match crate::speedscan::workflow::open_selection(
             &root,
-            Path::new(&env("conf_path")),
+            Path::new(&crate::session_config::current().conf_path),
             kind,
             source,
             if download { "file" } else { "text" },
@@ -729,7 +802,7 @@ impl Session<'_> {
         ) {
             Ok(path) => text(&path)?.to_owned(),
             Err(_) => {
-                log(&format!(
+                log(log::Level::Warn, &format!(
                     "OPERATION_RESUME_DISABLED kind={kind} reason=state-unavailable"
                 ))?;
                 String::new()
@@ -779,7 +852,7 @@ impl Session<'_> {
             &crate::speedscan::debug_archive::local_stamp().unwrap_or_default(),
         );
         if !matches!(mark, Ok(false)) {
-            let _ = log(&format!(
+            let _ = log(log::Level::Error, &format!(
                 "REMOTE_STREAM_FATAL rel={rel} rc={status} http=0 reason={reason}"
             ));
             connection::shutdown(root)?;
@@ -879,39 +952,32 @@ pub(super) fn run(args: &[String]) -> i32 {
         let [mode, tmp, work, debug, protocol, rest @ ..] = args else {
             return Err(invalid());
         };
-        if mode == "backup-task"
-            || mode == "transfer" && rest.first().is_some_and(|cmd| {
-                matches!(cmd.as_str(), "pack" | "archive" | "archive-finalize" | "restore-download")
-            })
-            || mode == "restore-task" && rest.first().is_some_and(|cmd| {
-                matches!(cmd.as_str(), "workflow" | "apps" | "extract" | "batch" | "media"
-                    | "local-worker" | "states" | "custom")
-            })
-        {
-            crate::cpu_affinity::worker(crate::cpu_affinity::Job::Transfer);
+        let command = rest.first().map_or("", String::as_str);
+        if let Some(role) = crate::cpu_affinity::session_job(mode, command) {
+            crate::cpu_affinity::prepare_session(mode, command);
+            crate::cpu_affinity::worker(role);
         }
         crate::native_ui::bind_console()?;
         bind_launcher()?;
-        let restore_reply = crate::native_ui::env("SB_RESTORE_REPLY_V1") == "1"
+        let restore_reply = crate::session_config::options().opt_sb_restore_reply_v1() == "1"
             && ((mode == "metadata-index" && rest.len() == 7 && rest[1] == "stream-stage")
                 || (mode == "restore-task" && rest.first().is_some_and(|s| s == "workflow")));
         let reply = (restore_reply
             || mode == "backup-task"
                 && rest.first().is_some_and(|s| s == "workflow")
-                && crate::native_ui::env("SB_BACKUP_REPLY_V1") == "1")
+                && crate::session_config::options().opt_sb_backup_reply_v1() == "1")
             .then(isolate_job_reply)
             .transpose()?;
         let restoring = mode == "restore-task" && rest.first().is_some_and(|s| s == "local-worker");
-        if restoring && std::env::var_os("SB_POOL_PARENT").is_none() {
+        if restoring && crate::session_config::inputs().os_sb_pool_parent().is_none() {
             return Err(invalid());
         }
         if (restoring || mode == "backup-task" && rest.first().is_some_and(|s| s == "apps"))
-            && std::env::var_os("SB_POOL_PARENT").is_some()
+            && crate::session_config::inputs().os_sb_pool_parent().is_some()
         {
-            let env = crate::native_ui::env;
             let job = Path::new(tmp);
             if tmp != work
-                || tmp != &env("LOCAL_POOL_JOB_DIR")
+                || tmp != &crate::session_config::current().local_pool_job_dir
                 || !protocol.is_empty()
                 || job.file_name().and_then(|v| v.to_str()) != rest.get(1).map(String::as_str)
             {
@@ -919,8 +985,8 @@ pub(super) fn run(args: &[String]) -> i32 {
             }
             crate::eventwait::local_worker::arm_backup(
                 job,
-                env("SB_POOL_PARENT").parse().map_err(io::Error::other)?,
-                &env("SB_POOL_BIRTH"),
+                crate::session_config::options().opt_sb_pool_parent().parse().map_err(io::Error::other)?,
+                crate::session_config::options().opt_sb_pool_birth(),
             )?;
             armed = Some(job);
             if job.file_name().is_some_and(|v| v == "0") {
@@ -929,7 +995,7 @@ pub(super) fn run(args: &[String]) -> i32 {
             let pool = job.parent().ok_or_else(invalid)?;
             if restoring {
                 if pool.file_name().is_none_or(|v| v != "local-restore")
-                    || pool.parent() != Some(Path::new(&env("SPEEDBACKUP_RUN_TMPDIR")))
+                    || pool.parent() != Some(Path::new(&crate::session_config::current().run_tmpdir))
                 {
                     return Err(invalid());
                 }
@@ -937,8 +1003,8 @@ pub(super) fn run(args: &[String]) -> i32 {
                 super::super::backup_pool::prepare(
                     pool.parent().ok_or_else(invalid)?,
                     job,
-                    &env("SB_WORKER_PARTS"),
-                    &env("LOCAL_WORKER_PKG"),
+                    crate::session_config::options().opt_sb_worker_parts(),
+                    crate::session_config::options().opt_local_worker_pkg(),
                 )?;
             }
         }
@@ -962,6 +1028,8 @@ pub(super) fn run(args: &[String]) -> i32 {
             accounting: Default::default(),
             sizes: Default::default(),
             resume: Default::default(),
+            config: crate::session_config::current(),
+            smb_reader: Default::default(),
             roots: Default::default(),
             restore_docs: Default::default(),
             dav_delete: std::cell::OnceCell::new(),
@@ -1007,20 +1075,20 @@ pub(super) fn run(args: &[String]) -> i32 {
                     job.resume.get().map(String::as_str).unwrap_or_default()
                 ) {
                     if restore_reply {
-                        let _ = log(&format!(
+                        let _ = log(log::Level::Error, &format!(
                             "RESTORE_REPLY_FAILED stage=write kind={:?} errno={:?}",
                             error.kind(),
                             error.raw_os_error()
                         ));
                         return Err(error);
                     }
-                    let _ = log(&format!("BACKUP_REPLY_FAILED error={error}"));
+                    let _ = log(log::Level::Error, &format!("BACKUP_REPLY_FAILED error={error}"));
                 }
             }
         }
         match (result, cleanup) {
             (Err(primary), Err(cleanup)) => {
-                let _ = log(&format!(
+                let _ = log(log::Level::Warn, &format!(
                     "REMOTE_WATCH_CLEANUP_FAILED kind={:?}",
                     cleanup.kind()
                 ));
@@ -1059,6 +1127,56 @@ pub(super) fn run(args: &[String]) -> i32 {
     rc
 }
 
+fn stats_inventory(protocol: &str, files: &Path) -> io::Result<Inventory> {
+    let mut inv = Inventory::default();
+    let rows: Vec<(String, String)> =
+        serde_json::from_reader(std::io::BufReader::new(File::open(files)?))?;
+    for (rel, size) in rows {
+        if protocol == "webdav" {
+            inv.add_webdav(&rel, &size);
+        } else {
+            inv.add(&rel, size.parse().map_err(io::Error::other)?);
+        }
+    }
+    Ok(inv)
+}
+
+#[test]
+fn webdav_missing_lengths_keep_deep_inventory() -> io::Result<()> {
+    let root = Scope::child(&std::env::temp_dir(), "dav-unknown")?;
+    let files = root.0.join("stats");
+    fs::write(&files, r#"[["App/apk.tar","12"],["App/user.tar","-1"],["Media/photos.tar",""]]"#)?;
+    let inv = stats_inventory("webdav", &files)?;
+    assert_eq!((inv.files, inv.summary.app_count, inv.summary.custom_count), (3, 1, 1));
+    assert_eq!(inv.summary.total_bytes, 12);
+    assert!(inv.summary.size_incomplete);
+    assert!(stats_inventory("smb", &files).is_err());
+    fs::write(&files, r#"[["App/apk.tar","0"],[".tmp/ignored","-1"]]"#)?;
+    assert!(!stats_inventory("webdav", &files)?.summary.size_incomplete);
+    Ok(())
+}
+
+fn stats_index(inv: &Inventory) -> &'static str {
+    if inv.bundle {
+        CANON
+    } else if inv.legacy {
+        LEGACY
+    } else {
+        ""
+    }
+}
+
+#[test]
+fn stats_index_uses_only_listed_root_bundles() {
+    let mut inv = Inventory::default();
+    inv.add("stale/app_details_bundle.tar.zst", 10);
+    assert_eq!(stats_index(&inv), "");
+    inv.add(LEGACY, 12);
+    assert_eq!(stats_index(&inv), LEGACY);
+    inv.add(CANON, 13);
+    assert_eq!(stats_index(&inv), CANON);
+}
+
 // Only the owner of the live health generation is allowed to probe.
 fn connection_ready(
     dir: &str,
@@ -1092,8 +1210,8 @@ impl Session<'_> {
     fn local(&self, params: &[String], started: std::time::Instant) -> Result {
         ui("3", "—————— 目前備份統計 ——————")?;
         let mut lines = ReportRows::default();
-        if stats_rows("local", params, 0, &mut lines).is_err() {
-            log("APPDETAILS_SCAN_ABORT reason=incomplete_index")?;
+        if stats_rows("local", params, None, &mut lines).is_err() {
+            log(log::Level::Error, "APPDETAILS_SCAN_ABORT reason=incomplete_index")?;
             return fail("備份索引掃描失敗，已停止本次操作；請查看除錯日誌");
         }
         let empty = lines.0.first().is_some_and(|row| row.0 == "0");
@@ -1105,28 +1223,30 @@ impl Session<'_> {
     }
     fn stats(&self, started: std::time::Instant) -> Result {
         ui("3", "—————— 遠端備份統計 ——————")?;
-        ui("3", "正在掃描遠端檔案列表 (單次連線)...")?;
+        ui("3", "正在讀取遠端備份清單")?;
         let files = self.root.join("files");
-        if self.list(&self.dir, &files).is_err() || !present(&files) {
+        if self.list_kind(&self.dir, &files, "stats").is_err() || !present(&files) {
             return fail_raw(&format!(
                 "{text0}{}",
                 self.dir,
                 text0 = tr("遠端目錄不存在或無檔案: ")
             ));
         }
-        let (count, bundle, custom) = stats_list(&files, CANON, LEGACY)?;
-        ui("3", "正在計算遠端總大小...")?;
-        let total = self.size(&self.dir, false, false).unwrap_or_default();
-        let total = if total.is_empty() { "0" } else { &total };
+        let inv = stats_inventory(&self.protocol, &files)?;
+        let count = inv.files;
+        let bundle = stats_index(&inv);
+        let listed_ms = started.elapsed().as_millis();
+        let total = inv.summary.total_bytes.to_string();
+        let total = total.as_str();
         let mut lines = ReportRows::default();
         if !bundle.is_empty() {
             ui("3", "正在解析遠端 應用備份索引...")?;
             let dest = self.root.join("bundle");
-            log(&format!(
+            log(log::Level::Info, &format!(
                 "REMOTE_STATS_BUNDLE_FIRST_BEGIN subdir={} rel={}/{bundle} canonical={CANON}",
                 self.dir, self.dir
             ))?;
-            if metadata_index::stats_bundle(self, &dest).is_ok() {
+            if metadata_index::stats_bundle(self, &dest, bundle).is_ok() {
                 if stats_rows(
                     "report",
                     &[
@@ -1135,7 +1255,7 @@ impl Session<'_> {
                         total.into(),
                         text(self.debug)?.into(),
                     ],
-                    custom,
+                    Some(&inv),
                     &mut lines,
                 )
                 .is_err()
@@ -1143,10 +1263,10 @@ impl Session<'_> {
                     return fail("備份索引掃描失敗，已停止本次操作；請查看除錯日誌");
                 }
             } else {
-                log("REMOTE_STATS_BUNDLE_FAIL action=no_per_app_fallback")?;
+                log(log::Level::Error, "REMOTE_STATS_BUNDLE_FAIL action=no_per_app_fallback")?;
             }
         } else {
-            log("REMOTE_STATS_BUNDLE_ABSENT")?;
+            log(log::Level::Error, "REMOTE_STATS_BUNDLE_ABSENT")?;
         }
         if lines.0.is_empty() {
             ui("0","遠端缺少或無法解析 app_details_bundle.tar.zst；此版本不再逐檔下載 app_details.json 統計")?;
@@ -1163,6 +1283,10 @@ impl Session<'_> {
             show_elapsed("統計用時", started)?;
             return Err(invalid());
         }
+        let _ = log(log::Level::Info, &format!(
+            "REMOTE_STATS_TIMING listed_ms={listed_ms} total_ms={}",
+            started.elapsed().as_millis()
+        ));
         show(lines)?;
         show_elapsed("統計用時", started)?;
         Ok(())
@@ -1219,11 +1343,11 @@ impl Session<'_> {
     }
     fn reachable(&self) -> Result<bool> {
         use crate::speedscan::{remote_control, remote_health, remote_probe};
-        let conf = crate::native_ui::env("conf_path");
+        let conf = self.config.conf_path.clone();
         if conf.is_empty() {
             return Err(invalid());
         }
-        let dir = crate::native_ui::env("SPEEDBACKUP_REMOTE_HEALTH_DIR");
+        let dir = crate::session_config::inputs().text_speedbackup_remote_health_dir().unwrap_or_default();
         match connection_ready(
             &dir,
             || remote_health::ready(Path::new(&conf), Path::new(&dir)),
@@ -1354,7 +1478,7 @@ impl Session<'_> {
                 "0",
                 "遠端缺少 應用備份索引；將改用 payload 深度掃描產生清單（可能是不完整備份）",
             )?;
-            log("APPDETAILS_BUNDLE_REQUIRED_MISSING stage=remote_list_backups action=payload-fallback")?;
+            log(log::Level::Error, "APPDETAILS_BUNDLE_REQUIRED_MISSING stage=remote_list_backups action=payload-fallback")?;
             self.list(dir, &fallback)?;
             text(&fallback)?
         } else {
@@ -1393,26 +1517,17 @@ impl Session<'_> {
             text(&catalog)?,
         )?;
         if omitted_media {
-            log("REMOTE_MEDIA_OMITTED index=Media/app_details.json reason=no_matching_index")?;
+            log(log::Level::Warn, "REMOTE_MEDIA_OMITTED index=Media/app_details.json reason=no_matching_index")?;
         }
-        applist_web::sync_selection(&[
-            "--sync".into(),
-            dest.clone(),
-            text(&catalog)?.into(),
-            "remote".into(),
-        ])?;
+        applist_web::sync_selection(Path::new(&dest), Path::new(text(&catalog)?), "remote")?;
         let _ = applist_web::clear_icon_map(Path::new(dest));
         if let Some(name) = bundle {
             let extracted = self.root.join("extracted");
             metadata_index::catalog_index(self, dir, &name, &extracted)?;
-            applist_web::build_icon_map(&[
-                "--icon-map".into(),
-                dest.clone(),
-                text(&extracted)?.into(),
-            ])?;
+            applist_web::write_icon_map(Path::new(&dest), Path::new(text(&extracted)?), false)?;
             if let Some(dir) = report {
                 if timeline_session::picker(self, "remote", dest, dir, text(&extracted)?).is_err() {
-                    log("TIMELINE_SELECTION_METADATA_CACHE_FAILED mode=remote")?;
+                    log(log::Level::Warn, "TIMELINE_SELECTION_METADATA_CACHE_FAILED mode=remote")?;
                 }
             }
         } else {
@@ -1450,7 +1565,7 @@ impl Session<'_> {
             text(&self.tmp.join(".remote_size_map_before"))?,
             text(&self.tmp.join(".webdav_committed.tsv"))?,
         )?;
-        log(&format!(
+        log(log::Level::Info, &format!(
             "REMOTE_TOTAL_FASTMAP_UPLOAD_MAP_READY rows={}",
             map.count
         ))?;
@@ -1464,6 +1579,7 @@ impl Session<'_> {
                 return Err(invalid());
             }
         }
+        crate::cpu_affinity::work_event();
         self.finish_backup(params, None)
     }
     fn finish_backup(
@@ -1513,12 +1629,12 @@ impl Session<'_> {
             }
             let backup = match &publication {
                 Some(scope) => scope.root.to_path_buf(),
-                None => PathBuf::from(std::env::var_os("Backup").ok_or_else(invalid)?),
+                None => PathBuf::from(crate::session_config::inputs().os_backup().ok_or_else(invalid)?),
             };
             let base = backup_directory()?;
             let result = transfer::finish_upload(self, &backup, &base, apps, publication);
             if let Err(e) = &result {
-                let _ = log(&format!("NONSTREAM_UPLOAD_FAILED error={e}"));
+                let _ = log(log::Level::Error, &format!("NONSTREAM_UPLOAD_FAILED error={e}"));
             }
             if self.failed_transfer()?
                 || transfer::interrupted(
@@ -1528,12 +1644,12 @@ impl Session<'_> {
                     false,
                 )?
             {
-                log("NONSTREAM_INDEX_SKIPPED reason=remote_abort")?;
+                log(log::Level::Warn, "NONSTREAM_INDEX_SKIPPED reason=remote_abort")?;
                 return fail("遠端操作已中斷，已停止發布備份索引");
             }
             let keep = result?;
             if let Err(e) = metadata_index::publish_nonstream(self, &base, &backup, keep) {
-                log(&format!("NONSTREAM_INDEX_FAILED error={e}"))?;
+                log(log::Level::Error, &format!("NONSTREAM_INDEX_FAILED error={e}"))?;
                 return fail("非串流 備份索引 發布失敗，遠端備份尚未完成；請保留本地備份並重試");
             }
             return Ok(());
@@ -1586,7 +1702,7 @@ impl Session<'_> {
             ("STREAM_INFRA_MT_APK_OMIT", "not-required-local-manager"),
             ("STREAM_INFRA_REMOTE_FILES_SKIP", "no-remote-infra-files"),
         ] {
-            log(&format!(
+            log(log::Level::Info, &format!(
                 "{operation} protocol={} reason={reason}",
                 self.protocol
             ))?;
@@ -1652,7 +1768,7 @@ impl Session<'_> {
             let value = line.as_str();
             match tag {
                 "0" | "1" | "2" | "3" => ui(tag, value)?,
-                "log" => log(value)?,
+                "log" | "warn" | "error" => show_row(tag, value)?,
                 "folder" => {
                     ui("2", "遠端備份資料夾↓↓↓")?;
                     ui_raw("2", &format!(" {} ({})", base_url()?, self.dir))?;
@@ -1663,7 +1779,7 @@ impl Session<'_> {
                         "unavailable" => "_FASTMAP_UNAVAILABLE",
                         _ => "",
                     };
-                    log(&format!(
+                    log(crate::sblog::optional(tag != "unavailable"), &format!(
                         "REMOTE_TOTAL_AFTER{suffix} subdir={} {value}",
                         self.dir
                     ))?;
@@ -1687,7 +1803,7 @@ impl Session<'_> {
                         || key.chars().any(char::is_control)
                     {
                         unchecked += 1;
-                        log(&format!(
+                        log(log::Level::Warn, &format!(
                             "REMOTE_HEALTH_UNCHECKABLE reason=invalid_component row={checked}"
                         ))?;
                         continue;
@@ -1713,7 +1829,7 @@ impl Session<'_> {
                         && !transfer::metadata_dir(&self.protocol, &format!("{}/{key}", self.dir))
                     {
                         unchecked += 1;
-                        log(&format!(
+                        log(log::Level::Warn, &format!(
                             "REMOTE_HEALTH_UNCHECKABLE protocol={} row={checked}",
                             self.protocol
                         ))?;
@@ -1743,7 +1859,7 @@ impl Session<'_> {
                         bad += 1;
                         health.dropped(value, key, false);
                     } else {
-                        log(&format!(
+                        log(log::Level::Error, &format!(
                             "STREAM_JSON_HEALTH_DEEP_VERIFY_INVALID app={value} key={key}"
                         ))?;
                     }
@@ -1755,7 +1871,7 @@ impl Session<'_> {
             let inspected = checked - unchecked;
             if unchecked != 0 {
                 ui(
-                    "2",
+                    (log::Level::Warn, "2"),
                     &format!("有 {unchecked} 個遠端應用目錄名稱不受支援，無法檢查，未列為遺失"),
                 )?;
             }
@@ -1799,17 +1915,16 @@ impl Session<'_> {
             .all(|(field, current)| current == value(&format!("{protocol}_{field}"))))
     }
     fn current_source(&self, selected: bool) -> Result<bool> {
-        let env = crate::native_ui::env;
-        let key = env("_main_manage_key");
+        let key = self.config.main_manage_key.clone();
         if selected
             && (key.len() != 64
-                || self.dir != env("_main_manage_leaf")
+                || self.dir != crate::session_config::options().opt_main_manage_leaf()
                 || self.dir != backup_directory()?)
         {
             return Ok(false);
         }
         let connection = Endpoint::snapshot()?;
-        let raw = crate::speedscan::runtime_conf::read(Path::new(&env("conf_path")))?;
+        let raw = crate::speedscan::runtime_conf::read(Path::new(&self.config.conf_path))?;
         Self::connection_matches(
             &raw,
             &self.protocol,
@@ -1823,20 +1938,21 @@ impl Session<'_> {
         if selected {
             ui("3", "正在讀取遠端備份清單")?;
         } else {
+            crate::speedscan::applist_web::cleanup_started();
             ui("3", "刪除遠端已卸載應用")?;
-            log(&format!(
+            log(log::Level::Info, &format!(
                 "REMOTE_UNINSTALLED_APPS_DELETE_MENU_START remote_type={}",
                 self.protocol
             ))?;
             if self.protocol.is_empty() {
-                return ui("0", "remote_type 未設定，請先配置 WebDAV/SMB 遠端後再執行");
+                return cleanup_result("0", "remote_type 未設定，請先配置 WebDAV/SMB 遠端後再執行");
             }
         }
         if !matches!(self.protocol.as_str(), "smb" | "webdav") {
             return fail("未設定支援的遠端類型，無法刪除遠端備份");
         }
         if !crate::speedscan::applist_web::session_interactive() {
-            return ui("3", "App 介面未連線，已略過遠端備份刪除");
+            return cleanup_result("3", "App 介面未連線，已略過遠端備份刪除");
         }
         if self.failed_transfer()? {
             return Ok(());
@@ -1855,7 +1971,7 @@ impl Session<'_> {
         if !selected {
             crate::speedscan::restore_package_maps::inventory::refresh_map(self.tmp, "installed")?;
         }
-        let navigation = crate::native_ui::env("SPEEDBACKUP_REMOTE_MANAGE_CANCEL_ACK") == "1";
+        let navigation = crate::session_config::current().remote_manage_cancel_ack == "1";
         let cache = if selected && navigation {
             text(&self.tmp.join(".remote-manage-view"))?.into()
         } else {
@@ -1870,6 +1986,8 @@ impl Session<'_> {
             protocol: self.protocol.clone(),
             dir: self.dir.clone(),
             resume: Default::default(),
+            config: self.config,
+            smb_reader: Default::default(),
             roots: Default::default(),
             restore_docs: Default::default(),
             dav_delete: Default::default(),
@@ -1890,14 +2008,14 @@ impl Session<'_> {
                 }
             }
         } else {
-            log(&format!(
+            log(crate::sblog::outcome(result.is_ok()), &format!(
                 "REMOTE_UNINSTALLED_APPS_DELETE_MENU_DONE rc={}",
                 u8::from(result.is_err())
             ))?;
         }
         result?;
         if let Err(e) = navigation::finish(self) {
-            log(&format!("REMOTE_NAV_RECEIPT_FAILED error={e}"))?;
+            log(log::Level::Error, &format!("REMOTE_NAV_RECEIPT_FAILED error={e}"))?;
         }
         Ok(())
     }
@@ -1931,7 +2049,7 @@ impl Session<'_> {
         }
         let raw = read(&roots)?;
         if raw.is_empty() {
-            return ui(
+            return cleanup_result(
                 "0",
                 "遠端備份清單為空或未取得任何項目，沒有可刪除的已卸載 App",
             );
@@ -1963,14 +2081,14 @@ impl Session<'_> {
                 let connection::Identity(url, user, pass) = Endpoint::snapshot()?;
                 let mut bytes = Vec::new();
                 for item in [
-                    crate::native_ui::env("_main_manage_key").as_str(),
+                    self.config.main_manage_key.as_str(),
                     proto.as_str(),
                     &url,
                     &user,
                     &pass,
                     dir,
                     bundle,
-                    &crate::native_ui::env("SB_ROOT_USER"),
+                    &self.config.sb_root_user,
                 ] {
                     bytes.extend_from_slice(item.as_bytes());
                     bytes.push(0);
@@ -1983,12 +2101,12 @@ impl Session<'_> {
                             0 => {
                                 let picked = read(&list)?;
                                 if picked.is_empty() {
-                                    return ui("3", "未選擇項目，未刪除任何備份");
+                                    return cleanup_result("3", "未選擇項目，未刪除任何備份");
                                 }
                                 warm = Some((displayed, picked));
                             }
                             5 => {
-                                log("REMOTE_MANAGE_VIEW_REBUILD reason=display-cache-unavailable")?
+                                log(log::Level::Info, "REMOTE_MANAGE_VIEW_REBUILD reason=display-cache-unavailable")?
                             }
                             _ => return Err(invalid()),
                         }
@@ -2008,11 +2126,11 @@ impl Session<'_> {
                     &stage.join(".speedbackup_appdetails_bundle_ignored_remote_payload_apps.lst"),
                     "appdetails_ignored_remote_payload_apps.lst",
                 );
-                ui(
+                cleanup_result(
                     "0",
                     "遠端仍有舊版無效中繼資料或未納入索引的檔案，已保留資料並取消孤兒清理",
                 )?;
-                return ui("2","請查看 appdetails_bundle_seedless_taint.flag 與 appdetails_ignored_remote_payload_apps.lst，修復對應索引後再清理");
+                return cleanup_result("2","請查看 appdetails_bundle_seedless_taint.flag 與 appdetails_ignored_remote_payload_apps.lst，修復對應索引後再清理");
             }
             let summary = orphan_plan::run_with_scope(
                 &roots,
@@ -2024,7 +2142,7 @@ impl Session<'_> {
                 orphan_metadata_package,
                 selected,
             )?;
-            log(&format!("REMOTE_ORPHAN_PLAN_RESULT rc=0 {summary}"))?;
+            log(log::Level::Info, &format!("REMOTE_ORPHAN_PLAN_RESULT rc=0 {summary}"))?;
             for tag in ["roots.tsv", "candidates.tsv", "decisions.tsv", "stats"] {
                 let file = self.root.join(format!("plan.{tag}"));
                 if !present(&file) {
@@ -2039,14 +2157,14 @@ impl Session<'_> {
                 .parse()
                 .map_err(io::Error::other)?;
             if unknown > 0 {
-                ui(
+                cleanup_result(
                     "2",
                     &format!("{unknown} 個遠端 App 的 metadata 缺失或無效，這些項目保留不刪除"),
                 )?
             }
             rows = read(&list)?;
         } else if !selected {
-            return ui(
+            return cleanup_result(
                 "0",
                 "遠端缺少 app_details_bundle.tar.zst，無法可靠判斷已卸載 App，已取消掃描",
             );
@@ -2096,13 +2214,13 @@ impl Session<'_> {
             }
             let picked = read(&list)?;
             if picked.is_empty() {
-                return ui("3", "未選擇項目，未刪除任何備份");
+                return cleanup_result("3", "未選擇項目，未刪除任何備份");
             }
             verify_picks(&rows, &picked)?;
             rows = picked;
         }
         if rows.is_empty() {
-            return ui("1", "遠端 App 掃描完成：沒有符合本次條件的可刪除項目");
+            return cleanup_result("1", "遠端 App 掃描完成：沒有符合本次條件的可刪除項目");
         }
         let mut preview_data = Vec::new();
         preview(&rows, selected, &mut preview_data)?;
@@ -2118,28 +2236,17 @@ impl Session<'_> {
                 cols.next().ok_or_else(invalid)?,
             ));
         }
-        if items.is_empty() {
+        if items.is_empty() || count.parse::<usize>().ok() != Some(items.len()) {
             return Err(invalid());
         }
-        let mut report = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE)
-            .open(self.debug.join("remote_orphan_cleanup.log"))
-            .ok();
-        if let Some(out) = &mut report {
-            let _ = writeln!(
-                out,
-                "===== REMOTE_ORPHAN_SCAN =====\ntype={proto}\nsubdir={dir}\ncount={count}"
-            );
-        }
+        let report = self.debug.join("remote_orphan_cleanup.log");
+        crate::sblog::at(&report,true,||log::info!("===== REMOTE_ORPHAN_SCAN =====\ntype={proto}\nsubdir={dir}\ncount={count}"));
         crate::native_ui::required(&tr(&format!("遠端待刪除項目（{count} 項）:")))?;
         for (label, id, display) in &items {
-            if let Some(out) = &mut report {
-                let _ = writeln!(out, "orphan app={label} package={id}");
-            }
+            crate::sblog::at(&report,true,||log::info!("orphan app={label} package={id}"));
             crate::native_ui::required(display)?;
         }
+        let targets: Vec<_> = items.iter().map(|(_, _, display)| *display).collect();
         for (question, yes, no) in [
             (
                 "是否刪除上列 App 的遠端備份？（本機 App 不受影響）",
@@ -2152,13 +2259,13 @@ impl Session<'_> {
                 "取消",
             ),
         ] {
-            if !confirm(question, yes, no)? {
-                if crate::native_ui::env("SPEEDBACKUP_REMOTE_MANAGE_CANCEL_ACK") == "1"
+            if !confirm_with_preview(question, yes, no, &targets)? {
+                if self.config.remote_manage_cancel_ack == "1"
                     && self.current_source(selected)?
                 {
                     navigation::answer(21);
                 }
-                return Ok(());
+                return cleanup_result("3", "已取消，沒有刪除備份");
             }
         }
         let unchanged = || -> Result<bool> {
@@ -2208,14 +2315,14 @@ impl Session<'_> {
                 self.delete(name, true)
             };
             if let Err(e) = &result {
-                let _ = log(&format!("REMOTE_DELETE_FAILED error={e}"));
+                let _ = log(log::Level::Error, &format!("REMOTE_DELETE_FAILED error={e}"));
                 failed += 1;
                 break;
             }
             if result? {
                 if !extra {
                     if let Err(error) = prune.accept(name) {
-                        let _ = log(&format!("PRUNE_ACCEPT_FAILED error={error}"));
+                        let _ = log(log::Level::Error, &format!("PRUNE_ACCEPT_FAILED error={error}"));
                         failed += 1;
                         break;
                     }
@@ -2237,7 +2344,7 @@ impl Session<'_> {
             }
         }
         if let Err(error) = prune.restore_pending() {
-            let _ = log(&format!("PRUNE_RESTORE_FAILED error={error}"));
+            let _ = log(log::Level::Error, &format!("PRUNE_RESTORE_FAILED error={error}"));
             return fail(
                 "部分遠端資料未刪除，保留的 metadata 無法還原，已停止覆寫索引，請查看日誌",
             );
@@ -2250,7 +2357,7 @@ impl Session<'_> {
             }
             if metadata_index::publish_pruned(self, removed as u64, selected).is_err() {
                 failed += 1;
-                ui(
+                cleanup_result(
                     "0",
                     "遠端 應用備份索引 更新失敗；資料夾已刪除但索引可能保留舊紀錄",
                 )?;
@@ -2290,14 +2397,9 @@ impl Session<'_> {
                 format!("{removed}\n"),
             )?;
         }
-        if let Some(out) = &mut report {
-            let _ = writeln!(
-                out,
-                "delete_removed={removed}\ndelete_failed={failed}\nappList={local_list}"
-            );
-        }
-        log(&format!("REMOTE_ORPHAN_CLEANUP_DONE type={proto} removed={removed} failed={failed} appList={local_list}"))?;
-        ui(
+        crate::sblog::at(&report,true,||log::log!(crate::sblog::outcome(failed == 0), "delete_removed={removed}\ndelete_failed={failed}\nappList={local_list}"));
+        log(crate::sblog::outcome(failed == 0), &format!("REMOTE_ORPHAN_CLEANUP_DONE type={proto} removed={removed} failed={failed} appList={local_list}"))?;
+        cleanup_result(
             "1",
             &format!("遠端備份清理完成: 已刪除 {removed} 個，失敗 {failed} 個"),
         )?;
@@ -2313,7 +2415,7 @@ impl Session<'_> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        let root = PathBuf::from(crate::native_ui::env("MODDIR"));
+        let root = PathBuf::from(self.config.moddir.clone());
         if !root.is_absolute() {
             return Err(invalid());
         }
@@ -2354,7 +2456,7 @@ impl Session<'_> {
             os::unix::process::CommandExt,
             process::{Command, Stdio},
         };
-        if crate::native_ui::env("_SELECTION_CONFIRMED") == "1" {
+        if crate::session_config::options().opt_selection_confirmed() == "1" {
             return Ok(0);
         }
         if !matches!(kind, "remote" | "media")
@@ -2414,7 +2516,7 @@ impl Session<'_> {
                 icons,
                 view,
                 key,
-                &crate::native_ui::env("SB_ROOT_USER"),
+                &self.config.sb_root_user,
             ])
             .env(
                 "SPEEDBACKUP_LOCAL_MANAGE_CANCEL_ACK",
@@ -2435,7 +2537,7 @@ impl Session<'_> {
                 Ok(0)
             }
             _ => {
-                ui("3", "備份選擇已取消或失敗，未刪除任何備份")?;
+                ui((log::Level::Warn, "3"), "備份選擇已取消或失敗，未刪除任何備份")?;
                 Err(invalid())
             }
         }
@@ -2492,7 +2594,7 @@ impl Session<'_> {
             || (directory && rel.contains('/'))
             || (paths.len() > 1 && (directory || self.protocol != "smb" || paths.len() > 32))
         {
-            log("REMOTE_DELETE_REFUSED reason=invalid_path_or_batch")?;
+            log(log::Level::Error, "REMOTE_DELETE_REFUSED reason=invalid_path_or_batch")?;
             return Ok(false);
         }
         let path = format!("{leaf}/{rel}");
@@ -2831,7 +2933,7 @@ impl InventoryScan<'_> {
             _ => return Err(invalid()),
         }
         if !size {
-            if mode == "media-catalog" {
+            if matches!(mode, "media-catalog" | "stats") {
                 serde_json::to_writer(&mut *out, &files)?;
             } else {
                 for (name, _) in files {
@@ -2858,7 +2960,7 @@ impl InventoryScan<'_> {
                     &table,
                     key,
                 ) {
-                    let _ = log(&format!("PRESCAN_CACHE_WRITE_FAILED error={error}"));
+                    let _ = log(log::Level::Warn, &format!("PRESCAN_CACHE_WRITE_FAILED error={error}"));
                 }
             }
             for path in [before, after].into_iter().filter(|p| !p.is_empty()) {

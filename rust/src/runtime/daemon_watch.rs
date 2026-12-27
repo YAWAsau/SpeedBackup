@@ -1,10 +1,10 @@
 //! Owner-bound native watchdog. Only the supervised Binder service uses app_process.
-use super::{birth, env, line, output, write_record, Watch};
+use super::{birth, line, write_record, Watch};
 use crate::speedscan::process_helpers::protect_worker;
 use speedbackup_native_rs::{poll, ExitEvent, PollFd, POLLIN};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::fd::AsRawFd,
     path::Path,
     process::{Child, Command, Stdio},
@@ -56,21 +56,16 @@ fn wait(
     }
     Ok(fds[0].revents != 0)
 }
-fn log(tag: &str, old: u32, n: u64, pid: u32) {
+fn restart_event(tag: &str, old: u32, n: u64, pid: u32) {
     if n > 3 && n % 10 != 0 {
         return;
     }
-    let Some(dir) = std::env::var_os("SPEED_DEBUG_RUN_DIR").filter(|s| !s.is_empty()) else {
-        return;
-    };
-    if let Ok(mut f) = output(&Path::new(&dir).join("daemon_health.log"), true) {
-        if f.metadata().is_ok_and(|m| m.len() < 1048576) {
-            let ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            let _=writeln!(f,"[DEBUG] DAEMON_RESTART epochMs={ms} component={tag} previousPid={} attempt={n} spawnedPid={}",if old>1{old as i64}else{-1},if pid>1{pid as i64}else{-1});
-        }
+    let ms=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    let level = if pid > 1 { log::Level::Warn } else { log::Level::Error };
+    let report=||log::log!(level, "DAEMON_RESTART epochMs={ms} component={tag} previousPid={} attempt={n} spawnedPid={}",if old>1{old as i64}else{-1},if pid>1{pid as i64}else{-1});
+    match crate::session_config::inputs().os_speed_debug_run_dir().filter(|p|Path::new(p).is_absolute()){
+        Some(dir)=>crate::sblog::at(&Path::new(&dir).join("daemon_health.log"),true,report),
+        None=>report(),
     }
 }
 fn backoff(failures: u32) -> Duration {
@@ -170,8 +165,8 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
         attempts += 1;
         failures = failures.saturating_add(1);
         last = Some(Instant::now());
-        let spawned = Command::new(env("DEX_APP_PROCESS_BIN", "/system/bin/app_process"))
-            .arg(env("DEX_APP_PROCESS_BASE", "/system/bin"))
+        let spawned = Command::new(crate::session_config::inputs().text_dex_app_process_bin().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/system/bin/app_process".into()))
+            .arg(crate::session_config::inputs().text_dex_app_process_base().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/system/bin".into()))
             .args([class, "daemonunix", socket, "1800", owner])
             .stdin(speedbackup_native_rs::daemon_owner_input(owner))
             .stdout(Stdio::null())
@@ -187,7 +182,7 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
             tracked = Identity::current(id);
             child = Some(c);
             if write_record(Path::new(pid_file), &id.to_string()).is_err() {
-                eprintln!("DAEMON_PID_PUBLISH_FAILED component={tag}")
+                log::warn!("DAEMON_PID_PUBLISH_FAILED component={tag}")
             }
             protect_worker(
                 id,
@@ -197,9 +192,9 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
                     "root_daemon"
                 },
             );
-            log(tag, pid, attempts, id);
+            restart_event(tag, pid, attempts, id);
         } else {
-            log(tag, pid, attempts, 0)
+            restart_event(tag, pid, attempts, 0)
         }
     }
 }

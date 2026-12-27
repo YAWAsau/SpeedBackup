@@ -167,8 +167,8 @@ impl Endpoint {
         if protocol != current.protocol {
             return Err(invalid());
         }
-        let path = PathBuf::from(env("conf_path"));
-        if !path.is_absolute() || matches!(env("SPEEDBACKUP_ENTRY_MODE").as_str(), "2" | "3") {
+        let path = PathBuf::from(crate::session_config::current().conf_path.clone());
+        if !path.is_absolute() || matches!(crate::session_config::options().opt_speedbackup_entry_mode().to_owned().as_str(), "2" | "3") {
             return Err(invalid());
         }
         let fields = crate::speedscan::remote_control::settings(&path)?;
@@ -308,10 +308,10 @@ pub(super) fn leaf(bound: bool) -> Result<String> {
     };
     let value = if cached.is_empty() {
         crate::speedscan::backup_storage::leaf(
-            &env("Compression_method"),
+            &crate::session_config::current().compression_method.clone(),
             &startup::user()?,
-            &env("Backup_suffix"),
-            &env("SPEEDBACKUP_NAME_TIMESTAMP"),
+            crate::session_config::options().opt_backup_suffix(),
+            crate::session_config::options().opt_speedbackup_name_timestamp(),
         )
     } else {
         cached
@@ -340,7 +340,7 @@ pub(super) fn stop_transport(tmp: &Path, protocol: &str, health: &Path) -> Resul
     health_failure(health, "");
     match protocol {
         "webdav" => {
-            let root = PathBuf::from(env("SPEEDBACKUP_RUN_TMPDIR"));
+            let root = PathBuf::from(crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default());
             if root.is_absolute() && root.is_dir() {
                 for name in [
                     ".health-service-webdav_daemon",
@@ -350,18 +350,16 @@ pub(super) fn stop_transport(tmp: &Path, protocol: &str, health: &Path) -> Resul
                 }
             }
             let dav = Dav::load(tmp)?;
-            let _ = crate::unixsock::dav_managed(&[
-                "stop".into(),
-                tmp.into(),
-                dav.socket.into(),
-                dav.owner.into(),
-                dav.pid_file.into(),
-            ]);
+            let stopped = tmp.to_str().ok_or_else(invalid)
+                .and_then(|dir| crate::unixsock::dav_stop(dir, &dav.socket, &dav.owner, &dav.pid_file));
+            if let Err(e) = stopped {
+                log::warn!("WebDAV stop failed: {:?}", e.kind());
+            }
         }
         "smb" => {
-            let path = env("SMBCLIENT_PIDS_DIR");
+            let path = crate::session_config::options().opt_smbclient_pids_dir().to_owned();
             if Path::new(&path).is_absolute() {
-                let _ = crate::eventwait::stream_state::run(&["stop".into(), path]);
+                let _ = crate::eventwait::stream_state::stop_clients(std::path::Path::new(&path));
             }
         }
         _ => {}
@@ -377,9 +375,9 @@ pub(super) struct Dav {
 impl Dav {
     pub fn load(tmp: &Path) -> Result<Self> {
         let dex = tool("classes.dex")?;
-        let socket = env("_WEBDAV_DAEMON_SOCKET");
-        let owner = env("SPEEDBACKUP_MAIN_PID");
-        let path = env("_WEBDAV_DAEMON_PID_FILE");
+        let socket = crate::session_config::options().opt_webdav_daemon_socket().to_owned();
+        let owner = crate::session_config::current().main_pid.clone();
+        let path = crate::session_config::options().opt_webdav_daemon_pid_file().to_owned();
         let pid_file = if path.is_empty() {
             text(&tmp.join(".webdav_daemon.pid"))?.to_owned()
         } else {
@@ -401,7 +399,7 @@ impl Dav {
 }
 pub(super) fn tool(name: &str) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
-    let path = Path::new(&env("filepath")).join(name);
+    let path = Path::new(&crate::session_config::options().opt_filepath().to_owned()).join(name);
     if !path.is_absolute() {
         return Err(invalid());
     }

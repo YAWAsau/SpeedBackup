@@ -54,6 +54,7 @@ pub(super) fn run(args: &[String]) -> i32 {
     }
 }
 
+use super::backup_helpers::inventory::{self, Inventory};
 use super::backup_helpers::{read_details, stats_output, BackupStats, ReportSink};
 use serde_json::Value;
 
@@ -62,7 +63,7 @@ fn stats_list<'a>(
     current: &'a str,
     legacy: &'a str,
 ) -> io::Result<(u64, &'a str, usize)> {
-    let mut custom = 0;
+    let mut inv = Inventory::default();
     use io::{BufRead, BufReader};
     let mut files = 0;
     let mut bundle = "";
@@ -72,13 +73,13 @@ fn stats_list<'a>(
             continue;
         }
         files += 1;
-        if row
-            .strip_prefix(b"Media/")
-            .and_then(|s| std::str::from_utf8(s).ok())
-            .is_some_and(super::applist_web::is_custom_archive_name)
-        {
-            custom += 1;
-        }
+        inv.add(
+            String::from_utf8_lossy(&row)
+                .split('\t')
+                .next()
+                .unwrap_or(""),
+            0,
+        );
         if bundle.is_empty() {
             let first = row
                 .split(|b| b.is_ascii_whitespace())
@@ -90,7 +91,7 @@ fn stats_list<'a>(
             }
         }
     }
-    Ok((files, bundle, custom))
+    Ok((files, bundle, inv.summary.custom_count as usize))
 }
 
 fn summary(stats: &BackupStats) -> String {
@@ -149,16 +150,20 @@ fn render(stats: &BackupStats, root: &str, out: &mut (impl ReportSink + ?Sized))
             root.replace(['\n', '\r'], " ")
         ),
     )?;
-    out.row("log",format_args!("REMOTE_STATS_BUNDLE_SUMMARY app={} media={} valid={} total={} ssaid={} files={} size={}",
+    out.diagnostic(crate::sblog::optional(stats.valid == stats.apps),format_args!("REMOTE_STATS_BUNDLE_SUMMARY app={} media={} valid={} total={} ssaid={} files={} size={}",
                          stats.apps, stats.media, stats.valid, stats.apps, stats.ssaid, stats.files, stats.bytes))?;
     stats.report(out, true)
 }
-fn scan_bundle(root: &Path) -> io::Result<(BackupStats, Vec<String>)> {
+fn scan_bundle(
+    root: &Path,
+    inventory: Option<&Inventory>,
+) -> io::Result<(BackupStats, Vec<String>)> {
     if !root.symlink_metadata()?.is_dir() {
         return Err(io::Error::other("invalid bundle root"));
     }
     let mut stats = BackupStats::default();
     let mut bad = Vec::new();
+    let mut missing = inventory.map(|i| i.apps.clone());
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -182,6 +187,10 @@ fn scan_bundle(root: &Path) -> io::Result<(BackupStats, Vec<String>)> {
             stats.media += 1;
             continue;
         }
+        if !inventory::app_dir(&name) || missing.as_mut().is_some_and(|names| !names.remove(&name))
+        {
+            continue;
+        }
         stats.apps += 1;
         let data = read_details(&path)?;
         if data.is_empty() {
@@ -199,11 +208,17 @@ fn scan_bundle(root: &Path) -> io::Result<(BackupStats, Vec<String>)> {
         stats.valid += 1;
         stats.ssaid += usize::from(appdetails_has_any_ssaid(&parsed));
     }
+    if let Some(inv) = inventory {
+        stats.apply(inv);
+        for name in missing.unwrap_or_default() {
+            bad.push(format!("{name}: bundle app_details.json 缺失或為空"));
+        }
+    }
     bad.sort_unstable();
     Ok((stats, bad))
 }
 fn remote_stats_bundle(root: &Path, bad_out: &Path) -> io::Result<BackupStats> {
-    let (stats, bad) = scan_bundle(root)?;
+    let (stats, bad) = scan_bundle(root, None)?;
     let mut writer = BufWriter::new(File::create(bad_out)?);
     for line in bad {
         writeln!(writer, "{line}")?;
@@ -339,18 +354,16 @@ fn invalid() -> io::Error {
     io::Error::other("invalid remote management input")
 }
 
-fn local_root(base: &str, output: &str, leaf: &str, selected: &str) -> std::path::PathBuf {
+fn local_root(
+    base: &str,
+    output: &str,
+    leaf: &str,
+    selected: &str,
+) -> io::Result<Option<std::path::PathBuf>> {
     if !selected.is_empty() {
-        return selected.into();
+        return Ok(Some(selected.into()));
     }
-    let root = Path::new(base)
-        .join(output.strip_suffix('/').unwrap_or(output))
-        .join(leaf);
-    if root.is_dir() {
-        root
-    } else {
-        base.into()
-    }
+    applist_web::deep_stat_target(&Path::new(base).join(output), leaf)
 }
 
 fn hint(
@@ -520,7 +533,7 @@ fn view_key(roots: &Path, archive: &Path, mut context: Vec<u8>) -> io::Result<St
 
 pub(super) fn view_store(cache: &Path, key: &str, rows: &Path, json: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    let tmp = std::env::var_os("TMPDIR").ok_or_else(invalid)?;
+    let tmp = crate::session_config::inputs().os_tmpdir().ok_or_else(invalid)?;
     if cache != Path::new(&tmp).join(".remote-manage-view") || !digest(key) {
         return Err(invalid());
     }
@@ -555,7 +568,7 @@ pub(super) fn view_store(cache: &Path, key: &str, rows: &Path, json: &Path) -> i
 }
 
 fn view_load(cache: &Path, key: &str, output: &Path) -> io::Result<String> {
-    let tmp = std::env::var_os("TMPDIR").ok_or_else(invalid)?;
+    let tmp = crate::session_config::inputs().os_tmpdir().ok_or_else(invalid)?;
     if cache != Path::new(&tmp).join(".remote-manage-view") {
         return Err(invalid());
     }
@@ -632,13 +645,12 @@ fn input() -> io::Result<String> {
 fn stats_rows(
     cmd: &str,
     args: &[String],
-    custom: usize,
+    inventory: Option<&Inventory>,
     out: &mut (impl ReportSink + ?Sized),
 ) -> io::Result<()> {
     match (cmd, args) {
         ("report", [root, files, bytes, debug]) => {
-            let (mut stats, bad) = scan_bundle(Path::new(root))?;
-            stats.custom = custom;
+            let (mut stats, bad) = scan_bundle(Path::new(root), inventory)?;
             stats.files = files.parse().map_err(io::Error::other)?;
             stats.bytes = bytes.parse().map_err(io::Error::other)?;
             if stats.apps + stats.media + stats.custom == 0 {
@@ -663,17 +675,26 @@ fn stats_rows(
                     )
                     .is_err()
                     {
-                        out.row("log", format_args!("REMOTE_STATS_BAD_LOG_WRITE_FAILED"))?;
+                        out.diagnostic(log::Level::Warn, format_args!("REMOTE_STATS_BAD_LOG_WRITE_FAILED"))?;
                     }
                 }
             }
             Ok(())
         }
         ("local", [base, output, leaf, selected]) => {
-            let root = local_root(base, output, leaf, selected);
+            let Some(root) = local_root(base, output, leaf, selected)? else {
+                BackupStats::default().card(false);
+                return out.row(
+                    "0",
+                    format_args!(
+                        "找不到任何備份 (無 app_details.json, 已搜尋: {})",
+                        base.escape_default()
+                    ),
+                );
+            };
             let stats = super::backup_helpers::local_stats(&root)?;
             stats.card(false);
-            if stats.apps == 0 && stats.media == 0 {
+            if stats.apps == 0 && stats.media == 0 && stats.custom == 0 {
                 return out.row(
                     "0",
                     format_args!(
@@ -689,7 +710,7 @@ fn stats_rows(
 }
 fn dispatch(cmd: &str, args: &[String], out: &mut dyn Write) -> io::Result<()> {
     match (cmd, args) {
-        ("report" | "local", _) => stats_rows(cmd, args, 0, out),
+        ("report" | "local", _) => stats_rows(cmd, args, None, out),
         ("view-key", [roots, archive]) => writeln!(
             out,
             "{}",
@@ -782,6 +803,36 @@ mod tests {
         let bad = fs::read_to_string(&bad_out).expect("read bad");
         assert!(bad.contains("Broken: bundle json 格式損壞或無法解析"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_bundle_preserves_listing_totals_and_excludes_stale_metadata() -> io::Result<()> {
+        let dir = tmp_dir("stats_join");
+        let mut inv = Inventory::default();
+        for (name, size) in [
+            ("One/user.tar", 100),
+            ("Missing/data.tar", 20),
+            ("Media/Photos.tar", 30),
+            ("app_details_bundle.tar.zst", 10),
+            (".cache/a", 12),
+        ] {
+            inv.add(name, size);
+        }
+        for name in ["One", "Stale"] {
+            fs::create_dir_all(dir.join(name))?;
+            fs::write(
+                dir.join(name).join("app_details.json"),
+                r#"{"A":{"PackageName":"com.example.app","apk_version":"1","app_state":{"ssaid":"abc"}}}"#,
+            )?;
+        }
+        let (deep, bad) = scan_bundle(&dir, Some(&inv))?;
+        assert_eq!(
+            (deep.apps, deep.custom, deep.files, deep.bytes),
+            (2, 1, 4, 160)
+        );
+        assert_eq!((deep.valid, deep.ssaid, bad.len()), (1, 1, 1));
+        assert!(bad[0].starts_with("Missing:"));
+        fs::remove_dir_all(dir)
     }
 
     #[test]
@@ -906,14 +957,25 @@ mod tests {
     #[test]
     fn changed_apps_and_root_choice() -> io::Result<()> {
         let d = tmp_dir("changed");
-        fs::create_dir_all(d.join("relative/B"))?;
+        fs::create_dir_all(d.join("relative/B/One"))?;
+        fs::write(d.join("relative/B/One/user.tar"), "123")?;
         let base = d.to_str().ok_or_else(invalid)?;
-        assert_eq!(local_root(base, "relative/", "B", ""), d.join("relative/B"));
-        assert_eq!(local_root(base, "missing", "B", ""), d);
         assert_eq!(
-            local_root(base, "relative", "B", "/selected"),
+            local_root(base, "relative/", "B", "")?,
+            Some(d.join("relative/B"))
+        );
+        assert_eq!(local_root(base, "missing", "B", "")?, None);
+        assert_eq!(
+            local_root(base, "relative", "B", "/selected")?.unwrap(),
             Path::new("/selected")
         );
+        assert_eq!(
+            local_root(base, "relative", "other", "")?,
+            Some(d.join("relative/B"))
+        );
+        fs::create_dir_all(d.join("relative/C/Two"))?;
+        fs::write(d.join("relative/C/Two/app_details.json"), "{}")?;
+        assert!(local_root(base, "relative", "other", "").is_err());
         fs::write(d.join("changed"), "A a.home\nZ z.other\nZ z.other\n")?;
         let plan = super::super::remote_maps::changed_apps(&format!("{base}/changed"), "a.home")?;
         assert_eq!(plan.count, 2);

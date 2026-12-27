@@ -16,6 +16,34 @@ import java.util.concurrent.atomic.*;
 
 /** Root-side one-session native APK transport. No browser tasks, polling or arbitrary commands. */
 public final class AppListReturn {
+    private static final class Syntax {
+        static final java.util.regex.Pattern SE_INFO = java.util.regex.Pattern.compile("[A-Za-z0-9_:=.,-]{1,1024}");
+        static final java.util.regex.Pattern BASE_APK = java.util.regex.Pattern.compile("/data/app/[a-zA-Z0-9_./~=+-]+/base[.]apk");
+        static final java.util.regex.Pattern PID = java.util.regex.Pattern.compile("[1-9][0-9]{1,9}");
+        static final java.util.regex.Pattern ORIGIN_FILE = java.util.regex.Pattern.compile("sb-web-origin-[0-9]+-[0-9]+-[0-9]+");
+        static final java.util.regex.Pattern OWNER_PID = java.util.regex.Pattern.compile("[1-9][0-9]{0,9}");
+        static final java.util.regex.Pattern OWNER_TOKEN = java.util.regex.Pattern.compile("[1-9][0-9]{0,9}:[0-9]{1,20}");
+        static final java.util.regex.Pattern PTY = java.util.regex.Pattern.compile("/dev/pts/[0-9]+");
+        static final java.util.regex.Pattern ORIGIN_ERROR = java.util.regex.Pattern.compile("ORIGIN_FAILED [A-Za-z0-9_.$: -]{1,140}");
+        static final java.util.regex.Pattern USER_ID = java.util.regex.Pattern.compile("[0-9]{1,5}");
+        static final java.util.regex.Pattern QUALIFIED_PACKAGE = java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+");
+        static final java.util.regex.Pattern CONSOLE_URL = java.util.regex.Pattern.compile("unix://sb-ui-[0-9a-f]{64}/#[0-9a-f]{64}");
+        static final java.util.regex.Pattern UI_HOST = java.util.regex.Pattern.compile("sb-ui-[0-9a-f]{64}");
+        static final java.util.regex.Pattern HEX64 = java.util.regex.Pattern.compile("[0-9a-f]{64}");
+        static final java.util.regex.Pattern PACKAGE = java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)*");
+        static final java.util.regex.Pattern DIAGNOSTIC = java.util.regex.Pattern.compile("[a-zA-Z0-9 _:=.\\-]+");
+    }
+
+    // Some callers require at least two digits and no leading zero.
+    private static boolean decimalName(String name, boolean strictPid) {
+        if (name.isEmpty() || (strictPid && (name.length() < 2 || name.charAt(0) == '0'))) return false;
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
+
     private static final String PACKAGE="io.github.yawasau.speedbackup.webview";
     private static final String PROTOCOL="speedbackup.webview.v1";
     private static final String CERT="73d49c551002cb071ac89ac6bad572ec999dc0b9f2fbb381130f84fbd0ea251e";
@@ -278,7 +306,7 @@ public final class AppListReturn {
         ApplicationInfo app=info.applicationInfo;
         if(app.uid/100000!=user||!PACKAGE.equals(app.packageName))throw new SecurityException("host metadata identity");
         String se=(String)field(app,"seInfo"),suffix=(String)field(app,"seInfoUser");
-        if(se==null||suffix==null||!(se+suffix).matches("[A-Za-z0-9_:=.,-]{1,1024}"))throw new SecurityException("host seinfo");
+        if(se==null||suffix==null||!Syntax.SE_INFO.matcher((se+suffix)).matches())throw new SecurityException("host seinfo");
         return "UI_META\t"+app.uid+"\t"+se+suffix;
     }
     // Standalone app_process has no AMS ApplicationThread record. Use the
@@ -358,7 +386,7 @@ public final class AppListReturn {
                             || current.applicationInfo.uid != old.applicationInfo.uid
                             || current.getLongVersionCode() < old.getLongVersionCode()) return;
                     String apk = current.applicationInfo.sourceDir;
-                    if (apk == null || !apk.matches("/data/app/[a-zA-Z0-9_./~=+-]+/base[.]apk")
+                    if (apk == null || !Syntax.BASE_APK.matcher(apk).matches()
                             || !new File(apk).getCanonicalPath().equals(apk) || !new File(apk).isFile()) return;
                     String release = "release-" + current.lastUpdateTime;
                     File stamp = new File(GuardLifecycle.hostFiles("/.speedbackup/tools/.deployed"));
@@ -391,7 +419,7 @@ public final class AppListReturn {
     }
     private static String ownerIdentity(String pid){
         try{
-            if(pid==null||!pid.matches("[1-9][0-9]{1,9}"))return null;
+            if(pid==null||!Syntax.PID.matcher(pid).matches())return null;
             String stat=new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get("/proc/"+pid+"/stat")),java.nio.charset.StandardCharsets.UTF_8);
             String[] fields=ProcStat.fields(stat);
             if(fields[0].equals("Z"))return null;
@@ -408,7 +436,7 @@ public final class AppListReturn {
         if(c!='\n')throw new IOException("origin EOF");return line.toString();
     }
     private static String originCommand(String name,String identity,String action) throws Exception {
-        if(name==null||!name.matches("sb-web-origin-[0-9]+-[0-9]+-[0-9]+")||name.length()>96||identity==null)throw new IOException("origin identity");
+        if(name==null||!Syntax.ORIGIN_FILE.matcher(name).matches()||name.length()>96||identity==null)throw new IOException("origin identity");
         try(LocalSocket socket=new LocalSocket()){
             socket.connect(new LocalSocketAddress(name,LocalSocketAddress.Namespace.ABSTRACT));
             socket.setSoTimeout(5000);
@@ -503,8 +531,8 @@ public final class AppListReturn {
     private static String desktopRebind(Object atm,String action,String owner,int callerPid,Task original) throws Exception {
         if(!owner.equals(Integer.toString(callerPid)))return "DENIED";
         String[] fields=action.split(" ",-1);
-        if(fields.length!=3||!fields[1].matches("[1-9][0-9]{0,9}")||
-                !fields[2].matches("[1-9][0-9]{0,9}:[0-9]{1,20}"))return "DENIED";
+        if(fields.length!=3||!Syntax.OWNER_PID.matcher(fields[1]).matches()||
+                !Syntax.OWNER_TOKEN.matcher(fields[2]).matches())return "DENIED";
         String blocked=invokerBlock(fields[1],fields[2]);
         if(blocked!=null)return blocked;
         // The normal terminal helper owns keyguard waits and terminal ancestry checks.
@@ -552,7 +580,7 @@ public final class AppListReturn {
         String identity=ownerIdentity(invoker);if(identity==null)return false;
         String slave;
         try{slave=android.system.Os.readlink("/proc/"+invoker+"/fd/"+stdFd);}catch(Exception absent){return false;}
-        if(!slave.matches("/dev/pts/[0-9]+"))return false;
+        if(!Syntax.PTY.matcher(slave).matches())return false;
         String index=slave.substring(slave.lastIndexOf('/')+1);
         Object pm=HiddenApiServices.interfaceService("package","android.content.pm.IPackageManager$Stub");Object raw;
         try{raw=call(pm,"getPackageInfo",foreground.top.getPackageName(),0L,foreground.user);}catch(NoSuchMethodException older){raw=call(pm,"getPackageInfo",foreground.top.getPackageName(),0,foreground.user);}
@@ -560,7 +588,7 @@ public final class AppListReturn {
         int uid=((PackageInfo)raw).applicationInfo.uid;
         File[] processes=new File("/proc").listFiles();if(processes==null)return false;
         for(File process:processes){
-            if(!process.getName().matches("[0-9]+"))continue;
+            if(!decimalName(process.getName(), false))continue;
             try{
                 if(android.system.Os.stat(process.getPath()).st_uid!=uid)continue;
                 String appIdentity=ownerIdentity(process.getName());if(appIdentity==null)continue;
@@ -601,7 +629,7 @@ public final class AppListReturn {
                 File[] all=new File("/proc").listFiles();if(all==null)return;
                 boolean hostAlive=false;
                 for(File f:all)try{
-                    if(!f.getName().matches("[1-9][0-9]+")||android.system.Os.stat(f.getPath()).st_uid!=uid)continue;
+                    if(!decimalName(f.getName(), true)||android.system.Os.stat(f.getPath()).st_uid!=uid)continue;
                     String name=new String(java.nio.file.Files.readAllBytes(new File(f,"cmdline").toPath()),java.nio.charset.StandardCharsets.UTF_8).split("\\x00",2)[0];
                     if(!name.equals(PACKAGE)&&!name.equals(PACKAGE+":guardian"))continue;
                     hostAlive=true;
@@ -640,7 +668,7 @@ public final class AppListReturn {
         originStage="owner";
         if(args.length!=8)throw new IllegalArgumentException("origin arguments");
         final String name=args[1],owner=args[2],identity=ownerIdentity(owner);
-        if(identity==null||!name.matches("sb-web-origin-[0-9]+-[0-9]+-[0-9]+")||name.length()>96)throw new IllegalArgumentException("origin owner");
+        if(identity==null||!Syntax.ORIGIN_FILE.matcher(name).matches()||name.length()>96)throw new IllegalArgumentException("origin owner");
         originStage="foreground";
         List<?> list=tasks(atm);if(list.isEmpty()||!unlocked())throw new IllegalStateException("origin absent");
         Task original=new Task(list.get(0));
@@ -771,7 +799,7 @@ public final class AppListReturn {
         FutureTask<String> ready=new FutureTask<>(()->boundedLine(process.getInputStream()));Thread reader=new Thread(ready,"origin-ready");reader.setDaemon(true);reader.start();
         try{
             String result=ready.get(12,TimeUnit.SECONDS);
-            if(!"ORIGIN_READY".equals(result))throw new IOException("origin startup "+(result.matches("ORIGIN_FAILED [A-Za-z0-9_.$: -]{1,140}")?result:"invalid handshake"));
+            if(!"ORIGIN_READY".equals(result))throw new IOException("origin startup "+(Syntax.ORIGIN_ERROR.matcher(result).matches()?result:"invalid handshake"));
             if(!"OK".equals(originCommand(name,identity,"PROBE")))throw new IOException("origin probe rejected");
         }
         catch(Exception failure){process.destroyForcibly();throw failure;}
@@ -784,30 +812,108 @@ public final class AppListReturn {
         catch(NoSuchMethodException old){ app=(ApplicationInfo)call(pm,"getApplicationInfo",pkg,0,user); }
         return app!=null && app.uid/100000==user && pkg.equals(app.packageName) ? app : null;
     }
+    // Socket and pipe share the same Binder endpoint. Bound the combined work.
+    private static final java.util.concurrent.Semaphore ICON_READERS = new java.util.concurrent.Semaphore(2, true);
+
     private static String icons(String request,IBinder endpoint) throws Exception {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         String[] fields=request.split("\\t",-1);
-        if(fields.length<3||fields.length>102||!fields[1].matches("[0-9]{1,5}"))throw new IllegalArgumentException("icon request");
+        if(fields.length<3||fields.length>102||!Syntax.USER_ID.matcher(fields[1]).matches())throw new IllegalArgumentException("icon request");
         int user=Integer.parseInt(fields[1]);
-        for(int i=2;i<fields.length;i++)if(fields[i].length()>265||!fields[i].matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+"))throw new IllegalArgumentException("icon package");
+        for(int i=2;i<fields.length;i++)if(fields[i].length()>265||!Syntax.QUALIFIED_PACKAGE.matcher(fields[i]).matches())throw new IllegalArgumentException("icon package");
         Object pm=HiddenApiServices.interfaceService("package","android.content.pm.IPackageManager$Stub");
         StringBuilder out=new StringBuilder("ICONS\t");
         long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(6);
-        for(int i=2;i<fields.length;i++){
-            String value="";
-            if(System.nanoTime()<deadline)try{
-                ApplicationInfo app=iconInfo(pm,user,fields[i]);
-                if(app!=null){
-                    Parcel data=Parcel.obtain(),reply=Parcel.obtain();
-                    try{
-                        data.writeInterfaceToken(PROTOCOL);data.writeInt(1);app.writeToParcel(data,0);
-                        if(endpoint.transact(4,data,reply,0)){
-                            reply.readException();byte[] png=reply.createByteArray();
-                            if(png!=null&&png.length<=32768)value=android.util.Base64.encodeToString(png,android.util.Base64.NO_WRAP);
-                        }
-                    }finally{data.recycle();reply.recycle();}
+        String[] values = new String[fields.length];
+        AtomicInteger next = new AtomicInteger(2);
+        Callable<Void> fetch = () -> {
+            for (int i; (i = next.getAndIncrement()) < fields.length;) {
+                String value="";
+                if(System.nanoTime()<deadline)try{
+                    ApplicationInfo app=iconInfo(pm,user,fields[i]);
+                    if(app!=null){
+                        Parcel data=Parcel.obtain(),reply=Parcel.obtain();
+                        try{
+                            data.writeInterfaceToken(PROTOCOL);data.writeInt(1);app.writeToParcel(data,0);
+                            if(endpoint.transact(4,data,reply,0)){
+                                reply.readException();byte[] png=reply.createByteArray();
+                                if(png!=null&&png.length<=32768)value=android.util.Base64.encodeToString(png,android.util.Base64.NO_WRAP);
+                            }
+                        }finally{data.recycle();reply.recycle();}
+                    }
+                }catch(RemoteException e){next.set(fields.length);throw e;}catch(Exception e){System.err.println("WEBVIEW_ICON_UNAVAILABLE user="+user+" package="+fields[i]+" error="+e.getClass().getSimpleName());}
+                values[i] = value;
+            }
+            return null;
+        };
+        Callable<Void> read = () -> {
+            long remaining = deadline - System.nanoTime();
+            boolean acquired;
+            try {
+                acquired = remaining > 0 && ICON_READERS.tryAcquire(remaining, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException interrupted) {
+                next.set(fields.length);
+                Thread.currentThread().interrupt();
+                throw interrupted;
+            }
+            if (!acquired) {
+                // The original deadline still applies. Fill unclaimed entries
+                // with empty replies without making another Binder call.
+                for (int i; (i = next.getAndIncrement()) < fields.length;) values[i] = "";
+                return null;
+            }
+            try {
+                return fetch.call();
+            } finally {
+                ICON_READERS.release();
+            }
+        };
+        // Bound both the outstanding Binder parcels and concurrent bitmap work.
+        // Both readers use the same session, deadline and target-user checks.
+        boolean parallel = false;
+        if (fields.length >= 6 && Runtime.getRuntime().availableProcessors() > 1) {
+            try {
+                Object power = HiddenApiServices.interfaceService("power", "android.os.IPowerManager$Stub");
+                parallel = Boolean.FALSE.equals(call(power, "isPowerSaveMode"));
+            } catch (Exception | LinkageError ignored) { }
+        }
+        if (parallel) {
+            FutureTask<Void> helper = new FutureTask<>(read);
+            Thread worker = new Thread(helper, "icon-batch");
+            worker.setDaemon(true);
+            worker.start();
+            Throwable primary = null;
+            try {
+                read.call();
+            } catch (Exception | Error failure) {
+                primary = failure;
+                throw failure;
+            } finally {
+                try {
+                    helper.get();
+                } catch (InterruptedException interrupted) {
+                    next.set(fields.length);
+                    // A Binder call already in flight cannot be cancelled.
+                    // Keep this batch busy until it relinquishes its parcels.
+                    while (worker.isAlive()) {
+                        try { worker.join(); }
+                        catch (InterruptedException again) { /* restore below */ }
+                    }
+                    Thread.currentThread().interrupt();
+                    if (primary == null) throw interrupted;
+                    primary.addSuppressed(interrupted);
+                } catch (ExecutionException failed) {
+                    if (primary != null) primary.addSuppressed(failed);
+                    else if (failed.getCause() instanceof RemoteException) throw (RemoteException) failed.getCause();
+                    else throw failed;
                 }
-            }catch(RemoteException e){throw e;}catch(Exception e){System.err.println("WEBVIEW_ICON_UNAVAILABLE user="+user+" package="+fields[i]+" error="+e.getClass().getSimpleName());}
-            if(i>2)out.append(';');out.append(fields[i]).append(':').append(value);
+            }
+        } else {
+            read.call();
+        }
+        for (int i = 2; i < fields.length; i++) {
+            if (i > 2) out.append(';');
+            out.append(fields[i]).append(':').append(values[i]);
         }
         return out.toString();
     }
@@ -898,7 +1004,7 @@ public final class AppListReturn {
             final boolean desktopRequest=parallelOrigin||(args.length==1&&args[0].equals("--desktop"));
             final String desktopConsole=System.getenv("SPEEDBACKUP_CONSOLE_URL");
             if(desktopRequest){
-                if(desktopConsole==null||!desktopConsole.matches("unix://sb-ui-[0-9a-f]{64}/#[0-9a-f]{64}"))
+                if(desktopConsole==null||!Syntax.CONSOLE_URL.matcher(desktopConsole).matches())
                     throw new SecurityException("desktop console unavailable");
                 System.out.println(socketMetadata());
                 metadataAt=android.os.SystemClock.elapsedRealtime();
@@ -970,7 +1076,7 @@ public final class AppListReturn {
             if(origin.user<0)throw new IllegalStateException("origin unsupported");
             if(args.length!=1)throw new IllegalStateException("native APK unavailable");
             String url=args[0];Uri uri=Uri.parse(url);
-            if(!"unix".equals(uri.getScheme())||uri.getHost()==null||!uri.getHost().matches("sb-ui-[0-9a-f]{64}")||uri.getPort()!=-1||uri.getUserInfo()!=null||!"/".equals(uri.getPath())||uri.getQuery()!=null||uri.getFragment()==null||!uri.getFragment().matches("[0-9a-f]{64}"))throw new IllegalArgumentException("URL");
+            if(!"unix".equals(uri.getScheme())||uri.getHost()==null||!Syntax.UI_HOST.matcher(uri.getHost()).matches()||uri.getPort()!=-1||uri.getUserInfo()!=null||!"/".equals(uri.getPath())||uri.getQuery()!=null||uri.getFragment()==null||!Syntax.HEX64.matcher(uri.getFragment()).matches())throw new IllegalArgumentException("URL");
             String owner=System.getenv("SPEEDBACKUP_WEB_OWNER_PID");
             final String identity=ownerIdentity(owner);
             final String originName=System.getenv("SPEEDBACKUP_WEB_ORIGIN_SOCKET");
@@ -1002,7 +1108,7 @@ public final class AppListReturn {
                 System.out.println("DESKTOP_TARGET");System.out.flush();
                 url=boundedLine(System.in,256);
                 pageAt=SystemClock.elapsedRealtime();
-                if(!url.matches("unix://sb-ui-[0-9a-f]{64}/#[0-9a-f]{64}"))throw new SecurityException("desktop page");
+                if(!Syntax.CONSOLE_URL.matcher(url).matches())throw new SecurityException("desktop page");
                 uri=Uri.parse(url);
             }
             final int uid=info.applicationInfo.uid;
@@ -1023,7 +1129,7 @@ public final class AppListReturn {
                     int user=data.readInt();
                     String pkg=data.readString();
                     if(reply==null||endpoint.get()==null||closed.getCount()==0||user<0||user>99999||
-                            pkg==null||pkg.length()>265||!pkg.matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)*"))return false;
+                            pkg==null||pkg.length()>265||!Syntax.PACKAGE.matcher(pkg).matches())return false;
                     long identity=Binder.clearCallingIdentity();
                     try{
                         Object pm=HiddenApiServices.interfaceService("package","android.content.pm.IPackageManager$Stub");
@@ -1036,7 +1142,7 @@ public final class AppListReturn {
                 }
                 if(code==7){if(endpoint.get()==null)return false;ready.countDown();return true;}
                 if(code==8){presentationFailed.set(true);System.err.println("WEBVIEW_PRESENTATION_FAILED uid="+uid);ready.countDown();return true;}
-                if(code==9){String detail=data.readString();if(detail!=null&&detail.length()<=1024&&diagnosticCount.getAndIncrement()<64&&detail.matches("[a-zA-Z0-9 _:=.\\-]+"))System.err.println("WEBVIEW_DIAGNOSTIC uid="+uid+" "+detail);return true;}
+                if(code==9){String detail=data.readString();if(detail!=null&&detail.length()<=1024&&diagnosticCount.getAndIncrement()<64&&Syntax.DIAGNOSTIC.matcher(detail).matches())System.err.println("WEBVIEW_DIAGNOSTIC uid="+uid+" "+detail);return true;}
                 if(code==2||code==4){if(code==4)command.set(4);else command.compareAndSet(0,3);closed.countDown();event.countDown();ready.countDown();return true;}
                 if(code==5){held.countDown();return true;}
                 if(code==6){String id=data.readString();int accepted=data.readInt();CountDownLatch pending=navigation.get();if(pending!=null&&id!=null&&id.equals(navigationId.get())){navigationAccepted.set(accepted);pending.countDown();}return true;}return false;
@@ -1122,11 +1228,11 @@ public final class AppListReturn {
                     line=new StringBuilder();
                     while((c=commands.read())!=-1&&c!='\n'&&line.length()<26000)line.append((char)c);
                     if(c=='\n'&&line.toString().startsWith("NAV\t")){
-                        String[] nav=line.toString().split("\t",3);if(nav.length!=3||!nav[1].matches("[0-9a-f]{64}"))throw new SecurityException("navigation id");
+                        String[] nav=line.toString().split("\t",3);if(nav.length!=3||!Syntax.HEX64.matcher(nav[1]).matches())throw new SecurityException("navigation id");
                         boolean ok=false,detached=false;CountDownLatch done=new CountDownLatch(1);
                         try{
                             String target=nav[2];Uri targetUri=Uri.parse(target);
-                            if(!"unix".equals(targetUri.getScheme())||targetUri.getHost()==null||!targetUri.getHost().matches("sb-ui-[0-9a-f]{64}")||targetUri.getPort()!=-1||targetUri.getUserInfo()!=null||!"/".equals(targetUri.getPath())||targetUri.getQuery()!=null||targetUri.getFragment()==null||!targetUri.getFragment().matches("[0-9a-f]{64}"))throw new SecurityException("navigation URL");
+                            if(!"unix".equals(targetUri.getScheme())||targetUri.getHost()==null||!Syntax.UI_HOST.matcher(targetUri.getHost()).matches()||targetUri.getPort()!=-1||targetUri.getUserInfo()!=null||!"/".equals(targetUri.getPath())||targetUri.getQuery()!=null||targetUri.getFragment()==null||!Syntax.HEX64.matcher(targetUri.getFragment()).matches())throw new SecurityException("navigation URL");
                             // An existing authenticated Binder can update its page in the background.
                             // This does not launch/focus an Activity or change the current app.
                             if(!scoped||!identity.equals(ownerIdentity(owner))||!"OK".equals(originCommand(originName,identity,"PROBE"))||closed.getCount()==0||endpoint.get()==null||!endpoint.get().isBinderAlive()){

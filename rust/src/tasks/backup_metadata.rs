@@ -137,17 +137,17 @@ pub(super) fn state(j: &Session, folder: &Path, label: &str, pkg: &str) -> Resul
                     j,
                     &next.previous,
                     &next.current,
-                    &crate::native_ui::env("SPEED_DEBUG_DEX_HUMAN_LOG"),
+                    crate::session_config::options().opt_speed_debug_dex_human_log(),
                 );
             }
             j.accounting.mark(j.tmp, Some(label))?;
             ui("1", "備份統一AppState快照成功")?;
-            log(&format!("OK: {}", tr("備份統一AppState快照")))?;
+            log(log::Level::Info, &format!("OK: {}", tr("備份統一AppState快照")))?;
         }
         Ok(())
     };
     if let Err(e) = apply() {
-        eprintln!("profile {pkg}: {e}");
+        log::error!("profile {pkg}: {e}");
         j.accounting.merge([0, 0, 0, 0, 1, 0])?;
         operation_problem("appstate_failed")?;
         ui_raw(
@@ -233,17 +233,17 @@ pub(super) fn keystore(pkg: &str, uid: &str) -> Option<bool> {
         Ok(false) => {
             // A numeric UID switch cannot attest the app's SELinux context.
             // An empty listing must not erase a known positive from an earlier scan.
-            let _=log(&format!("KEYSTORE_SCAN_SKIP package={pkg} uid={uid} backend=uid reason=empty metadata=unknown action=preserve"));
+            let _=log(log::Level::Warn, &format!("KEYSTORE_SCAN_SKIP package={pkg} uid={uid} backend=uid reason=empty metadata=unknown action=preserve"));
             None
         }
         Ok(value) => {
-            let _ = log(&format!(
+            let _ = log(log::Level::Info, &format!(
                 "KEYSTORE_SCAN_OK package={pkg} uid={uid} backend=uid metadata=known"
             ));
             Some(value)
         }
         Err(e) => {
-            let _=log(&format!("KEYSTORE_SCAN_SKIP package={pkg} uid={uid} backend=uid reason={:?} metadata=unknown action=preserve",e.kind()));
+            let _=log(log::Level::Warn, &format!("KEYSTORE_SCAN_SKIP package={pkg} uid={uid} backend=uid reason={:?} metadata=unknown action=preserve",e.kind()));
             None
         }
     }

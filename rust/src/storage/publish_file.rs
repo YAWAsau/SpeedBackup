@@ -695,7 +695,7 @@ pub fn run(args: &[String]) -> i32 {
         None,
     ) {
         Ok(n) => {
-            if std::env::var_os("SPEEDBACKUP_PUBLISH_TIMING").is_some() {
+            if crate::session_config::inputs().os_speedbackup_publish_timing().is_some() {
                 eprintln!(
                     "PUBLISH_TIMING bytes={n} elapsedUs={}",
                     started.elapsed().as_micros()

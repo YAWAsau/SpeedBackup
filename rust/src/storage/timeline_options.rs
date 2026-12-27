@@ -1,7 +1,7 @@
 use super::*;
 fn root() -> io::Result<PathBuf> {
     let root = PathBuf::from(
-        std::env::var_os("SPEEDBACKUP_SELECTION_REPORT")
+        crate::session_config::inputs().os_speedbackup_selection_report()
             .ok_or_else(|| err("timeline selection unavailable"))?,
     );
     let m = fs::symlink_metadata(&root)?;

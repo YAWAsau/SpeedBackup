@@ -507,8 +507,8 @@ fn snapshot_for_package(stream: &UnixStream, package: &str) -> io::Result<Value>
             );
         }
     }
-    let run = std::env::var_os("SPEEDBACKUP_RUN_TMPDIR");
-    let health = std::env::var_os("SPEEDBACKUP_REMOTE_HEALTH_DIR");
+    let run = crate::session_config::inputs().os_speedbackup_run_tmpdir();
+    let health = crate::session_config::inputs().os_speedbackup_remote_health_dir();
     registry_rows(
         &mut rows,
         &mut seen,

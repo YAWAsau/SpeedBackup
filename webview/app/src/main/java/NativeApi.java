@@ -167,7 +167,13 @@ final class NativeApi implements AutoCloseable {
     }
 
     void remoteHealth(java.util.function.Consumer<String> event) throws IOException {
-        HttpURLConnection c=new UnixHttpConnection(origin+"/api/remote-health");
+        observeLines("/api/remote-health", event);
+    }
+    void otgEvents(java.util.function.Consumer<String> event) throws IOException {
+        observeLines("/api/otg-events", event);
+    }
+    private void observeLines(String route, java.util.function.Consumer<String> event) throws IOException {
+        HttpURLConnection c=new UnixHttpConnection(origin+route);
         synchronized(this){if(closed)throw new IOException("Session closed");active.add(c);}
         try {
             c.setInstanceFollowRedirects(false);c.setUseCaches(false);c.setConnectTimeout(5000);c.setReadTimeout(0);

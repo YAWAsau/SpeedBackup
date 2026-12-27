@@ -27,7 +27,7 @@ impl Progress {
     fn new() -> Self {
         // Like tar progress: separate nonblocking tty, never alter payload fd flags.
         // With no terminal, stay quiet; the shell still prints the final summary.
-        let web = std::env::var("SPEEDBACKUP_WEB_PROGRESS_FIFO").ok();
+        let web = crate::session_config::inputs().text_speedbackup_web_progress_fifo().ok();
         let tty = web
             .as_deref()
             .into_iter()
@@ -48,7 +48,7 @@ impl Progress {
             sample_at: now,
             sample_bytes: 0,
             speed: 0.0,
-            color: std::env::var("SPEEDBACKUP_STREAM_BENCH_COLOR")
+            color: crate::session_config::inputs().text_speedbackup_stream_bench_color()
                 .ok()
                 .and_then(|s| s.parse::<u8>().ok())
                 .unwrap_or(51),

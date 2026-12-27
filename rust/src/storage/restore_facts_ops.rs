@@ -258,13 +258,6 @@ pub fn cmd_package_compare(args: &[String]) -> i32 {
     let summary_out_path = Path::new(&args[5]);
     let remote_out_path = Path::new(&args[6]);
 
-    let summary_raw = match fs::read_to_string(summary_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("restore-package-compare read summary failed: {e}");
-            return 1;
-        }
-    };
     let facts_raw = match fs::read_to_string(facts_path) {
         Ok(s) => s,
         Err(e) => {
@@ -273,6 +266,43 @@ pub fn cmd_package_compare(args: &[String]) -> i32 {
         }
     };
 
+    let Ok(Comparison { plan: out_buf, remote: remote_out_buf, summary: summary_text, status }) =
+        compare_packages(CompareRequest { facts_raw: &facts_raw, summary_path, remote_files_path, propfind_path })
+    else { return 1 };
+    if let Err(e) = atomic_write(remote_out_path, &remote_out_buf) {
+        eprintln!("restore-package-compare write remote_out failed: {e}");
+        return 1;
+    }
+    if let Err(e) = atomic_write(out_path, &out_buf) {
+        eprintln!("restore-package-compare write out failed: {e}");
+        return 1;
+    }
+    let _ = atomic_write(summary_out_path, &summary_text);
+    println!("{status}");
+    0
+}
+pub(super) struct Comparison {
+    pub remote: String,
+    pub plan: String,
+    pub summary: String,
+    pub status: String,
+}
+pub(super) struct CompareRequest<'a> {
+    pub facts_raw: &'a str,
+    pub summary_path: &'a Path,
+    pub remote_files_path: Option<&'a Path>,
+    pub propfind_path: Option<&'a Path>,
+}
+
+pub(super) fn compare_packages(request: CompareRequest<'_>) -> std::io::Result<Comparison> {
+    let CompareRequest { facts_raw, summary_path, remote_files_path, propfind_path } = request;
+    let summary_raw = match fs::read_to_string(summary_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("restore-package-compare read summary failed: {e}");
+            return Err(std::io::Error::other("package compare failed"));
+        }
+    };
     // Build sorted 7-column meta rows matching `awk ... | LC_ALL=C sort`
     let mut meta_lines: Vec<String> = Vec::new();
     for raw in summary_raw.lines() {
@@ -287,7 +317,7 @@ pub fn cmd_package_compare(args: &[String]) -> i32 {
         }
     }
     if meta_lines.is_empty() {
-        return 1;
+        return Err(std::io::Error::other("package compare failed"));
     }
     meta_lines.sort();
 
@@ -338,11 +368,6 @@ pub fn cmd_package_compare(args: &[String]) -> i32 {
             rf.insert(format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]));
         }
     }
-    if let Err(e) = atomic_write(remote_out_path, &remote_out_buf) {
-        eprintln!("restore-package-compare write remote_out failed: {e}");
-        return 1;
-    }
-
     // Parse facts_tsv keyed by package name (cols[1])
     let mut facts: HashMap<String, FactRow> = HashMap::new();
     for raw in facts_raw.lines() {
@@ -512,20 +537,12 @@ pub fn cmd_package_compare(args: &[String]) -> i32 {
         ));
     }
 
-    if let Err(e) = atomic_write(out_path, &out_buf) {
-        eprintln!("restore-package-compare write out failed: {e}");
-        return 1;
-    }
-
     let summary_text = format!(
         "total={total}\ninstalled={installed}\nmissing={missing}\nremoteNewer={remote_newer}\nlocalNewer={local_newer}\nsameOrUnknown={same_or_unknown}\npayloadMissing={payload_missing}\nsystemOrUpdated={system_or_updated}\ndefaultHomeHints={default_home_hints}\ndefaultImeHints={default_ime_hints}\n"
     );
-    let _ = atomic_write(summary_out_path, &summary_text);
-
-    println!(
+    Ok(Comparison { plan: out_buf, remote: remote_out_buf, summary: summary_text, status: format!(
         "{total}\t{installed}\t{missing}\t{remote_newer}\t{local_newer}\t{payload_missing}\t{system_or_updated}\t{default_home_hints}\t{default_ime_hints}"
-    );
-    0
+    ) })
 }
 
 #[cfg(test)]
@@ -641,7 +658,16 @@ mod tests {
             rem_out.to_string_lossy().into(),
         ]);
         assert_eq!(rc, 0);
+        let memory = compare_packages(CompareRequest {
+            facts_raw: &fs::read_to_string(&facts).unwrap(),
+            summary_path: &summary,
+            remote_files_path: Some(&remote),
+            propfind_path: None,
+        }).unwrap();
         let out_text = fs::read_to_string(&out).unwrap();
+        assert_eq!(memory.plan, out_text);
+        assert_eq!(memory.remote, fs::read_to_string(&rem_out).unwrap());
+        assert_eq!(memory.summary, fs::read_to_string(&sum_out).unwrap());
         assert!(out_text.contains("AppA\tcom.example.a\t20\ttrue\t10\t10123"));
         assert!(out_text.contains("\tremote_newer\tinstall\tremote_newer\n"));
         assert!(out_text.contains("\tdefault_ime_candidate\tlocal_missing+remote_apk_missing\tmissing\tremote_apk_missing\n"));

@@ -1,6 +1,6 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md)
+[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
 
 A native Android app for backing up apps and data locally or remotely over SMB and WebDAV.
 
@@ -27,10 +27,10 @@ A native Android app for backing up apps and data locally or remotely over SMB a
 - **App state and safeguards** — Back up and restore SSAIDs, permissions, AppOps and battery policies. The Rust daemon manages freezing for apps with exclusive UIDs. Installation checks use `SettingsProvider`.
 - **Local and remote storage** — Discover devices on your LAN, stream backups and restores over SMB or WebDAV, and schedule backups with conditions.
 - **Skip unchanged items** — SpeedBackup checks versions, sizes and recorded state to decide what needs another backup. It can clean up temporary archives in the background after an interruption.
-- **Four languages and two interface styles** — Choose Traditional Chinese, Simplified Chinese, English or Russian. Both Material 3 and Miuix support light and dark themes and custom wallpapers.
+- **Eight languages and two interface styles** — Choose a language and either Miuix or Material in Settings. Open Theme to adjust colors, contrast and wallpaper.
 - **Floating progress and task reconnection** — The floating window shows live progress and estimated time remaining. Reconnect to running jobs after leaving the app or reopening it after an update. SpeedBackup automatically archives diagnostic reports when errors occur.
 
-Current version **v1683**. See the [release notes](RELEASE_NOTES.md) or [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest) for new features and fixes.
+Current version **v1760**. See the [release notes](RELEASE_NOTES.md) or [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest) for new features and fixes.
 
 ## Getting started
 
@@ -38,11 +38,33 @@ Current version **v1683**. See the [release notes](RELEASE_NOTES.md) or [GitHub 
 
 1. Download and install `SpeedBackup-v*.apk` from [Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest).
 2. Open SpeedBackup and follow the prompts to grant root access. The main screen opens automatically.
-3. In **Settings → Backup settings**, choose a destination and the items to back up. Save your settings and open **Features** to start a backup or restore.
+3. Long-press the connection status on the Features tab to select local storage, SMB/WebDAV or a mounted OTG drive.
 
 > **Migrating from the legacy script** — Install the standalone APK directly. Keep your original backups and confirm that the new version can read your existing directories before restoring. You can skip the old script’s online update.
 
 GitHub’s **Source code** archives contain project files. Use the APK to install the app on your phone. For detailed instructions, see the [user guide](docs/USER_GUIDE.md).
+
+## Backup, restore and management
+
+Check the Android user and destination, then select apps, messages or call history. Keep a separate copy before restoring. A restore can overwrite data. Verify the server again after changing credentials.
+
+**Backup & Restore Location** — OTG applies to the current session, including backup management and statistics. Use exFAT and leave the drive connected until the job finishes. FAT32 is for browsing only.
+
+**Scheduled backup** — Apps playing audio are skipped by default. Scheduled backups support catch-up runs and Live Updates (Android 16+). Check the history for delays and the final summary for failed or unfinished items. If you want to include the player in this backup, pause playback first. If the drive disconnects, reconnect it and check the log before retrying.
+
+## Settings and diagnostics
+
+Choose a static background and turn off dynamic colors to pick a theme color. Pure black OLED requires a static dark theme. About lists background services and component versions.
+
+- Features → Backup → Back Up Apps
+- Features → Restore / Local restore → Restore backup
+- Features → Backup Manager
+- Features → Scheduled backup → Show Live Updates
+- Settings → Language
+- Settings → Theme
+- Settings → About → Background services
+- Settings → About → Event-Driven Status
+- Settings → About → Built-in Components
 
 ## Remote sign-in and restore
 
@@ -66,7 +88,7 @@ GitHub’s **Source code** archives contain project files. Use the APK to instal
 
 The repository bundles the upstream sources and dependencies required for the APK, Dex and Rust builds. Set up the tools in the [build guide](BUILDING.md), then run `./build.ps1` to build Dex, Rust and the APK in that order. Forks can generate their own signing identity without restoring a separate upstream bundle.
 
-Required executables remain in `tools/`. The build sources for busybox, zstd and tar are maintained separately. See [upstream sources](docs/UPSTREAM_SOURCES.md).
+[GNU tar](third_party/gnu-tar/README.md) · [zstd / tools](docs/UPSTREAM_SOURCES.md)
 
 The [complete Android Samba source kit](third_party/samba/README.md) includes upstream archives, build scripts and the [full patch](third_party/samba/speedbackup-samba.patch).
 

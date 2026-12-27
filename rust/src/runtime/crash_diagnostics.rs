@@ -787,7 +787,7 @@ mod target_anr;
 pub fn collect(dir: &Path) -> io::Result<()> {
     if super::command_lifecycle::translated_arm() {
         if let Err(e) = target_anr::collect(dir) {
-            eprintln!("TARGET_ANR_UNAVAILABLE {e}");
+            log::warn!("TARGET_ANR_UNAVAILABLE {e}");
         }
         return collect_from(dir, Path::new("/data/tombstones"), bounded_logcat(), &[]);
     }
@@ -796,7 +796,7 @@ pub fn collect(dir: &Path) -> io::Result<()> {
         let result = collect_from(dir, Path::new("/data/tombstones"), bounded_logcat(), &[]);
         if let Ok(handle) = worker {
             if let Ok(Err(e)) = handle.join() {
-                eprintln!("TARGET_ANR_UNAVAILABLE {e}");
+                log::warn!("TARGET_ANR_UNAVAILABLE {e}");
             }
         }
         result
@@ -806,7 +806,7 @@ pub fn collect(dir: &Path) -> io::Result<()> {
 // lock, readiness, worker or live crash directory, and never clears log buffers.
 pub fn capture_start_failure(reason: &str) {
     if let Err(e) = start_failure_archive(reason) {
-        eprintln!("START_DIAGNOSTICS unavailable: {e}; original failure unchanged");
+        log::warn!("START_DIAGNOSTICS unavailable: {e}; original failure unchanged");
     }
 }
 fn start_failure_archive(reason: &str) -> io::Result<std::path::PathBuf> {
@@ -828,15 +828,12 @@ fn start_failure_archive(reason: &str) -> io::Result<std::path::PathBuf> {
         ));
         if reason.lines().next() == Some("launcher_home_missing") {
             if let Err(e) = super::diagnostic_session::startup_output(active, dir) {
-                eprintln!("STARTUP_OUTPUT_UNAVAILABLE {e}");
+                log::warn!("STARTUP_OUTPUT_UNAVAILABLE {e}");
             }
         }
-        super::diagnostic_session::snapshot_command(&[
-            dir.to_string_lossy().into_owned(),
-            active.to_string_lossy().into_owned(),
-        ])
+        super::diagnostic_session::snapshot_run(dir, &active.to_string_lossy()).err().unwrap_or(0)
     });
-    super::debug_archive::prune_command(&[base.to_string_lossy().into_owned(), "10".into()]);
+    let _ = super::debug_archive::prune(&base, 10);
     archive
 }
 /// Independent diagnostic-only entry: no session lock, launch, cancellation or reconnect.
@@ -854,7 +851,7 @@ pub fn startup_command(args: &[String]) -> i32 {
     {
         return 2;
     }
-    let exit = std::env::var("SPEEDBACKUP_START_EXIT")
+    let exit = crate::session_config::inputs().text_speedbackup_start_exit()
         .ok()
         .and_then(|v| v.parse::<u8>().ok());
     let reason = format!("{}\ncallerExit={exit:?}", args[0]);
@@ -868,12 +865,12 @@ pub fn startup_command(args: &[String]) -> i32 {
         {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("START_DIAGNOSTICS export_failed={e}");
+                log::warn!("START_DIAGNOSTICS export_failed={e}");
                 1
             }
         },
         Err(e) => {
-            eprintln!("START_DIAGNOSTICS unavailable: {e}; original work unchanged");
+            log::warn!("START_DIAGNOSTICS unavailable: {e}; original work unchanged");
             1
         }
     }
@@ -902,7 +899,7 @@ fn failure_archive_in(
         ))
         .as_bytes(),
     )?;
-    if let Ok(raw) = std::env::var("SPEEDBACKUP_START_STDERR") {
+    if let Ok(raw) = crate::session_config::inputs().text_speedbackup_start_stderr() {
         let captured = (|| -> io::Result<()> {
             use std::io::{Seek, SeekFrom};
             let path = Path::new(&raw);
@@ -1010,10 +1007,10 @@ fn failure_archive_in(
         )?;
         return Err(e);
     }
-    eprintln!("START_DIAGNOSTICS archive={}", archive.display());
+    log::warn!("START_DIAGNOSTICS archive={}", archive.display());
     // Only this invocation's freshly-created directory is owned by us.
     if let Err(e) = fs::remove_dir_all(&dir) {
-        eprintln!("START_DIAGNOSTICS cleanup unavailable: {e}");
+        log::warn!("START_DIAGNOSTICS cleanup unavailable: {e}");
     }
     Ok(archive)
 }

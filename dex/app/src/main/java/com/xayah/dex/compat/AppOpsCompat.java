@@ -115,8 +115,10 @@ public final class AppOpsCompat {
         try {
             HiddenApiReflection.invokeFlexible(appOpsManager, "setUidMode", op, uid, mode);
             return;
-        } catch (Throwable first) {
-            CompatDebug.throwable("setUidMode(int,int,int)", first);
+        } catch (NoSuchMethodException missing) {
+            // Reflection wraps anything thrown by the method itself. Only
+            // failed lookup proves that no write could have been submitted.
+            CompatDebug.throwable("setUidMode(int,int,int)", missing);
         }
         try {
             String publicName = resolver != null ? resolver.getPublicName(op) : AppOpsManagerHidden.opToPublicName(op);
@@ -173,6 +175,18 @@ public final class AppOpsCompat {
         return tryGetPackageModeRaw(appOpsManager, op, uid, packageName, true, null);
     }
 
+    // A failed Binder transaction cannot be treated as an absent vendor
+    // signature, a framework default or permission to issue a new write.
+    public static void throwIfRemoteFailure(Throwable failure) {
+        Throwable cause = failure;
+        for (int depth = 0; cause != null && depth < 16; depth++) {
+            if (cause instanceof android.os.RemoteException) {
+                throw new IllegalStateException("AppOps service unavailable", failure);
+            }
+            cause = cause.getCause();
+        }
+    }
+
     private static Integer tryGetPackageModeRaw(AppOpsManagerHidden appOpsManager, int op, int uid,
                                                 String packageName, boolean useFrameworkDefault, Integer absentMode) {
         try {
@@ -190,6 +204,7 @@ public final class AppOpsCompat {
             if (useFrameworkDefault) return tryGetDefaultMode(op);
             return absentMode;
         } catch (Throwable ignored) {
+            throwIfRemoteFailure(ignored);
             return null;
         }
     }
@@ -202,6 +217,7 @@ public final class AppOpsCompat {
                 return (Integer) value;
             }
         } catch (Throwable ignored) {
+            throwIfRemoteFailure(ignored);
         }
         try {
             String publicName = resolver != null ? resolver.getPublicName(op) : AppOpsManagerHidden.opToPublicName(op);
@@ -210,6 +226,7 @@ public final class AppOpsCompat {
                 return (Integer) value;
             }
         } catch (Throwable ignored) {
+            throwIfRemoteFailure(ignored);
         }
         // AOSP exposes the stored UID entries through IAppOpsService.getUidOps,
         // not AppOpsManager.getUidMode. Keep the vendor signatures above, then
@@ -249,6 +266,7 @@ public final class AppOpsCompat {
             // is NOT necessarily MODE_DEFAULT (3). A failed query remains null.
             return tryGetDefaultMode(op);
         } catch (Throwable error) {
+            throwIfRemoteFailure(error);
             CompatDebug.throwable("UID raw mode unavailable: getUidMode/getUidOps op=" + op, error);
         }
         return null;

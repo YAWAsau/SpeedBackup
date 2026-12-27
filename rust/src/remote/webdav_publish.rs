@@ -78,7 +78,7 @@ struct Client<'a, 'b> {
     preflight_failed: bool,
 }
 fn cancel_path(dir: &Path) -> std::path::PathBuf {
-    let run = env("SPEEDBACKUP_RUN_TMPDIR", "");
+    let run = crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default();
     if run.is_empty() { dir } else { Path::new(&run) }.join(".restore-stream-cancel")
 }
 fn cancelled(dir: &Path) -> bool {
@@ -89,7 +89,7 @@ fn backoff(dir: &Path, delay: Duration, blocked: impl Fn() -> bool) -> io::Resul
     let deadline = Instant::now() + delay;
     let cancel = cancel_path(dir);
     let fatal = dir.join(".remote_stream_fatal");
-    let net = std::path::PathBuf::from(env("REMOTE_NETWATCH_FLAG", ""));
+    let net = std::path::PathBuf::from(crate::session_config::inputs().text_remote_netwatch_flag().unwrap_or_default());
     let mut paths = vec![cancel.as_path(), fatal.as_path()];
     if net.is_absolute() {
         paths.push(net.as_path());
@@ -113,7 +113,7 @@ impl Client<'_, '_> {
         let scope = format!("{base}\0{user}\0");
         let key = sha256_reader_hex(format!("{scope}{}", t.name).as_bytes())?;
         let scope = sha256_reader_hex(scope.as_bytes())?;
-        let root = Path::new(&env("SPEEDBACKUP_FILES", "")).join(".speedbackup/upload-cleanup/dav");
+        let root = Path::new(&crate::session_config::inputs().text_speedbackup_files().unwrap_or_default()).join(".speedbackup/upload-cleanup/dav");
         fs::create_dir_all(&root)?;
         let path = root.join(format!("{scope}.{key}.{}", t.id));
         if path.try_exists()? {
@@ -222,15 +222,15 @@ impl Client<'_, '_> {
             return Ok(());
         }
         let url = crate::speedscan::remote_health::await_transfer(
-            Path::new(&env("conf_path", "")),
-            Path::new(&env("SPEEDBACKUP_REMOTE_HEALTH_DIR", "")),
+            Path::new(&crate::session_config::inputs().text_conf_path().unwrap_or_default()),
+            Path::new(&crate::session_config::inputs().text_speedbackup_remote_health_dir().unwrap_or_default()),
             &binding,
         )?;
         let (host, _) = crate::speedscan::remote_control::endpoint("webdav", &url)?;
         let base = url.strip_suffix('/').unwrap_or(&url);
         // Auto discovery pins the selected server identity in await_transfer.
         // Manual destinations additionally require the same interface and peer.
-        if env("remote_address_mode", "manual") != "auto" {
+        if crate::session_config::inputs().text_remote_address_mode().ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "manual".into()) != "auto" {
             if self.auth[2] != base {
                 return Err(failure("destination changed"));
             }
@@ -239,8 +239,8 @@ impl Client<'_, '_> {
                 return Err(failure("route unavailable"));
             };
             if peer.is_empty()
-                || peer != env("_TRANSFER_INITIAL_PEER", "")
-                || iface != env("_TRANSFER_INITIAL_IFACE", "")
+                || peer != crate::session_config::inputs().text_transfer_initial_peer().unwrap_or_default()
+                || iface != crate::session_config::inputs().text_transfer_initial_iface().unwrap_or_default()
             {
                 return Err(failure("LAN changed"));
             }

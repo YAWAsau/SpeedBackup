@@ -15,7 +15,6 @@ import android.os.Build;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.FileObserver;
-import android.os.IInterface;
 import android.os.UserHandleHidden;
 import android.os.Parcel;
 import android.system.Os;
@@ -44,19 +43,12 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executor;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -81,7 +73,9 @@ final class ProcessObserverUtil {
     private static final long ACTION_DEBOUNCE_MS = 900L;
     private static final SimpleDateFormat TS = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US);
     private static final AtomicInteger NEXT_TOKEN = new AtomicInteger(DaemonBootstrap.tokenSeed(1000));
-    private static final Map<Integer, WatchSession> SESSIONS = new HashMap<>();
+    // Lifecycle writes retain the existing class lock. Binder snapshots must
+    // not wait for registration, shutdown, or a guard RPC under that lock.
+    private static final Map<Integer, WatchSession> SESSIONS = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Object GLOBAL_LOCK = new Object();
     private static volatile Object GLOBAL_PROCESS_OBSERVER;
     private static volatile Object GLOBAL_TASK_STACK_LISTENER;
@@ -93,9 +87,9 @@ final class ProcessObserverUtil {
     private static volatile IBinder.DeathRecipient GLOBAL_TASK_DEATH;
     private static final AtomicBoolean GLOBAL_RECOVERING = new AtomicBoolean(false);
     private static final AtomicInteger GLOBAL_LOSS_GENERATION = new AtomicInteger();
+    private static final StopPolicy.DeathEvents STOP_DEATHS = new StopPolicy.DeathEvents();
     private static final AtomicInteger GLOBAL_PROCESS_EVENTS = new AtomicInteger(0);
     private static final AtomicInteger GLOBAL_TASK_EVENTS = new AtomicInteger(0);
-    private static final String BATCH_STATE_DIR = RunStateCleanup.Resource.OBSERVER.statePath();
     private static final long BATCH_STATE_TTL_MS = 24L * 60L * 60L * 1000L;
 
 
@@ -172,13 +166,12 @@ final class ProcessObserverUtil {
     }
 
     static synchronized String stopAsync(int token, int expectedUserId, String expectedPackageName) {
-        WatchSession existing = SESSIONS.get(token);
-        if (existing != null && ((expectedUserId >= 0 && existing.userId != expectedUserId)
+        WatchSession session = SESSIONS.get(token);
+        if (session != null && ((expectedUserId >= 0 && session.userId != expectedUserId)
                 || (expectedPackageName != null && !expectedPackageName.isEmpty()
-                    && !existing.packageName.equals(expectedPackageName)))) {
+                    && !session.packageName.equals(expectedPackageName)))) {
             return "PROCESS_OBSERVER_STOP_REJECTED token=" + token + " stateRetained=true reason=identity_mismatch\n";
         }
-        WatchSession session = SESSIONS.get(token);
         if (session == null) {
             return "PROCESS_OBSERVER_STOP_MISSING token=" + token
                     + " expectedUser=" + expectedUserId
@@ -417,17 +410,17 @@ final class ProcessObserverUtil {
 
     private static RestoreSessionActionDecision restoreSessionActionForPackage(String pkg, RestoreSessionPolicyOptions opts, String homePkg, String imePkg) {
         if (pkg == null || pkg.isEmpty()) return new RestoreSessionActionDecision("none", "empty-package");
-        if (isRestoreHardFreezePackage(pkg)) return new RestoreSessionActionDecision("cgroup-freeze", "builtin-hard-freeze");
-        if (opts != null && opts.hardFreeze.contains(pkg)) return new RestoreSessionActionDecision("cgroup-freeze", "policy-hard-freeze");
-        if (opts != null && opts.defaultHomeEnabled && homePkg != null && !homePkg.isEmpty() && pkg.equals(homePkg)) return new RestoreSessionActionDecision("cgroup-freeze", "default-home");
-        if (opts != null && opts.defaultImeEnabled && imePkg != null && !imePkg.isEmpty() && pkg.equals(imePkg)) return new RestoreSessionActionDecision("cgroup-freeze", "default-ime");
-        if (isNeverPausePackage(pkg)) return new RestoreSessionActionDecision("monitor", "never-pause-framework");
+        // Batch callbacks can arrive before the per-app stop receipt.
+        // The primary session takes over only after native restore admission.
+        if (isNeverPausePackage(pkg) || pkg.equals(homePkg) || pkg.equals(imePkg))
+            return new RestoreSessionActionDecision("monitor", "protected-role");
         String p = opts == null ? "smart" : opts.base;
         if ("all".equals(p) || "full".equals(p) || "restricted".equals(p) || "guard-stop-restricted".equals(p)) return new RestoreSessionActionDecision("guard-stop", "policy-" + p);
         if ("basic".equals(p) || "lite".equals(p) || "force-stop".equals(p) || "guard-stop".equals(p)) return new RestoreSessionActionDecision("guard-stop:nologd", "policy-" + p);
         if ("appops".equals(p) || "guard-stop-appops".equals(p)) return new RestoreSessionActionDecision("guard-stop", "policy-" + p);
         if ("monitor".equals(p) || "log".equals(p) || "none".equals(p) || "off".equals(p) || "disable".equals(p)) return new RestoreSessionActionDecision(p, "policy-" + p);
-        return new RestoreSessionActionDecision(isRestoreHardFreezePackage(pkg) ? "guard-stop" : "guard-stop:nologd", "policy-smart");
+        boolean strict = isRestoreHardFreezePackage(pkg) || (opts != null && opts.hardFreeze.contains(pkg));
+        return new RestoreSessionActionDecision(strict ? "guard-stop" : "guard-stop:nologd", "policy-smart");
     }
 
     static boolean canStopRestoreRespawn(int user, String pkg, int uid) {
@@ -841,7 +834,7 @@ final class ProcessObserverUtil {
                     appendBatchStopSummaryRow(summaryTsv, token, pkg, label, "failed", false, false, session.action,
                             String.valueOf(session.events.get()), String.valueOf(session.matches.get()), String.valueOf(session.actions.get()),
                             String.valueOf(session.taskEvents.get()), String.valueOf(session.nativeLogdEvents.get()), String.valueOf(session.nativeLogdMatches.get()),
-                            "-1", String.valueOf(session.wakeBlockToken), String.valueOf(stopMs),
+                            "-1", "-1", String.valueOf(stopMs),
                             t.getClass().getSimpleName(), "exception");
                     summaryRows++;
                 }
@@ -920,7 +913,7 @@ final class ProcessObserverUtil {
     }
 
     private static File batchStateDir() {
-        File dir = new File(BATCH_STATE_DIR);
+        File dir = new File(RunStateCleanup.Resource.OBSERVER.statePath());
         try { if (!dir.isDirectory()) dir.mkdirs(); } catch (Throwable ignored) {}
         return dir;
     }
@@ -969,7 +962,7 @@ final class ProcessObserverUtil {
 
     private static String cleanupStaleBatchStates(String reason, long ttlMs) {
         StringBuilder out = new StringBuilder();
-        File[] files = batchStateDir().listFiles();
+        File[] files = RunStateCleanup.Resource.OBSERVER.entries();
         long now = System.currentTimeMillis();
         long ttl = ttlMs < 0L ? BATCH_STATE_TTL_MS : ttlMs;
         int total = 0;
@@ -1017,8 +1010,8 @@ final class ProcessObserverUtil {
         }
         boolean dirDeleted = false;
         try {
-            File dir = batchStateDir();
-            String[] remain = dir.list();
+            File dir = RunStateCleanup.Resource.OBSERVER.existingState();
+            String[] remain = dir == null ? null : dir.list();
             if (remain != null && remain.length == 0) dirDeleted = dir.delete() || !dir.exists();
         } catch (Throwable ignored) {}
         if (total > 0 || stale > 0 || dirDeleted) {
@@ -1104,7 +1097,7 @@ final class ProcessObserverUtil {
     }
 
     static String guardPids(int user, String pkg) {
-        String csv = pidCsv(findAliveProcesses(user, pkg, -1));
+        String csv = pidCsv(findAliveProcesses(user, pkg));
         return csv.isEmpty() ? "none" : csv;
     }
 
@@ -1117,7 +1110,7 @@ final class ProcessObserverUtil {
         try {
             // Same fresh package PID scan as foregroundStatus; top activity is
             // irrelevant to WCHAN, so no ActivityTask query is necessary.
-            String pids = pidCsv(findAliveProcesses(userId, pkg, -1));
+            String pids = pidCsv(findAliveProcesses(userId, pkg));
             String nativeOut = pids.isEmpty() ? "" : GuardEvents.wchanPidList(userId, pids, expect);
             if (!pids.isEmpty() && !nativeOut.contains("CGFREEZER_WCHAN_DONE ")) {
                 return "PROCESS_OBSERVER_WCHAN_ERROR reason=native_response\n";
@@ -1140,7 +1133,7 @@ final class ProcessObserverUtil {
             String pkg = safePackage(args[i]);
             if (pkg.isEmpty()) continue;
             int uid = resolveTargetUid(userId, pkg);
-            List<PidInfo> alive = findAliveProcesses(userId, pkg, uid);
+            List<PidInfo> alive = findAliveProcesses(userId, pkg);
             boolean topTarget = isTargetTop(top, pkg);
             boolean active = topTarget || !alive.isEmpty();
             out.append("PROCESS_OBSERVER_FOREGROUND")
@@ -1188,7 +1181,7 @@ final class ProcessObserverUtil {
             } catch (Throwable t) {
                 reason = t.getClass().getSimpleName();
             }
-            List<PidInfo> alive = findAliveProcesses(userId, pkg, uid);
+            List<PidInfo> alive = findAliveProcesses(userId, pkg);
             boolean topTarget = isTargetTop(top, pkg);
             boolean active = topTarget || !alive.isEmpty();
             out.append("PACKAGE_LIVE_STATE")
@@ -1289,7 +1282,7 @@ final class ProcessObserverUtil {
             int logged = session.nativeLogdMatches.get();
             int acted = session.actions.get();
             if (uid < 0 || uid / 100000 != userId || !session.running.get() || !session.callbacksReady
-                    || session.gapPending.get() || (!settle && (acted != 1 || seen != 0 || logged != 0))
+                    || session.closing || session.fifo.failed() || session.gapPending.get() || (!settle && (acted != 1 || seen != 0 || logged != 0))
                     || "monitor".equals(session.action)
                     || "log".equals(session.action)) return "NOT_READY\n";
             if (!binderOnly && source != null && source.active.get() && !session.subscriptionChecked
@@ -1301,17 +1294,15 @@ final class ProcessObserverUtil {
             }
             if (!binderOnly && (source == null || !source.active.get()
                     || !source.subscribed || source.reconnects.get() != 0 || source.eventGap.get()
-                    || !session.subscriptionChecked
-                    || source.startEvents.getActiveCount() != 0 || !source.startEvents.getQueue().isEmpty()
-                    || source.boundEvents.getActiveCount() != 0 || !source.boundEvents.getQueue().isEmpty()
-                    || source.kernelEvents.getActiveCount() != 0 || !source.kernelEvents.getQueue().isEmpty())) {
-                return "NOT_READY\n";
-            }
+                    || !session.subscriptionChecked)) return "NOT_READY\n";
+            if (!session.fifo.awaitReady(80)) return "NOT_READY\n";
             if (session.nativeLogdObserver == source && session.targetUid == uid
                     && GuardEvents.matchesRespawnUid(userId, pkg, token, uid)
                     && generation == GLOBAL_LOSS_GENERATION.get() && service == GLOBAL_PROCESS_SERVICE
-                    && service.isBinderAlive() && (binderOnly || source.subscribed) && session.running.get()
-                    && !session.gapPending.get() && session.matches.get() == seen
+                    && service.isBinderAlive() && session.running.get() && !session.closing
+                    && (binderOnly || (source.active.get() && source.subscribed && session.subscriptionChecked
+                            && !source.eventGap.get() && source.reconnects.get() == 0))
+                    && session.fifo.ready() && !session.gapPending.get() && session.matches.get() == seen
                     && session.actions.get() == acted && session.nativeLogdMatches.get() == logged) {
                 return "PROVIDER_READY_V1\t" + userId + "\t" + pkg + "\t" + token + "\t" + uid + "\n";
             }
@@ -1591,7 +1582,7 @@ final class ProcessObserverUtil {
             String pkg = safePackage(args[i]);
             if (pkg.isEmpty()) continue;
             int uid = resolveTargetUid(userId, pkg);
-            List<PidInfo> alive = findAliveProcesses(userId, pkg, uid);
+            List<PidInfo> alive = findAliveProcesses(userId, pkg);
             UidRuntimeSnapshot runtime = runningProcessSnapshot(uid);
             boolean topTarget = isTargetTop(top, pkg);
             boolean active = topTarget || !alive.isEmpty() || runtime.runningCount > 0;
@@ -1710,13 +1701,29 @@ final class ProcessObserverUtil {
         if (audioBlocksPrimarySafe(userId, pkg)) return "FORCE_STOP_VERIFY ok=false reason=audio_playback_guard user=" + userId + "\n";
         TopSnapshot beforeTop = findTopApp(userId);
         int uid = resolveTargetUid(userId, pkg);
-        List<PidInfo> before = findAliveProcesses(userId, pkg, uid);
-        boolean forceStopOk = ActivityCompat.forceStopPackageNoThrow(pkg, userId);
-        List<PidInfo> after = findAliveProcesses(userId, pkg, uid);
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        while (!after.isEmpty() && System.currentTimeMillis() < deadline) {
-            try { Thread.sleep(60L); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); break; }
-            after = findAliveProcesses(userId, pkg, uid);
+        List<PidInfo> before = findAliveProcesses(userId, pkg);
+        int[] originalPids = new int[before.size()];
+        for (int i = 0; i < originalPids.length; i++) originalPids[i] = before.get(i).pid;
+        boolean forceStopOk;
+        List<PidInfo> after;
+        // Binder can deliver a death before the force-stop transaction returns.
+        try (StopPolicy.DeathEvents.Waiter deaths = STOP_DEATHS.watch(uid, originalPids)) {
+            long seen = deaths.snapshot();
+            forceStopOk = ActivityCompat.forceStopPackageNoThrow(pkg, userId);
+            after = findAliveProcesses(userId, pkg);
+            long deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs;
+            int attempt = 0;
+            while (!after.isEmpty()) {
+                long delay = StopPolicy.delayMs(attempt++, deadline - android.os.SystemClock.elapsedRealtime());
+                if (delay == 0) break;
+                try { deaths.await(seen, delay); } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                // Even a matching death cannot rule out a replacement process.
+                seen = deaths.snapshot();
+                after = findAliveProcesses(userId, pkg);
+            }
         }
         TopSnapshot afterTop = findTopApp(userId);
         boolean ok = forceStopOk && after.isEmpty() && !isTargetTop(afterTop, pkg);
@@ -1755,8 +1762,7 @@ final class ProcessObserverUtil {
                     .append(" package=").append(s.packageName)
                     .append(" targetUid=").append(s.targetUid)
                     .append(" action=").append(s.action)
-                    .append(" wakeBlockMode=").append(s.wakeBlockMode.isEmpty() ? "none" : s.wakeBlockMode)
-                    .append(" wakeBlockToken=").append(s.wakeBlockToken)
+                    .append(" wakeBlockMode=none wakeBlockToken=-1")
                     .append(" events=").append(s.events.get())
                     .append(" matches=").append(s.matches.get())
                     .append(s.observerDiagnostics())
@@ -1772,11 +1778,14 @@ final class ProcessObserverUtil {
         StringBuilder out = new StringBuilder();
         String pkg = safePackage(packageName);
         String mode = normalizeAction(action);
+        if (!StopPolicy.allowsObserverFallback(mode)) {
+            return "APP_KILL_GUARD_FAILED reason=primary-scope-required\n";
+        }
         if (pkg.isEmpty()) {
             return "APP_KILL_GUARD_FAILED reason=empty-package\n";
         }
         int uid = resolveTargetUid(userId, pkg);
-        GuardResult result = runGuardStop(userId, pkg, uid, mode, "direct", -1, -1, "", -1, cgroupFreezerPreferredForAction(pkg, mode));
+        GuardResult result = runGuardStop(userId, pkg, uid, mode, "direct", -1, -1, "", -1, "cgroup-freeze".equals(mode));
         for (String line : result.lines) {
             out.append(now()).append(' ').append(line).append('\n');
         }
@@ -1910,71 +1919,52 @@ final class ProcessObserverUtil {
     }
 
     private static WatchSession[] sessionsSnapshot() {
-        synchronized (ProcessObserverUtil.class) {
-            return SESSIONS.values().toArray(new WatchSession[0]);
-        }
+        return SESSIONS.values().toArray(new WatchSession[0]);
     }
 
     private static void dispatchProcessEvent(String callback, int pid, int uid, String extraKey, String extraValue, int rawCode) {
+        if ("onProcessDied".equals(callback)) STOP_DEATHS.died(uid, pid);
         GLOBAL_PROCESS_EVENTS.incrementAndGet();
         WatchSession[] sessions = sessionsSnapshot();
         for (WatchSession session : sessions) {
-            try {
-                session.onProcessEvent(callback, pid, uid, extraKey, extraValue, rawCode);
-            } catch (Throwable t) {
-                try {
-                    session.logLine("PROCESS_OBSERVER_DISPATCH_ERROR callback=" + sanitize(callback)
-                            + " exception=" + sanitize(t.getClass().getName())
-                            + " message=" + sanitize(t.getMessage()));
-                } catch (Throwable ignored) {}
-            }
+            if (session.targetUid < 0 || session.targetUid != uid) continue;
+            session.enqueue(() -> session.onProcessEvent(callback, pid, uid, extraKey, extraValue, rawCode));
         }
     }
 
-    private static final AtomicBoolean TASK_DIRTY = new AtomicBoolean();
-    private static final AtomicBoolean TASK_WORKER = new AtomicBoolean();
-    private static volatile int latestTaskCode;
     private static void dispatchTaskStackEvent(String callback, int code) {
         GLOBAL_TASK_EVENTS.incrementAndGet();
-        latestTaskCode = code;
-        TASK_DIRTY.set(true);
-        scheduleTaskWorker();
-    }
-    private static void scheduleTaskWorker() {
-        if (!TASK_WORKER.compareAndSet(false, true)) return;
-        Thread worker = new Thread(() -> {
-            try {
-                while (TASK_DIRTY.getAndSet(false)) {
-                    int code = latestTaskCode;
-                    WatchSession[] sessions = Arrays.stream(sessionsSnapshot())
-                            .filter(session -> session.running.get() && !session.nativeBackupEventsReady())
-                            .toArray(WatchSession[]::new);
-                    if (sessions.length == 0) continue;
-                    try {
-                        Map<String, List<PidInfo>> processes = taskProcessSnapshot(sessions);
-                        Map<Integer, TopSnapshot> tops = new HashMap<>();
-                        for (WatchSession session : sessions) {
-                            if (!session.running.get()) continue;
-                            if (!tops.containsKey(session.userId)) tops.put(session.userId, findTopApp(session.userId));
-                            List<PidInfo> alive = processes.get(session.userId + ":" + session.packageName);
-                            try { session.onTaskStackEvent("onTaskStackChanged", code, tops.get(session.userId), alive); }
-                            catch (Throwable t) { session.logLine("PROCESS_OBSERVER_TASKSTACK_DISPATCH_ERROR " + t.getClass().getSimpleName()); }
-                        }
-                    } catch (Throwable t) {
-                        for (WatchSession session : sessions) session.logLine("PROCESS_OBSERVER_TASKSTACK_SNAPSHOT_FAILED " + t.getClass().getSimpleName());
-                    }
-                }
-            } finally {
-                TASK_WORKER.set(false);
-                if (TASK_DIRTY.get()) scheduleTaskWorker();
-            }
-        }, "speedbackup-task-reconcile");
-        worker.setDaemon(true);
-        worker.start();
+        WatchSession[] sessions = sessionsSnapshot();
+        TaskFrame frame = new TaskFrame(sessions);
+        for (WatchSession session : sessions) {
+            session.enqueue(callback, code, () -> {
+                if (!session.forwardPrimary(-1, "task")) frame.fallback(session, callback, code);
+            });
+        }
     }
 
-    // One /proc pass per coalesced task event, shared by all active sessions.
-    // This is only an observation; action paths still verify live identities.
+    // Lazily share a single snapshot for independent observers. Primary
+    // callbacks are forwarded without waiting for, or consulting, this frame.
+    private static final class TaskFrame {
+        final WatchSession[] sessions;
+        Map<String, List<PidInfo>> processes;
+        final Map<Integer, TopSnapshot> tops = new HashMap<>();
+
+        TaskFrame(WatchSession[] sessions) { this.sessions = sessions; }
+
+        void fallback(WatchSession session, String callback, int code) {
+            TopSnapshot top;
+            List<PidInfo> alive;
+            synchronized (this) {
+                if (processes == null) processes = taskProcessSnapshot(sessions);
+                if (!tops.containsKey(session.userId)) tops.put(session.userId, findTopApp(session.userId));
+                top = tops.get(session.userId);
+                alive = processes.get(session.userId + ":" + session.packageName);
+            }
+            session.onTaskStackEvent(callback, code, top, alive);
+        }
+    }
+
     private static Map<String, List<PidInfo>> taskProcessSnapshot(WatchSession[] sessions) {
         Map<String, List<PidInfo>> result = new HashMap<>();
         Set<String> packages = new HashSet<>();
@@ -2007,7 +1997,6 @@ final class ProcessObserverUtil {
         final String packageName;
         final long durationMs;
         final String action;
-        final String wakeBlockMode;
         final String logPath;
         final AtomicBoolean running = new AtomicBoolean(false);
         final AtomicInteger events = new AtomicInteger(0);
@@ -2029,22 +2018,38 @@ final class ProcessObserverUtil {
         final AtomicInteger nativeLogdMatches = new AtomicInteger(0);
         final AtomicInteger nativeLogdStarts = new AtomicInteger(0);
         final AtomicInteger nativeLogdDeaths = new AtomicInteger(0);
-        final CountDownLatch done = new CountDownLatch(1);
         volatile int targetUid = -1;
-        volatile Object observer;
         volatile PrintWriter log;
         volatile long lastFinalOkMs = 0L;
-        volatile long lastPrimaryCgroupRefreshMs = 0L;
         volatile boolean lastTaskStateKnown;
         volatile boolean lastTaskTopTarget;
         volatile boolean lastTaskTargetAlive;
         volatile String lastTaskTopPackage = "";
-        final int wakeBlockToken = -1; // Legacy TSV column.
         volatile int token = -1;
         volatile NativeLogdObserver nativeLogdObserver;
-        volatile boolean nativeLogdEnabled = true;
+        final boolean nativeLogdEnabled;
         volatile boolean callbacksReady = false;
         final AtomicBoolean gapPending = new AtomicBoolean(false);
+        final StopPolicy.ObserverQueue fifo;
+        private final Object inbox = new Object();
+        private volatile boolean closing;
+
+        void enqueue(Runnable action) { enqueue(null, 0, action); }
+
+        // Only task-stack hints carry a callback key. Process, leaf and gap
+        // events always form a barrier, including those without a PID.
+        void enqueue(String task, int code, Runnable action) {
+            synchronized (inbox) {
+                if (closing || !running.get()) return;
+                if (task != null) taskEvents.incrementAndGet();
+                fifo.submit(this, task, code, () -> {
+                    if (running.get()) action.run();
+                }, () -> {
+                    signalProvider();
+                    GuardEvents.observerUnconfirmed(userId, packageName, "observer-queue-failed");
+                });
+            }
+        }
 
         WatchSession(int userId, String packageName, long durationMs, String action, String logPath) {
             this.userId = userId;
@@ -2052,10 +2057,9 @@ final class ProcessObserverUtil {
             this.durationMs = durationMs;
             this.nativeLogdEnabled = nativeLogdEnabledFromAction(action);
             this.action = normalizeAction(action);
-            this.preferFreeze = !"monitor".equals(this.action) && !"log".equals(this.action)
-                    && cgroupFreezerPreferredForAction(packageName, this.action);
-            this.wakeBlockMode = ""; // Retain the legacy status field only.
+            this.preferFreeze = "cgroup-freeze".equals(this.action);
             this.logPath = logPath == null ? "" : logPath.trim();
+            this.fifo = StopPolicy.ObserverQueue.acquire(userId, packageName);
         }
 
         void startTarget() throws Exception {
@@ -2069,21 +2073,37 @@ final class ProcessObserverUtil {
                     + " event_source=RootDaemon.global.IActivityManager.registerProcessObserver true_event_driven=1 sleep_loop=0 poll_proc=0"
                     + " user=" + userId + " package=" + packageName + " targetUid=" + targetUid
                     + " action=" + action
-                    + " wakeBlockMode=" + (wakeBlockMode.isEmpty() ? "none" : wakeBlockMode)
+                    + " wakeBlockMode=none"
                     + " durationMs=" + durationMs + " token=" + token
                     + " lifecycle=global-target");
             startNativeLogdObserverIfAvailable();
             runPreGuardIfNeeded();
             callbacksReady = true;
             if (gapPending.getAndSet(false)) reconcileAfterGap("bootstrap-event-gap");
-            logLine("PROCESS_OBSERVER_READY callbacks=enabled lifecycle=global-target wakeBlockMode=" + (wakeBlockMode.isEmpty() ? "none" : wakeBlockMode));
+            logLine("PROCESS_OBSERVER_READY callbacks=enabled lifecycle=global-target wakeBlockMode=none");
         }
 
         void await() {
-            try { done.await(durationMs, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            // Only watchBlocking waits for a fixed, bounded observation interval.
+            try { Thread.sleep(durationMs); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
         }
 
         String finish(String reason) {
+            // Stop admission first. Never wait with the session or FIFO lock
+            // held, or on the worker itself. Later subscriptions may share it.
+            boolean first;
+            synchronized (inbox) {
+                first = !closing;
+                closing = true;
+            }
+            if (first) {
+                if (!fifo.drainAccepted(1000)) {
+                    fifo.hard();
+                    GuardEvents.taintUnconfirmed();
+                    logLine("PROCESS_OBSERVER_QUEUE_UNCONFIRMED package=" + packageName + " outcome=HARD");
+                }
+                fifo.release();
+            }
             running.set(false);
             signalProvider();
             stopNativeLogdObserverIfNeeded(reason);
@@ -2105,8 +2125,7 @@ final class ProcessObserverUtil {
                     + " user=" + userId
                     + " package=" + packageName
                     + " targetUid=" + targetUid
-                    + " wakeBlockMode=" + (wakeBlockMode.isEmpty() ? "none" : wakeBlockMode)
-                    + " wakeBlockToken=" + wakeBlockToken
+                    + " wakeBlockMode=none wakeBlockToken=-1"
                     + " " + stop.substring(0, split)
                     + " events=" + events.get()
                     + " matches=" + matches.get()
@@ -2160,27 +2179,18 @@ final class ProcessObserverUtil {
             int uid = parsePositiveInt(valueOfLineKey(line, "uid"), -1);
             int eventUser = parsePositiveInt(valueOfLineKey(line, "user"), userIdFromUid(uid));
             int tag = parsePositiveInt(valueOfLineKey(line, "tag"), -1);
-            String processName = valueOfLineKey(line, "process").replace('_', ' ');
-            // sanitize_print() replaces spaces with underscores, but package processes do not contain spaces; keep exact package tests.
-            processName = valueOfLineKey(line, "process");
+            String processName = valueOfLineKey(line, "process");
             boolean userMatches = eventUser == userId;
             boolean nameMatches = processName.equals(packageName) || processName.startsWith(packageName + ":");
             if (!userMatches || !nameMatches) return;
             int matchNo = nativeLogdMatches.incrementAndGet();
             signalProvider();
             if (matchNo == 1) firstLogdMatchMs = android.os.SystemClock.elapsedRealtime();
-            if ("am_proc_start".equals(type)) {
-                nativeLogdStarts.incrementAndGet();
-                if (callbacksReady && uid == targetUid && packageName.equals(processName)
-                        && !"monitor".equals(action) && !"log".equals(action)) {
-                    GuardEvents.hintMainBirth(userId, packageName, uid, pid);
-                }
-            }
-            if ("am_proc_died".equals(type)) nativeLogdDeaths.incrementAndGet();
-            String fastOutcome = null;
-            if ("am_proc_start".equals(type) || "am_proc_bound".equals(type)) {
-                fastOutcome = observeBackupProcessFast(pid, uid, "am_proc_bound".equals(type) ? "bound" : "refresh");
-            }
+            boolean start = "am_proc_start".equals(type);
+            boolean bound = "am_proc_bound".equals(type);
+            boolean died = "am_proc_died".equals(type);
+            if (start) nativeLogdStarts.incrementAndGet();
+            if (died) nativeLogdDeaths.incrementAndGet();
             logLine("PROCESS_OBSERVER_NATIVE_LOGD_DETECTED match=" + matchNo
                     + " type=" + sanitize(type)
                     + " tag=" + tag
@@ -2198,31 +2208,18 @@ final class ProcessObserverUtil {
                         + " reason=callbacks-not-ready");
                 return;
             }
-            if ("am_proc_start".equals(type)) {
-                if (!nativeCoveredEvent(fastOutcome)) {
-                    // An early start can precede both the leaf and argv.
-                    // The start executor is independent of bound and rename.
-                    // A wakeup alone cannot replace the normal RESCAN.
-                    if ("RESCAN".equals(fastOutcome) && pid > 0 && uid == targetUid
-                            && packageName.equals(processName) && !audioBlocksPrimarySafe(userId, packageName)
-                            && GuardEvents.reconcileBoundRename(userId, packageName, uid, pid, true)) {
-                        logLine("PROCESS_OBSERVER_START_RENAME_VERIFIED pid=" + pid);
-                        return;
-                    }
-                    performAction("native-logd-am_proc_start", pid, uid, processName, fastOutcome);
-                }
-            } else if ("am_proc_bound".equals(type) && uid == targetUid && pid > 0
-                    && !audioBlocksPrimarySafe(userId, packageName)) {
-                String result = fastOutcome != null ? fastOutcome
-                        : GuardEvents.observePrimaryUidBound(userId, packageName, uid, pid);
-                logLine("PROCESS_OBSERVER_UID_BOUND pid=" + pid + " outcome=" + result);
-                if ("RESCAN".equals(result)
-                        && !(processName.equals(packageName)
-                            && GuardEvents.reconcileBoundRename(userId, packageName, uid, pid))
-                        && primaryEventNeedsCoverage(pid)
-                        && !GuardEvents.isOwnedPidFrozen(userId, packageName, pid)) {
-                    performAction("native-logd-am_proc_bound", pid, uid, processName, fastOutcome);
-                }
+            if (!start && !bound && !died) return;
+            boolean main = packageName.equals(processName);
+            String event = pid <= 0 ? "gap" : died ? "death" : start
+                    ? (main ? "start-main" : "start") : (main ? "bound-main" : "bound");
+            if (forwardPrimary(pid, event)) return;
+            if (start) {
+                performAction("native-logd-am_proc_start", pid, uid, processName);
+            } else if (bound && uid == targetUid && pid > 0
+                    && !audioBlocksPrimarySafe(userId, packageName)
+                    && candidateNeedsCoverage(packageName, targetUid, pid)
+                    && !GuardEvents.isOwnedPidFrozen(userId, packageName, pid)) {
+                performAction("native-logd-am_proc_bound", pid, uid, processName);
             }
         }
 
@@ -2230,20 +2227,21 @@ final class ProcessObserverUtil {
             if (!running.get()) return;
             events.incrementAndGet();
             int eventUser = userIdFromUid(uid);
-            String processName = readCmdline(pid);
-            boolean uidMatches = targetUid >= 0 && uid == targetUid;
-            boolean userMatches = eventUser == userId;
+            if (targetUid < 0 || uid != targetUid || eventUser != userId) return;
+            boolean died = isProcessDiedCallback(callback);
+            String event = pid <= 0 ? "gap" : died ? "death" : "refresh";
+            // A UID hint must reach native before any Java /proc filter.
+            // Sample readiness once so a bootstrap callback cannot slip
+            // through to fallback as the subscription becomes ready.
+            boolean ready = callbacksReady;
+            boolean handled = ready ? forwardPrimary(pid, event) : forwardsEvents();
+            String processName = handled ? "" : readCmdline(pid);
             boolean nameMatches = processName.equals(packageName) || processName.startsWith(packageName + ":");
-            boolean matched = uidMatches && userMatches && (nameMatches || processName.isEmpty());
-            if (!matched) {
-                return;
-            }
+            if (!nameMatches && !processName.isEmpty()) return;
             int matchNo = matches.incrementAndGet();
             signalProvider();
             if (matchNo == 1) firstProcessMatchMs = android.os.SystemClock.elapsedRealtime();
             String matchMode = nameMatches ? "uid+process" : "uid-only";
-            boolean died = isProcessDiedCallback(callback);
-            String fastOutcome = observeBackupProcessFast(pid, uid, died ? "death" : "refresh");
             logLine("PROCESS_OBSERVER_DETECTED match=" + matchNo
                     + " callback=" + callback
                     + (rawCode >= 0 ? " rawCode=" + rawCode : "")
@@ -2255,7 +2253,7 @@ final class ProcessObserverUtil {
                     + " process=" + sanitize(processName)
                     + " matchMode=" + matchMode
                     + (extraKey == null || extraKey.isEmpty() ? "" : " " + extraKey + "=" + sanitize(extraValue)));
-            if (!callbacksReady) {
+            if (!ready) {
                 markGapDuringBootstrap();
                 logLine("PROCESS_OBSERVER_BOOTSTRAP_SKIP callback=" + sanitize(callback)
                         + " pid=" + pid
@@ -2263,183 +2261,48 @@ final class ProcessObserverUtil {
                         + " reason=callbacks-not-ready");
                 return;
             }
+            if (handled) return;
             if (died && pid <= 0) {
-                // AMS may report a UID-only death after a concrete PID death.
-                // A native death event requires a verified PID identity.
                 logLine("PROCESS_OBSERVER_UID_ONLY_DEATH_SKIP package=" + packageName + " pid=" + pid);
                 return;
             }
-            if (!nativeCoveredEvent(fastOutcome)) performAction(callback, pid, uid, processName, fastOutcome);
+            performAction(callback, pid, uid, processName);
         }
 
-        private String observeBackupProcessFast(int pid, int uid, String event) {
-            if (!callbacksReady || pid <= 0 || uid != targetUid || "monitor".equals(action) || "log".equals(action)
-                    || AudioPlaybackGuard.blocks(userId, packageName)) return null;
+        private boolean forwardsEvents() {
+            return !"monitor".equals(action) && !"log".equals(action);
+        }
+
+        // The return value is routing only. Neither HARD nor a broken exchange
+        // ever authorizes a standalone freeze, stop, or replay.
+        private boolean forwardPrimary(int pid, String event) {
+            return forwardPrimary(pid, event, null);
+        }
+
+        private boolean forwardPrimary(int pid, String event, Runnable prepare) {
+            if (!running.get() || fifo.failed()) return true;
+            if (!forwardsEvents()) return false;
+            if (!callbacksReady) { markGapDuringBootstrap(); return true; }
+            StopPolicy.Subscription sub = "subscription".equals(event) ? new StopPolicy.Subscription() : null;
+            if (sub != null) {
+                deferredSubscription.set(false);
+                subscriptionChecked = false;
+            }
             long start = android.os.SystemClock.elapsedRealtime();
-            String result = GuardEvents.observeBackupProcessFast(userId, packageName, uid, pid, event);
-            if (result != null) logLine("PROCESS_OBSERVER_UID_FAST package=" + packageName
-                    + " event=" + event + " pid=" + pid + " outcome=" + result
+            StopPolicy.ObserverReply reply = GuardEvents.observerEvent(userId, packageName, targetUid, pid > 0 ? pid : -1,
+                    event, prepare, line -> {
+                        if (sub != null) sub.note(line);
+                        logLine(line);
+                    });
+            if (reply == StopPolicy.ObserverReply.HARD) fifo.hard();
+            if (sub != null) {
+                subscriptionChecked = sub.ready(reply == StopPolicy.ObserverReply.SAFE);
+                signalProvider();
+            }
+            logLine("PROCESS_OBSERVER_EVENT package=" + packageName + " event=" + event
+                    + " pid=" + pid + " outcome=" + reply
                     + " handlerMs=" + (android.os.SystemClock.elapsedRealtime() - start));
-            return result;
-        }
-
-        private boolean nativeCoveredEvent(String outcome) {
-            return "COVERED".equals(outcome) || "INVALIDATED".equals(outcome);
-        }
-
-        private boolean nativeBackupEventsReady() {
-            NativeLogdObserver observer = nativeLogdObserver;
-            return callbacksReady && observer != null && observer.subscribed
-                    && GuardEvents.nativeBackupObserverToken(userId, packageName) > 0;
-        }
-
-        private boolean primaryEventNeedsCoverage(int pid) {
-            return candidateNeedsCoverage(packageName, targetUid, pid);
-        }
-        private boolean primaryCoveragePending(List<PidInfo> alive, int eventPid) {
-            return coveragePending(userId, packageName, targetUid, alive, eventPid);
-        }
-
-        private boolean refreshPrimaryCgroupIfActive(String callback, List<PidInfo> alive, String stage, int eventPid, String priorObservation) {
-            // Primary ownership overrides observer policy, including guard-stop for IME.
-            if (!GuardEvents.hasActivePrimaryAppScopeSession(userId, packageName, -1)) return false;
-            if (GuardEvents.primaryIntegrityFailed()) return true;
-            try {
-            long nowMs = System.currentTimeMillis();
-            boolean died = isProcessDiedCallback(callback);
-            if (!died && acknowledgeDepartedBackupPid(callback, eventPid)) return true;
-            // A start received before credential publication can return
-            // RESCAN, then specialize during the Java inventory. Reconcile
-            // this exact PID with the daemon before taking the package lock.
-            // INVALIDATED leaves the birth pending for bound/rename; it
-            // never issues a successful freeze receipt.
-            if (eventPid > 0 && "RESCAN".equals(priorObservation)
-                    && "native-logd-am_proc_start".equals(callback)
-                    && nativeBackupEventsReady()
-                    && GuardEvents.hasNativeLeafObserver(userId, packageName)) {
-                String latest = observeBackupProcessFast(eventPid, targetUid, "refresh");
-                if (nativeCoveredEvent(latest)) {
-                    logLine("PROCESS_OBSERVER_RECONCILED_START pid=" + eventPid + " outcome=" + latest);
-                    return true;
-                }
-                if ("HARD".equals(latest)) {
-                    GuardEvents.markPrimaryIntegrityFailure(userId, packageName, "observer-start-recheck");
-                    return true;
-                }
-            }
-            String observation = "RESCAN".equals(priorObservation) ? priorObservation
-                    : GuardEvents.observePrimaryUid(userId, packageName, targetUid, eventPid, died);
-            if ("HARD".equals(observation)) {
-                GuardEvents.markPrimaryIntegrityFailure(userId, packageName, "observer-uid-guard-unconfirmed");
-                return true;
-            }
-            if (!"RESCAN".equals(observation)) {
-                logLine("PROCESS_OBSERVER_UID_EVENT pid=" + eventPid + " outcome=" + observation + " callback=" + sanitize(callback));
-                return true;
-            }
-            // A start can precede the new cgroup. Its exact native
-            // refresh already revalidates the birth and falls back to a
-            // full native scan. Do not run a second Java inventory just
-            // for debounce before dispatching it. Keep the Java inventory
-            // for every coverage check if native handling is incomplete.
-            boolean exactStart = alive == null && eventPid > 0 && "RESCAN".equals(priorObservation)
-                    && "native-logd-am_proc_start".equals(callback) && nativeBackupEventsReady()
-                    && GuardEvents.hasNativeLeafObserver(userId, packageName);
-            if (alive == null && !exactStart) alive = findAliveProcesses(userId, packageName, targetUid);
-            if (died && alive != null && alive.isEmpty()
-                    && GuardEvents.recordPrimaryProcessDeath(userId, packageName, targetUid, eventPid)) {
-                logLine("PROCESS_OBSERVER_PRIMARY_DEATH_RECORDED pid=" + eventPid + " package=" + packageName);
-                return true;
-            }
-            long elapsed = lastPrimaryCgroupRefreshMs <= 0L ? Long.MAX_VALUE : nowMs - lastPrimaryCgroupRefreshMs;
-            boolean covered = alive != null && elapsed >= 0L && elapsed < 250L && !alive.isEmpty();
-            if (covered) {
-                for (PidInfo info : alive) {
-                    if (info == null || !GuardEvents.isOwnedPidFrozen(userId, packageName, info.pid)) { covered = false; break; }
-                }
-            }
-            if (covered && primaryEventNeedsCoverage(eventPid)
-                    && !GuardEvents.isOwnedPidFrozen(userId, packageName, eventPid)) covered = false;
-            if (covered) {
-                logLine("PROCESS_OBSERVER_PRIMARY_CGROUP_REFRESH_SKIP reason=debounce"
-                        + " stage=" + sanitize(stage)
-                        + " elapsedMs=" + elapsed
-                        + " package=" + packageName
-                        + " alivePids=" + pidCsv(alive)
-                        + " callback=" + sanitize(callback));
-                lastFinalOkMs = nowMs;
-                return true;
-            }
-            String result = GuardEvents.refreshPrimaryAppScopePackageFreeze(userId, packageName,
-                    "processObserver-" + safeWord(stage) + "-" + safeWord(callback), 1000,
-                    "RESCAN".equals(priorObservation) ? eventPid : -1);
-            if ("native-logd-am_proc_start".equals(callback) && eventPid > 0
-                    && OperationResult.isCompleted(result, "cgroup-refresh") && nativeBackupEventsReady()) {
-                // Bound is dispatched independently and reconciles a PID
-                // that had not completed specialization at the first scan.
-                return true;
-            }
-            if (alive == null) alive = findAliveProcesses(userId, packageName, targetUid);
-            // am_proc_start may precede the child's package cmdline. A package scan
-            // can otherwise succeed for only the old parent and miss this sole event.
-            if (primaryCoveragePending(alive, eventPid)
-                    && GuardEvents.hasActivePrimaryAppScopeSession(userId, packageName, -1)
-                    && OperationResult.isCompleted(result, "cgroup-refresh")) {
-                // Wait only on the identified rename notification. It
-                // carries no coverage authority. Recheck live receipts
-                // and reconcile once through the native package guard.
-                if (eventPid > 0 && !died)
-                    GuardEvents.reconcileBoundRename(userId, packageName, targetUid, eventPid);
-                if (primaryCoveragePending(alive, eventPid))
-                    result = GuardEvents.refreshPrimaryAppScopePackageFreeze(userId, packageName,
-                            "processObserver-event-pid", 1000);
-            }
-            boolean eventCovered = !primaryCoveragePending(alive, eventPid);
-            lastPrimaryCgroupRefreshMs = System.currentTimeMillis();
-            boolean ok = eventCovered && OperationResult.isCompleted(result, "cgroup-refresh");
-            logLine("PROCESS_OBSERVER_PRIMARY_CGROUP_REFRESH stage=" + sanitize(stage)
-                    + " outcome=" + (ok && OperationResult.isSkipped(result, "cgroup-refresh") ? "skipped" : ok ? "ok" : "failed")
-                    + " ok=" + ok
-                    + " package=" + packageName
-                    + " alivePids=" + pidCsv(alive)
-                    + " callback=" + sanitize(callback)
-                    + " result=" + sanitize(result));
-            if (ok) {
-                if (!OperationResult.isSkipped(result, "cgroup-refresh")) lastFinalOkMs = System.currentTimeMillis();
-                return true;
-            }
-            // The process can die during the native refresh. Only recheck after
-            // an unsuccessful refresh so a departed PID cannot mask a failure.
-            if (!died && acknowledgeDepartedBackupPid(callback, eventPid)) return true;
-            for (String line : result.split("\n")) {
-                if (line.startsWith("CGROUP_FREEZE_PRIMARY_REFRESH_RECEIPT ")
-                        || line.startsWith("CGROUP_FREEZE_PRIMARY_REFRESH_DONE ")) {
-                    logLine(sanitize(line));
-                }
-            }
-            String reconciled = GuardEvents.reconcileBackupObserverRefresh(userId, packageName, targetUid, eventPid);
-            if (!"HARD".equals(reconciled)) {
-                logLine("PROCESS_OBSERVER_PRIMARY_REFRESH_RECONCILED package=" + packageName
-                        + " callback=" + sanitize(callback) + " pid=" + eventPid + " outcome=" + reconciled);
-                return true;
-            }
-            if (GuardEvents.hasActivePrimaryAppScopeSession(userId, packageName, -1))
-                GuardEvents.markPrimaryIntegrityFailure(userId, packageName, OperationResult.isSkipped(result, "cgroup-refresh") ? "observer-refresh-live-event-uncovered" : "observer-refresh-failed");
-            return true; // handled: never fall through to force-stop a protected package
-            } catch (Throwable failure) {
-                if (GuardEvents.hasActivePrimaryAppScopeSession(userId, packageName, -1))
-                    GuardEvents.markPrimaryIntegrityFailure(userId, packageName, "observer-refresh-exception");
-                logLine("PROCESS_OBSERVER_PRIMARY_CGROUP_REFRESH_EXCEPTION package=" + packageName
-                        + " exception=" + failure.getClass().getSimpleName() + " killFallback=false");
-                return true;
-            }
-        }
-
-        private boolean acknowledgeDepartedBackupPid(String callback, int pid) {
-            if (!GuardEvents.observeDepartedBackupPid(userId, packageName, targetUid, pid)) return false;
-            logLine("PROCESS_OBSERVER_DEPARTED_CALLBACK pid=" + pid
-                    + " package=" + packageName + " callback=" + sanitize(callback));
-            return true;
+            return reply != StopPolicy.ObserverReply.NOOP || fifo.failed();
         }
 
         private void markGapDuringBootstrap() {
@@ -2450,6 +2313,7 @@ final class ProcessObserverUtil {
         // runPreGuardIfNeeded records one no-op action before callbacksReady.
         // Require the initial subscription reconciliation to have succeeded.
         volatile boolean subscriptionChecked;
+        private final AtomicBoolean deferredSubscription = new AtomicBoolean();
         private final int providerGeneration = GLOBAL_LOSS_GENERATION.get();
         private final Object providerSignal = new Object();
         private void signalProvider() {
@@ -2462,11 +2326,18 @@ final class ProcessObserverUtil {
             long deadline = android.os.SystemClock.elapsedRealtime() + (settle ? 350 : 80);
             synchronized (providerSignal) {
                 for (;;) {
-                    if (!running.get() || gapPending.get() || seen != matches.get()
+                    if (!running.get() || closing || fifo.failed() || providerGeneration != GLOBAL_LOSS_GENERATION.get()
+                            || gapPending.get() || seen != matches.get()
                             || logged != nativeLogdMatches.get() || acted != actions.get()) return false;
                     NativeLogdObserver observer = nativeLogdObserver;
                     if (nativeLogdEnabled && (observer == null || !observer.active.get()
                             || observer.eventGap.get() || observer.reconnects.get() != 0)) return false;
+                    // A strict restore batch can subscribe to logd before
+                    // admission. Only after providerReady binds the owner can
+                    // native attest idle. Never replay an attempted request.
+                    if (!settle && deferredSubscription.compareAndSet(true, false)) {
+                        enqueue(() -> forwardPrimary(-1, "subscription"));
+                    }
                     if (!settle && subscriptionChecked) return true;
                     long left = deadline - android.os.SystemClock.elapsedRealtime();
                     if (left <= 0) return settle;
@@ -2479,30 +2350,40 @@ final class ProcessObserverUtil {
             }
         }
 
-        synchronized void reconcileAfterGap(String reason) {
+        void reconcileAfterGap(String reason) {
+            enqueue(() -> reconcileQueuedGap(reason));
+        }
+
+        private void reconcileQueuedGap(String reason) {
             if (!running.get()) return;
             if (!callbacksReady) { markGapDuringBootstrap(); return; }
+            boolean subscription = StopPolicy.SUBSCRIPTION_READY.equals(reason) || "bootstrap-event-gap".equals(reason);
+            String event = subscription ? "subscription" : "gap";
+            if (forwardPrimary(-1, event)) {
+                logLine("PROCESS_OBSERVER_GAP_RECONCILE reason=" + sanitize(reason)
+                        + " source=native historicalReplay=false");
+                return;
+            }
             try {
-                List<PidInfo> alive = findAliveProcesses(userId, packageName, targetUid);
+                List<PidInfo> alive = findAliveProcesses(userId, packageName);
                 logLine("PROCESS_OBSERVER_GAP_RECONCILE reason=" + sanitize(reason) + " alivePids=" + pidCsv(alive)
                         + " historicalReplay=false");
-                if (!alive.isEmpty()) performAction("gap-reconcile-" + reason, -1, targetUid, packageName);
-                else if ("subscription-ready".equals(reason) || "bootstrap-event-gap".equals(reason)) {
-                    subscriptionChecked = true;
+                if (!alive.isEmpty()) performAction(StopPolicy.GAP_PREFIX + reason, -1, targetUid, packageName);
+                else if (subscription) {
+                    deferredSubscription.set(true);
                     signalProvider();
                 }
             } catch (Throwable t) {
                 logLine("PROCESS_OBSERVER_GAP_RECONCILE_FAILED reason=" + sanitize(reason)
                         + " exception=" + sanitize(t.getClass().getName()));
+                throw new IllegalStateException("unconfirmed observer reconciliation", t);
             }
         }
 
-        private void performAction(String callback, int pid, int uid, String processName) {
-            performAction(callback, pid, uid, processName, null);
-        }
-
-        private synchronized void performAction(String callback, int pid, int uid, String processName, String priorObservation) {
-            if (!running.get()) return;
+        // Event routing is complete before every standalone action. A NOOP
+        // grants no authority over a scope acquired during the local scan.
+        private synchronized void performAction(String callback, int pid, int uid, String processName) {
+            if (!running.get() || fifo.failed()) return;
             if (audioBlocksPrimarySafe(userId, packageName)) {
                 logLine("PROCESS_OBSERVER_AUDIO_SKIP callback=" + sanitize(callback) + " package=" + packageName);
                 return;
@@ -2513,24 +2394,13 @@ final class ProcessObserverUtil {
             int n = actions.incrementAndGet();
             signalProvider();
             long nowMs = System.currentTimeMillis();
-            // The first hint can race Zygote specialization. Before a broad
-            // scan, retry the exact birth against the active leaf owner. Only
-            // a verified frozen receipt can finish this callback early.
-            if (pid > 0 && "RESCAN".equals(priorObservation)
-                    && !isProcessDiedCallback(callback) && nativeBackupEventsReady()
-                    && GuardEvents.hasNativeLeafObserver(userId, packageName)
-                    && GuardEvents.observeLeafProcessHint(userId, packageName, pid)) {
-                logLine("PROCESS_OBSERVER_RESCAN_EXACT pid=" + pid + " callback=" + sanitize(callback));
-                return;
-            }
-            boolean exactV1Event = pid > 0 && "RESCAN".equals(priorObservation)
-                    && GuardEvents.hasV1BackupScope(userId, packageName);
-            if (refreshPrimaryCgroupIfActive(callback, exactV1Event ? java.util.Collections.emptyList() : null,
-                    "action", pid, priorObservation)) return;
-            List<PidInfo> alive = findAliveProcesses(userId, packageName, targetUid >= 0 ? targetUid : uid);
+            // No active primary. A queued role event may precede admission
+            // or follow release, so it must not start an independent guard.
+            if (!StopPolicy.allowsObserverFallback(action)) return;
+            List<PidInfo> alive = findAliveProcesses(userId, packageName);
             // Ownership can change during the inventory. Never fall
             // through to guard-stop for a newly protected package.
-            if (refreshPrimaryCgroupIfActive(callback, alive, "action", pid, priorObservation)) return;
+            if (fifo.failed() || GuardEvents.fallbackBlocked(userId, packageName)) return;
             TopSnapshot top = findTopApp(userId);
             boolean targetTop = top != null && packageName.equals(top.packageName);
             long rawElapsed = lastFinalOkMs > 0L ? nowMs - lastFinalOkMs : Long.MAX_VALUE;
@@ -2578,7 +2448,7 @@ final class ProcessObserverUtil {
                         + " callback=" + sanitize(callback));
             }
             if (lastFinalOkMs > 0L && rawElapsed <= ACTION_DEBOUNCE_MS
-                    && alive.isEmpty() && !targetTop && !primaryEventNeedsCoverage(pid)) {
+                    && alive.isEmpty() && !targetTop && !candidateNeedsCoverage(packageName, targetUid, pid)) {
                 logLine("PROCESS_OBSERVER_ACTION actionNo=" + n
                         + " DEBOUNCE_SKIP reason=recent-final-ok"
                         + " elapsedMs=" + elapsed
@@ -2617,7 +2487,8 @@ final class ProcessObserverUtil {
             if (audioBlocksPrimarySafe(userId, packageName)) return true;
             if (!preferFreeze) return false;
             if (alive == null || alive.isEmpty()) return false;
-            if (refreshPrimaryCgroupIfActive(callback, alive, "top-fast", -1, null)) return true;
+            if (!StopPolicy.allowsObserverFallback(action) || fifo.failed()
+                    || GuardEvents.fallbackBlocked(userId, packageName)) return true;
             String[] probe = observerProbe(-1, alive);
             if ("all".equals(probe[0])) {
                 logLine("PROCESS_OBSERVER_CGROUP_FREEZE_REUSE reason=top-target-fast-already-frozen"
@@ -2643,7 +2514,7 @@ final class ProcessObserverUtil {
                         + " detail=" + sanitize(freezeResult));
                 return true;
             }
-            if (OperationResult.isSkipped(freezeResult, "cgroup-start") && !primaryCoveragePending(alive, -1)) {
+            if (OperationResult.isSkipped(freezeResult, "cgroup-start") && !coveragePending(userId, packageName, targetUid, alive)) {
                 logLine("PROCESS_OBSERVER_CGROUP_FAST_FREEZE_SKIPPED reason=no_alive_pid monitoring=active");
                 return true;
             }
@@ -2710,7 +2581,6 @@ final class ProcessObserverUtil {
 
         void onTaskStackEvent(String callback, int code, TopSnapshot top, List<PidInfo> alive) {
             if (!running.get()) return;
-            taskEvents.incrementAndGet();
             if (alive == null) alive = new ArrayList<>();
             boolean targetTop = top != null && packageName.equals(top.packageName);
             boolean targetAlive = !alive.isEmpty();
@@ -2747,7 +2617,6 @@ final class ProcessObserverUtil {
                 // high-risk topTarget uses the shortest cgroup path first, before the heavier
                 // guard-stop context collection. If fast freeze is unavailable, fall back to the
                 // existing performAction path so safety is not weakened.
-                if (nativeBackupEventsReady()) return;
                 if (tryFastCgroupFreezeTopTarget(callback, alive)) {
                     return;
                 }
@@ -2760,9 +2629,6 @@ final class ProcessObserverUtil {
                             + " reason=callbacks-not-ready targetAlive=true topTarget=false");
                     return;
                 }
-                // The healthy PID observers cover this scope. A task snapshot
-                // can still contain the previous, killed process.
-                if (nativeBackupEventsReady()) return;
                 logLine("PROCESS_OBSERVER_TASKSTACK_GUARD_ACTION reason=target-alive-not-top"
                         + " package=" + packageName
                         + " alivePids=" + pidCsv(alive)
@@ -2792,7 +2658,6 @@ final class ProcessObserverUtil {
         private static final String[] ROOTS = {"/sys/fs/cgroup/apps", "/sys/fs/cgroup/app", "/sys/fs/cgroup"};
         private static final int APPEARED = FileObserver.CREATE | FileObserver.MOVED_TO;
         private final WatchSession session;
-        private final Executor executor;
         private final String uidName;
         private final Map<Integer, FileObserver> leafEvents = new HashMap<>();
         private FileObserver rootEvents;
@@ -2804,9 +2669,8 @@ final class ProcessObserverUtil {
         private static final String FREEZER = "/sys/fs/cgroup/freezer";
         private boolean closed;
 
-        CgroupPidObserver(WatchSession session, Executor executor) {
+        CgroupPidObserver(WatchSession session) {
             this.session = session;
-            this.executor = executor;
             uidName = "uid_" + session.targetUid;
         }
 
@@ -2848,10 +2712,7 @@ final class ProcessObserverUtil {
         }
 
         private void submit(Runnable work) {
-            try { executor.execute(work); }
-            catch (RejectedExecutionException unavailable) {
-                // logd and AMS retain their original coverage and gap handling.
-            }
+            session.enqueue(work);
         }
 
         private synchronized void watchGroup(boolean reconcile) {
@@ -2908,11 +2769,7 @@ final class ProcessObserverUtil {
             // Prepare only an empty directory while Zygote specializes.
             // Never arm or attach here. Native validates membership, UID,
             // birth, mount and identity at the actual freeze boundary.
-            if (session.running.get() && session.callbacksReady
-                    && GuardEvents.observeLeafProcessHint(session.userId, session.packageName,
-                            pid, () -> prepareEmptyLeaf(pid))) {
-                session.logLine("PROCESS_OBSERVER_CGROUP_PID_EVENT pid=" + pid + " outcome=covered source=cpuacct");
-            }
+            session.forwardPrimary(pid, "accounting", () -> prepareEmptyLeaf(pid));
         }
 
         private synchronized void prepareEmptyLeaf(int pid) {
@@ -2949,13 +2806,8 @@ final class ProcessObserverUtil {
             synchronized (this) {
                 if (closed || leafEvents.get(pid) != observer) return;
             }
-            String result = GuardEvents.hasNativeLeafObserver(session.userId, session.packageName)
-                    ? (GuardEvents.observeLeafProcessHint(session.userId, session.packageName, pid) ? "COVERED" : "RESCAN")
-                    : session.observeBackupProcessFast(pid, session.targetUid, "bound");
-            if ("COVERED".equals(result)) {
-                session.logLine("PROCESS_OBSERVER_CGROUP_PID_EVENT pid=" + pid + " outcome=covered");
-                removeLeaf(pid, observer);
-            }
+            // SAFE is not a frozen receipt. Keep listening until DELETE_SELF.
+            session.forwardPrimary(pid, "leaf");
         }
 
         private synchronized void removeLeaf(int pid, FileObserver observer) {
@@ -2981,71 +2833,31 @@ final class ProcessObserverUtil {
         volatile Thread readerThread;
         final AtomicBoolean active = new AtomicBoolean(false);
         final AtomicInteger lines = new AtomicInteger(0);
-        final ThreadPoolExecutor startEvents;
-        final ThreadPoolExecutor boundEvents;
-        final ThreadPoolExecutor gapEvents;
-        final ThreadPoolExecutor kernelEvents;
         final CgroupPidObserver kernelObserver;
         volatile boolean subscribed;
 
         NativeLogdObserver(WatchSession session) {
             this.session = session;
-            startEvents = eventExecutor("start", session.token, 32, new ThreadPoolExecutor.AbortPolicy());
-            boundEvents = eventExecutor("bound", session.token, 32, new ThreadPoolExecutor.AbortPolicy());
-            gapEvents = eventExecutor("gap", session.token, 1, new ThreadPoolExecutor.DiscardPolicy());
-            kernelEvents = eventExecutor("cgroup", session.token, 32, new ThreadPoolExecutor.AbortPolicy());
-            kernelObserver = new CgroupPidObserver(session, kernelEvents);
-        }
-
-        private static ThreadPoolExecutor eventExecutor(String event, int token, int capacity,
-                                                        java.util.concurrent.RejectedExecutionHandler rejection) {
-            return new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
-                    new ArrayBlockingQueue<>(capacity), work -> {
-                        Thread t = new Thread(work, "speedbackup-logd-" + event + "-" + token);
-                        t.setDaemon(true);
-                        return t;
-                    }, rejection);
+            kernelObserver = new CgroupPidObserver(session);
         }
 
         private void dispatchLogdLine(String line) {
-            if (line.startsWith("CGFREEZER_LOGD_EVENT ")) {
-                String type = valueOfLineKey(line, "type");
-                if ("am_proc_start".equals(type) || "am_proc_bound".equals(type)) {
-                    // Neither phase may hold the log reader or wait for the other phase's reply.
-                    Executor executor = "am_proc_start".equals(type) ? startEvents : boundEvents;
-                    try {
-                        executor.execute(() -> {
-                            if (!active.get() || !session.running.get()) return;
-                            try {
-                                session.onNativeLogdLine(line);
-                            } catch (RuntimeException error) {
-                                session.logLine("PROCESS_OBSERVER_LOGD_EVENT_FAILED type=" + type
-                                        + " exception=" + error.getClass().getSimpleName());
-                                if (active.get() && session.running.get()) queueLogdGap("logd-event-failed");
-                            }
-                        });
-                    } catch (RejectedExecutionException overflow) {
-                        // Reconcile the live package once after overflow, without
-                        // sending a synchronous daemon request from the reader.
-                        queueLogdGap("logd-queue-overflow");
-                    }
-                    return;
-                }
+            if (line.startsWith("CGFREEZER_LOGD_EVENT ")
+                    && "am_proc_died".equals(valueOfLineKey(line, "type"))) {
+                STOP_DEATHS.died(-1, parsePositiveInt(valueOfLineKey(line, "pid"), -1));
             }
             if (line.startsWith("CGFREEZER_LOGD_DISCONNECTED")) queueLogdGap("logd-disconnected");
             if (line.startsWith("CGFREEZER_LOGD_RECONNECTED")) queueLogdGap("logd-reopen");
-            session.onNativeLogdLine(line);
+            session.enqueue(() -> session.onNativeLogdLine(line));
         }
 
         final AtomicBoolean eventGap = new AtomicBoolean(false);
         private void queueLogdGap(String reason) {
-            if (!"subscription-ready".equals(reason)) {
+            if (!StopPolicy.SUBSCRIPTION_READY.equals(reason)) {
                 eventGap.set(true);
                 session.signalProvider();
             }
-            gapEvents.execute(() -> {
-                if (active.get()) session.reconcileAfterGap(reason);
-            });
+            if (active.get()) session.reconcileAfterGap(reason);
         }
 
         final Object transportLock = new Object();
@@ -3114,7 +2926,7 @@ final class ProcessObserverUtil {
                                     ready = true;
                                     subscribed = true;
                                     gapChecked = false;
-                                    if (reconnects.get() == 0) kernelEvents.execute(kernelObserver::start);
+                                    if (reconnects.get() == 0) session.enqueue(kernelObserver::start);
                                     session.logLine("PROCESS_OBSERVER_NATIVE_LOGD_LISTEN_OK transport=guard reconnects=" + reconnects.get());
                                     queueLogdGap(reconnects.get() > 0 ? "subscription-reconnect" : "subscription-ready");
                                 }
@@ -3139,10 +2951,6 @@ final class ProcessObserverUtil {
                 finally {
                     active.set(false);
                     kernelObserver.stop();
-                    kernelEvents.shutdownNow();
-                    startEvents.shutdownNow();
-                    boundEvents.shutdownNow();
-                    gapEvents.shutdownNow();
                     closeTransport();
                 }
             }, "speedbackup-native-logd-reader-" + session.token);
@@ -3152,11 +2960,7 @@ final class ProcessObserverUtil {
 
         String stop(String reason) {
             active.set(false);
-            startEvents.shutdownNow();
-            boundEvents.shutdownNow();
-            gapEvents.shutdownNow();
             kernelObserver.stop();
-            kernelEvents.shutdownNow();
             Thread stoppingReader = readerThread;
             if (stoppingReader != null) stoppingReader.interrupt();
             LocalSocket s = detachTransport();
@@ -3241,9 +3045,7 @@ final class ProcessObserverUtil {
                     || (liveUid == targetUid && (name.isEmpty() || name.equals("<pre-initialized>") || name.contains("zygote")
                     || name.endsWith("app_process") || name.endsWith("app_process64") || name.endsWith("app_process32")));
     }
-    private static boolean coveragePending(int userId, String packageName, int targetUid, List<PidInfo> alive, int eventPid) {
-        if (candidateNeedsCoverage(packageName, targetUid, eventPid)
-                && !GuardEvents.isOwnedPidFrozen(userId, packageName, eventPid)) return true;
+    private static boolean coveragePending(int userId, String packageName, int targetUid, List<PidInfo> alive) {
         if (alive != null) for (PidInfo info : alive) {
             if (info != null && candidateNeedsCoverage(packageName, targetUid, info.pid)
                     && !GuardEvents.isOwnedPidFrozen(userId, packageName, info.pid)) return true;
@@ -3279,8 +3081,8 @@ final class ProcessObserverUtil {
         int uid = targetUid;
         if (uid < 0) uid = resolveTargetUid(userId, packageName);
         TopSnapshot topBefore = findTopApp(userId);
-        List<PidInfo> before = findAliveProcesses(userId, packageName, uid);
-        String killState = classifyKillState(topBefore, before, packageName, callback, eventProcess);
+        List<PidInfo> before = findAliveProcesses(userId, packageName);
+        String killState = classifyKillState(topBefore, before, packageName, callback);
         result.lines.add("ACTION_BEGIN action=" + normalized
                 + " callback=" + sanitize(callback)
                 + " eventPid=" + eventPid
@@ -3343,21 +3145,12 @@ final class ProcessObserverUtil {
                 return pending.length() == 0 ? "none" : pending.toString();
             case "snapshot":
                 TopSnapshot top = findTopApp(user);
-                List<PidInfo> alive = findAliveProcesses(user, pkg, uid);
+                List<PidInfo> alive = findAliveProcesses(user, pkg);
                 return isTargetTop(top, pkg) + "\t" + pidCsv(alive) + "\n"
                         + topLine(args[5], top, pkg) + "\n" + verifyLine(args[5], alive);
             default:
                 throw new IllegalArgumentException("invalid observer query");
         }
-    }
-
-    private static boolean usesCgroupFreezeAction(String action) {
-        String a = normalizeAction(action);
-        return "cgroup-freeze".equals(a);
-    }
-
-    private static boolean cgroupFreezerPreferredForAction(String packageName, String action) {
-        return usesCgroupFreezeAction(action) || Boolean.parseBoolean(GuardEvents.call("observerPreferred",packageName));
     }
 
     private static final class UidObserverLog {
@@ -3507,7 +3300,67 @@ final class ProcessObserverUtil {
         return -1;
     }
 
-    private static List<PidInfo> findAliveProcesses(int userId, String packageName, int targetUid) {
+    static StopPolicy.DeathEvents.Waiter watchRestoreExit(int uid) {
+        return STOP_DEATHS.watch(uid);
+    }
+
+    // Binder acceptance can precede actual exit, especially on v1. This
+    // wait is only a scheduling hint. The native conditional clear still
+    // verifies its own quiet interval and never trusts a death alone.
+    static void awaitRestoreExit(int user, String pkg, int uid, int token, StopPolicy.DeathEvents.Waiter deaths,
+                                 long seen) throws InterruptedException {
+        long deadline = android.os.SystemClock.elapsedRealtime() + 700;
+        int attempt = 0;
+        for (;;) {
+            List<PidInfo> live = findAliveProcesses(user, pkg);
+            if (live.isEmpty()) break;
+            // Some v1 kernels hold a SIGKILL-pending task in __refrigerator
+            // indefinitely. A retirement hint is never an exit receipt.
+            if ((attempt == 2 || attempt == 6) && GuardEvents.hasV1BackupScope(user, pkg)) {
+                for (PidInfo p : live) {
+                    if (p.uid == uid && GuardEvents.retireKilledRestoreMember(user, pkg, uid, p.pid, token))
+                        System.err.println("RESTORE_V1_FATAL_RETIRE package=" + pkg + " pid=" + p.pid);
+                }
+            }
+            long delay = StopPolicy.delayMs(attempt++, deadline - android.os.SystemClock.elapsedRealtime());
+            if (delay == 0) break;
+            try { deaths.await(seen, delay); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw interrupted;
+            }
+            seen = deaths.snapshot();
+        }
+        System.err.println("RESTORE_RESPAWN_EXIT package=" + pkg + " rechecks=" + attempt);
+    }
+
+    // The caller has already seen a live target after a verified stop.
+    // Keep its native observer running while overlapping kills drain. A
+    // changed PID set also catches ROMs without a process-death callback.
+    static void awaitRestoreRespawn(int user, String pkg, int uid) throws InterruptedException {
+        try (StopPolicy.DeathEvents.Waiter events = STOP_DEATHS.watch(uid)) {
+            long start = android.os.SystemClock.elapsedRealtime();
+            long seen = events.snapshot();
+            StopPolicy.RespawnWindow window = new StopPolicy.RespawnWindow(start, seen);
+            String prior = pidCsv(findAliveProcesses(user, pkg));
+            long delay = window.remaining(android.os.SystemClock.elapsedRealtime(), seen, false);
+            while (delay > 0) {
+                try { events.await(seen, delay); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw interrupted;
+                }
+                seen = events.snapshot();
+                String current = pidCsv(findAliveProcesses(user, pkg));
+                delay = window.remaining(android.os.SystemClock.elapsedRealtime(), seen, !prior.equals(current));
+                prior = current;
+            }
+            System.err.println("RESTORE_RESPAWN_SETTLE package=" + pkg + " elapsedMs="
+                    + (android.os.SystemClock.elapsedRealtime() - start));
+        }
+    }
+
+    private static List<PidInfo> findAliveProcesses(int userId, String packageName) {
         List<PidInfo> list = new ArrayList<>();
         File proc = new File("/proc");
         File[] entries = proc.listFiles();
@@ -3516,9 +3369,8 @@ final class ProcessObserverUtil {
             String name = entry.getName();
             int pid = parsePositiveInt(name, -1);
             if (pid <= 0) continue;
-            // Most PIDs are unrelated. Read UID/status only after the same
-            // package-name test; retain same-user isolated/shared UID processes
-            // and the existing unknown-UID behavior (do not filter by targetUid).
+            // Named processes include same-user isolated and shared UID members.
+            // The coordinator owns the separate, complete UID inventory.
             String cmd = readCmdline(pid);
             if (!cmd.equals(packageName) && !cmd.startsWith(packageName + ":")) continue;
             int uid = readStatusUid(pid);
@@ -3567,7 +3419,7 @@ final class ProcessObserverUtil {
     }
 
     private static String classifyKillState(TopSnapshot top, List<PidInfo> alive, String packageName,
-                                            String callback, String eventProcess) {
+                                            String callback) {
         if (isTargetTop(top, packageName)) return "foreground";
         String cb = callback == null ? "" : callback;
         if (cb.contains("ForegroundActivities")) return "foreground-activity-event";
@@ -3592,17 +3444,6 @@ final class ProcessObserverUtil {
                 + " processes=" + processCsv(alive);
     }
 
-
-    private static String intPidCsv(List<Integer> pids) {
-        if (pids == null || pids.isEmpty()) return "";
-        StringBuilder sb = new StringBuilder();
-        for (Integer pid : pids) {
-            if (pid == null) continue;
-            if (sb.length() > 0) sb.append(',');
-            sb.append(pid);
-        }
-        return sb.toString();
-    }
 
     private static String pidCsv(List<PidInfo> alive) {
         if (alive == null || alive.isEmpty()) return "";
@@ -3985,6 +3826,9 @@ final class ProcessObserverUtil {
         a = stripWakeBlockSuffix(a);
         if (a.equals("log")) return "log";
         if (a.equals("monitor")) return "monitor";
+        // Keep role events on the primary UID/logd path without selecting
+        // preferFreeze, which also permits a standalone top-app freeze.
+        if (a.equals(StopPolicy.ROLE_FREEZE)) return StopPolicy.ROLE_FREEZE;
         if (a.equals("freeze") || a.equals("cgroup-freeze") || a.equals("guard-freeze") || a.equals("freeze-cgroup")) return "cgroup-freeze";
         if (a.equals("stop") || a.equals("stop-app") || a.equals("force-stop")) return "stop-app";
         if (a.equals("guard") || a.equals("guard-stop") || a.equals("verify-stop") || a.equals("stop-guard")) return "guard-stop";
@@ -4053,11 +3897,6 @@ final class ProcessObserverUtil {
 
     private static String now() {
         try { synchronized (TS) { return TS.format(new Date()); } } catch (Throwable ignored) { return String.valueOf(System.currentTimeMillis()); }
-    }
-
-    private static String safeWord(String raw) {
-        if (raw == null || raw.trim().isEmpty()) return "-";
-        return raw.trim().replace('\t', '_').replace('\n', '_').replace('\r', '_').replace(' ', '_');
     }
 
     private static String sanitize(String raw) {

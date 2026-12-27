@@ -58,6 +58,18 @@ impl<'a> Listing<'a> {
     fn marker(&self) -> PathBuf {
         self.tmp.join(format!(".remote_{}_last_list_ok", self.kind))
     }
+    pub(super) fn sizes(&self, out: &Path) -> io::Result<()> {
+        if !self.matches() { return Err(bad()); }
+        self.filter(super::restore_helpers::DavColumns::Sizes, out)
+    }
+    pub(super) fn bind_context(&self) -> io::Result<()> {
+        publish(&self.tmp.join(".remote_filelist.context"), self.scope.as_bytes())
+    }
+    pub(super) fn check_context(&self) -> io::Result<()> {
+        if fs::read_to_string(self.tmp.join(".remote_filelist.context"))? == self.scope {
+            Ok(())
+        } else { Err(bad()) }
+    }
     fn matches(&self) -> bool {
         self.kind == "webdav"
             && self.file("ok").is_file()
@@ -106,20 +118,12 @@ impl<'a> Listing<'a> {
             if !self.matches() {
                 return Err(bad());
             }
-            self.filter("rels", &path)?;
+            self.filter(super::restore_helpers::DavColumns::Rels, &path)?;
         }
         publish(&self.marker(), b"")
     }
-    fn filter(&self, mode: &str, path: &Path) -> io::Result<()> {
-        let rc = super::restore_helpers::cmd_webdav_classified_filter(&[
-            mode.into(),
-            self.file("tsv").display().to_string(),
-            path.display().to_string(),
-        ]);
-        if rc != 0 {
-            return Err(bad());
-        }
-        Ok(())
+    fn filter(&self, mode: super::restore_helpers::DavColumns, path: &Path) -> io::Result<()> {
+        super::restore_helpers::classified_filter(&self.file("tsv"), mode, Some(path))
     }
     pub(super) fn finish(&self, ok: bool, http: &str) -> io::Result<(u16, bool, usize)> {
         let complete = ok && self.marker().is_file();
@@ -158,10 +162,9 @@ pub(super) fn dispatch(args: &[String]) -> io::Result<()> {
         return Err(bad());
     };
     let l = Listing::new(tmp, kind, url, root, base)?;
-    let context = l.tmp.join(".remote_filelist.context");
     let result = match (op.as_str(), extra) {
         ("store", [path]) => return l.store(Path::new(path)),
-        ("context", []) if fs::read_to_string(&context)? == l.scope => return Ok(()),
+        ("context", []) => return l.check_context(),
         ("smb-match", [])
             if kind == "smb"
                 && l.tmp.join(".remote_smb_prescan.tsv").is_file()
@@ -170,8 +173,8 @@ pub(super) fn dispatch(args: &[String]) -> io::Result<()> {
         {
             return Ok(())
         }
-        ("bind", []) => return publish(&context, l.scope.as_bytes()),
-        ("sizes", [out]) if l.matches() => return l.filter("sizes", Path::new(out)),
+        ("bind", []) => return l.bind_context(),
+        ("sizes", [out]) => return l.sizes(Path::new(out)),
         ("reset", []) => return l.begin(),
         ("reuse", []) => {
             l.reuse()?;

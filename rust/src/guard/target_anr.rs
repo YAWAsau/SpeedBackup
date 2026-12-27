@@ -68,12 +68,69 @@ fn field<'a>(s: &'a str, key: &str) -> Option<&'a str> {
         .filter_map(|w| w.strip_prefix(key))
         .next_back()
 }
+// SpeedLogger writes [LEVEL] [pkg=... stage=...] before the diagnostic clock.
+// Consume only those headers. Never search payload text for a clock or infer
+// a transition from the logging scope (a batch may release other packages).
+fn timed(line: &str) -> Option<(&str, &str)> {
+    let line = match line.split_once("] ") {
+        Some(("[ERROR" | "[WARN" | "[INFO" | "[DEBUG" | "[TRACE", rest)) => rest,
+        _ => line,
+    };
+    let line = if let Some(scope) = line.strip_prefix("[pkg=") {
+        let (fields, rest) = scope.split_once("] ")?;
+        let (pkg, stage) = fields.split_once(" stage=")?;
+        if [pkg, stage].iter().any(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-?".contains(&b))
+        }) {
+            return None;
+        }
+        rest
+    } else {
+        line
+    };
+    let (time, msg) = line.strip_prefix('[')?.split_once("] ")?;
+    if !matches!(
+        time.as_bytes(),
+        [
+            b'0'..=b'2',
+            b'0'..=b'9',
+            b':',
+            b'0'..=b'5',
+            b'0'..=b'9',
+            b':',
+            b'0'..=b'5',
+            b'0'..=b'9'
+        ]
+    ) || &time[..2] > "23"
+    {
+        return None;
+    }
+    Some((time, msg.trim_end()))
+}
+
 fn marker(msg: &str) -> Option<(&str, &'static str)> {
     let (kind, args) = msg
         .strip_prefix("GUARD_LIFECYCLE ")
         .unwrap_or(msg)
         .split_once(' ')?;
     let (key, phase) = match kind {
+        "GUARD_PHASE" => (
+            "package=",
+            match field(args, "phase=")? {
+                "preparing" => "preparing",
+                "guard_active" => "guard_active",
+                "fallback" => "fallback",
+                "releasing" => "releasing",
+                "released" => "released",
+                "release_unknown" => "release_unknown",
+                _ => return None,
+            },
+        ),
+        // Retain the older spellings for logs written before the Rust guard.
+        "CGROUP_FREEZE_START_OK" => ("package=", "guard_active"),
         "QUIESCE_POLICY" => ("pkg=", "preparing"),
         "CGROUP_FREEZER_TAR_SCOPE_START_OK" => ("pkg=", "guard_active"),
         "CGROUP_FREEZER_TAR_SCOPE_START_UNAVAILABLE" => ("pkg=", "fallback"),
@@ -96,7 +153,12 @@ fn marker(msg: &str) -> Option<(&str, &'static str)> {
         ),
         "APP_LOCAL_READ_RELEASE_BEGIN" => ("package=", "releasing"),
         "APP_LOCAL_READ_RELEASE_DONE" => ("package=", "released"),
-        "RESTORE_APK_PLAN"
+        "RESTORE_INSTALL_CONTEXT"
+        | "RESTORE_INSTALL_CONTEXT_SKIP"
+        | "RESTORE_PERF_TIMING"
+        | "RESTORE_APP_INSTALL_INCOMPLETE"
+        | "APP_LOCAL_READ_RELEASE_ARM"
+        | "RESTORE_APK_PLAN"
         | "RESTORE_LOCAL_WORKER_START"
         | "RESTORE_PREINSTALLED_BOOL_NORMALIZE"
         | "APP_BACKUP_FINALIZE_BEGIN"
@@ -128,31 +190,16 @@ fn correlate(log: impl BufRead, events: &[Event], since: &str) -> io::Result<Str
         buf.clear();
         log.read_until(b'\n', &mut buf)? != 0
     } {
-        if buf.first() != Some(&b'[') || buf.get(9..11) != Some(b"] ") {
-            continue;
-        }
-        let Ok(t) = std::str::from_utf8(&buf[1..9]) else {
+        let Some((t, msg)) = std::str::from_utf8(&buf).ok().and_then(timed) else {
             continue;
         };
-        if !t.bytes().enumerate().all(|(i, b)| {
-            if i == 2 || i == 5 {
-                b == b':'
-            } else {
-                b.is_ascii_digit()
-            }
-        }) {
-            continue;
-        }
         if last_hour > &t[..2] && last_hour >= "12" && &t[..2] < "12" {
             day += 1
         }
         previous.clear();
         previous.push_str(&t[..2]);
         last_hour = &previous;
-        let Ok(msg) = std::str::from_utf8(&buf[11..]) else {
-            continue;
-        };
-        let Some((pkg, stage)) = marker(msg.trim_end()) else {
+        let Some((pkg, stage)) = marker(msg) else {
             continue;
         };
         for (e, state) in events.iter().zip(&mut states) {
@@ -201,7 +248,8 @@ pub(super) fn collect(dir: &Path) -> io::Result<()> {
     if !fs::symlink_metadata(dir)?.is_dir() || !speedbackup_native_rs::host_identity(&dir)? {
         return Ok(());
     }
-    let user = std::env::var("USER_ID")
+    let user = crate::session_config::inputs()
+        .text_user_id()
         .unwrap_or_else(|_| "0".into())
         .parse::<u32>()
         .map_err(io::Error::other)?;
@@ -215,7 +263,10 @@ pub(super) fn collect(dir: &Path) -> io::Result<()> {
     let (text, status) = match capture_with_budget(&mut cmd, Duration::from_millis(900)) {
         Ok(v) => v,
         Err(e) => {
-            let report = format!("# user={user} since={since} complete=false error={:?}\n", e.kind());
+            let report = format!(
+                "# user={user} since={since} complete=false error={:?}\n",
+                e.kind()
+            );
             write(dir, "anr-targets.log", report.as_bytes())?;
             return Err(e);
         }
@@ -269,6 +320,67 @@ mod tests {
         .unwrap()
         .is_empty());
     }
+    #[test]
+    fn logger_prefixes_preserve_phase() {
+        let since = start("run_20261206-125804-8713").unwrap();
+        let events = [event(QQ, &since, 0).unwrap()];
+        for prefix in [
+            "",
+            "[INFO] ",
+            "[pkg=com.tencent.mobileqq stage=backup] ",
+            "[INFO] [pkg=com.tencent.mobileqq stage=backup_app_scope] ",
+        ] {
+            let line = format!(
+                "{prefix}[12:58:45] CGROUP_FREEZER_TAR_SCOPE_START_OK pkg=com.tencent.mobileqq"
+            );
+            assert!(
+                correlate(line.as_bytes(), &events, &since)
+                    .unwrap()
+                    .contains("guard_active"),
+                "{prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn current_guard_records() {
+        let since = "2026-12-06 12:58:00.000";
+        let events = [event(QQ, since, 0).unwrap()];
+        let report = |msg: &str| {
+            let line = format!("[WARN] [pkg=other.app stage=freeze] [12:58:45] {msg}");
+            correlate(line.as_bytes(), &events, since).unwrap()
+        };
+        for phase in [
+            "preparing",
+            "guard_active",
+            "fallback",
+            "releasing",
+            "released",
+            "release_unknown",
+        ] {
+            let msg = format!("GUARD_PHASE package=com.tencent.mobileqq phase={phase}");
+            assert!(report(&msg).contains(phase));
+        }
+        for (msg, phase) in [
+            ("GUARD_LIFECYCLE GUARD_RELEASE_RECEIPT user=0 package=com.tencent.mobileqq cgroupOk=true", "released"),
+            ("GUARD_LIFECYCLE GUARD_RELEASE_RECEIPT user=0 package=com.tencent.mobileqq cgroupOk=false", "release_unknown"),
+            ("RESTORE_INSTALL_CONTEXT package=com.tencent.mobileqq", "before_guard"),
+            ("RESTORE_PERF_TIMING package=com.tencent.mobileqq", "before_guard"),
+        ] {
+            assert!(report(msg).contains(phase));
+        }
+        assert!(report("GUARD_PHASE package=com.tencent.mobileqq phase=unknown").is_empty());
+        assert!(report("GUARD_PHASE package=other.app phase=released").is_empty());
+        for bad in [
+            "[INFO] untimed [12:00:00] x",
+            "[DEBUG] [24:00:00] x",
+            "[TRACE] [01:60:00] x",
+            "[OTHER] [01:00:00] x",
+        ] {
+            assert!(timed(bad).is_none());
+        }
+    }
+
     #[test]
     fn restore_midnight() {
         let since = "2026-12-05 23:58:00.000";

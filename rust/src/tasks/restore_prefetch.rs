@@ -88,6 +88,8 @@ impl Plan {
                 sizes: Default::default(),
                 dav_delete: Default::default(),
                 resume: Default::default(),
+                config: crate::session_config::current(),
+                smb_reader: Default::default(),
                 roots: Default::default(),
                 restore_docs: Default::default(),
             };
@@ -109,17 +111,17 @@ impl Plan {
             if !found {
                 return Err(invalid());
             }
-            let state = crate::speedscan::restore_report::verify(&[
+            let state = crate::speedscan::restore_report::verify_request(crate::speedscan::restore_report::Verification {
                 target,
                 prefix,
-                "ignore",
-                "ignore",
-                "ignore",
-                "0",
-                text(&path)?,
-                &std::process::id().to_string(),
-                "0",
-            ]);
+                mode: "ignore",
+                owner: "ignore",
+                mtime: "ignore",
+                reuse: "0",
+                base: text(&path)?,
+                pid: &std::process::id().to_string(),
+                keep: "0",
+            });
             if matches!(state, "ok" | "limited") {
                 Ok(())
             } else {

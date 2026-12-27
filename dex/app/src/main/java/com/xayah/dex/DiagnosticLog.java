@@ -10,7 +10,14 @@ import java.nio.charset.StandardCharsets;
 public final class DiagnosticLog {
     private static boolean reportedFailure;
     private DiagnosticLog() {}
-    public static synchronized void write(String name, String message) {
+    public enum Level {
+        DEBUG(android.util.Log.DEBUG), INFO(android.util.Log.INFO),
+        WARN(android.util.Log.WARN), ERROR(android.util.Log.ERROR);
+        final int priority;
+        Level(int priority) { this.priority = priority; }
+    }
+
+    public static synchronized void write(Level level, String name, String message) {
         String dir = System.getenv("SPEED_DEBUG_RUN_DIR");
         if (dir == null || dir.isEmpty() || !name.matches("[a-z_]+\\.log")) return;
         File parent = new File(dir);
@@ -22,9 +29,13 @@ public final class DiagnosticLog {
                     | OsConstants.O_CREAT | OsConstants.O_APPEND | OsConstants.O_CLOEXEC
                     | OsConstants.O_NOFOLLOW | OsConstants.O_NONBLOCK, 0600);
             android.system.StructStat st = Os.fstat(fd);
-            if (!OsConstants.S_ISREG(st.st_mode)) throw new java.io.IOException("not regular");
+            if (!OsConstants.S_ISREG(st.st_mode) || st.st_uid != 0 || st.st_nlink != 1
+                    || (st.st_mode & 0777) != 0600) throw new java.io.IOException("not regular");
             if (st.st_size >= 1048576) return;
-            byte[] bytes = ("[DEBUG] " + message + "\n").getBytes(StandardCharsets.UTF_8);
+            if (message.indexOf('\n') >= 0 || message.indexOf('\r') >= 0) {
+                message = message.replace("\r\n", "\n").replace('\r', '\n').replace("\n", "\n    ");
+            }
+            byte[] bytes = ("[" + level + "] " + message + "\n").getBytes(StandardCharsets.UTF_8);
             int offset = 0;
             while (offset < bytes.length) {
                 int count = Os.write(fd, bytes, offset, bytes.length - offset);

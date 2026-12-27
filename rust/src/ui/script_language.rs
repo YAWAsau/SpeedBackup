@@ -1,45 +1,124 @@
 //! Native output language selection.
 use std::io::{self, Write};
-pub(crate) fn selection<'a>(setting: &str, locale: &'a str) -> (&'static str, &'static str, &'a str, bool) {
-    let locale = locale.split(',').next().unwrap_or_default().trim();
-    let tw = ("TW", "zh-TW", "zh-TW", false);
-    let cn = ("CN", "zh-CN", "zh-CN", false);
-    let en = ("EN", "en", "en", false);
-    let ru = ("RU", "ru", "ru", false);
-    // Empty is the persisted "follow system" selection, including on upgrades.
-    // Explicit choices take precedence over the system locale.
-    match setting {
-        "0" | "zh-Hant" | "zh-TW" => tw,
-        "1" | "zh-Hans" | "zh-CN" => cn,
-        "2" | "en" | "EN" => en,
-        "3" | "ru" | "RU" => ru,
-        _ if [
-            "zh-Hant", "zh_Hant", "zh-TW", "zh_TW", "zh-HK", "zh_HK", "zh-MO", "zh_MO",
-        ]
-        .iter()
-        .any(|s| locale.starts_with(s)) =>
-        {
-            tw
-        }
-        _ if locale.starts_with("zh") => cn,
-        _ if locale.starts_with("ru") => ru,
-        _ => (
-            "EN",
-            "en",
-            if locale.is_empty() || locale.chars().any(char::is_control) {
-                "en-US"
-            } else {
-                locale
-            },
-            !locale.starts_with("en"),
-        ),
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Language {
+    ZhHant,
+    ZhHans,
+    En,
+    Ru,
+    Id,
+    PtBr,
+    Es,
+    Ja,
+}
+
+impl Language {
+    // Explicit settings include legacy numeric and SCRIPT_LANG spellings.
+    // Requests from the UI have a separate strict allowlist below.
+    pub(crate) fn explicit(value: &str) -> Option<Self> {
+        Some(match value {
+            "0" | "zh-Hant" | "zh-TW" | "TW" | "tw" => Self::ZhHant,
+            "1" | "zh-Hans" | "zh-CN" | "CN" | "cn" => Self::ZhHans,
+            "2" | "en" | "EN" => Self::En,
+            "3" | "ru" | "RU" => Self::Ru,
+            "id" | "ID" | "in" | "IN" => Self::Id,
+            "pt-BR" | "pt_BR" | "pt" | "PT" => Self::PtBr,
+            "es" | "ES" => Self::Es,
+            "ja" | "JA" => Self::Ja,
+            _ => return None,
+        })
     }
+
+    fn system(locale: &str) -> Option<Self> {
+        let mut parts = locale.split(['-', '_']);
+        let language = parts.next()?.to_ascii_lowercase();
+        Some(match language.as_str() {
+            "zh" => match parts
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "hant" | "tw" | "hk" | "mo" => Self::ZhHant,
+                _ => Self::ZhHans,
+            },
+            "en" => Self::En,
+            "ru" => Self::Ru,
+            "id" | "in" => Self::Id,
+            "pt" => Self::PtBr,
+            "es" => Self::Es,
+            "ja" => Self::Ja,
+            _ => return None,
+        })
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::ZhHant => "TW",
+            Self::ZhHans => "CN",
+            Self::En => "EN",
+            Self::Ru => "RU",
+            Self::Id => "ID",
+            Self::PtBr => "PT",
+            Self::Es => "ES",
+            Self::Ja => "JA",
+        }
+    }
+
+    pub(crate) fn target(self) -> &'static str {
+        match self {
+            Self::ZhHant => "zh-TW",
+            Self::ZhHans => "zh-CN",
+            Self::En => "en",
+            Self::Ru => "ru",
+            Self::Id => "id",
+            Self::PtBr => "pt-BR",
+            Self::Es => "es",
+            Self::Ja => "ja",
+        }
+    }
+
+    pub(crate) fn ui(self) -> &'static str {
+        match self {
+            Self::ZhHant => "zh-Hant",
+            Self::ZhHans => "zh-Hans",
+            _ => self.target(),
+        }
+    }
+}
+
+// Only canonical UI preferences can be queued or written via HTTP.
+pub(crate) fn valid_ui(value: &str) -> bool {
+    value == "auto" || Language::explicit(value).is_some_and(|lang| lang.ui() == value)
+}
+
+pub(crate) fn selection<'a>(
+    setting: &str,
+    locale: &'a str,
+) -> (&'static str, &'static str, &'a str, bool) {
+    if let Some(lang) = Language::explicit(setting) {
+        return (lang.code(), lang.target(), lang.target(), false);
+    }
+    let locale = locale.split(',').next().unwrap_or_default().trim();
+    let auto = Language::system(locale);
+    let lang = auto.unwrap_or(Language::En);
+    // Follow-system English and unsupported languages keep the package
+    // manager's original label locale, including the regional variant.
+    let label = if lang != Language::En {
+        lang.target()
+    } else if locale.is_empty() || locale.chars().any(char::is_control) {
+        "en-US"
+    } else {
+        locale
+    };
+    (lang.code(), lang.target(), label, auto.is_none())
 }
 
 fn execute(args: &[String]) -> io::Result<()> {
     match args {
         [op, setting, socket] if op == "locale" => {
-            let locale = if matches!(setting.as_str(), "0" | "1" | "2" | "3" | "en" | "EN" | "ru" | "RU") {
+            let locale = if Language::explicit(setting).is_some() {
                 String::new()
             } else {
                 crate::android_settings::locales(socket)
@@ -84,5 +163,29 @@ mod tests {
         assert_eq!(selection("", "fr-FR").2, "fr-FR");
         assert_eq!(selection("", "").0, "EN");
         assert_eq!(selection("", "").2, "en-US");
+    }
+
+    #[test]
+    fn locale_roundtrips_and_rejects_substring_matches() {
+        for (input, code, tag) in [
+            ("ru-RU", "RU", "ru"),
+            ("in_ID", "ID", "id"),
+            ("id-ID", "ID", "id"),
+            ("pt_PT", "PT", "pt-BR"),
+            ("PT-br", "PT", "pt-BR"),
+            ("es-419", "ES", "es"),
+            ("ja_JP", "JA", "ja"),
+        ] {
+            assert_eq!(selection("auto", input), (code, tag, tag, false));
+            assert_eq!(selection(tag, "zh-CN"), (code, tag, tag, false));
+            assert_eq!(selection(code, "en-US").1, tag);
+            assert!(valid_ui(tag));
+        }
+        for unknown in ["india", "idle", "javascript", "ptfoo", "esp", "ruin"] {
+            assert_eq!(selection("", unknown), ("EN", "en", unknown, true));
+        }
+        for invalid in ["", "es-MX", "PT", "in", "zh-TW", "ja\n", "AUTO"] {
+            assert!(!valid_ui(invalid));
+        }
     }
 }

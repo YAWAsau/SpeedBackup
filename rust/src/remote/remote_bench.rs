@@ -90,6 +90,7 @@ impl Run<'_> {
         if !cleaning {
             self.wake.check()?
         }
+        crate::cpu_affinity::work_event();
         let mut c = self.command(step)?;
         if self.smb.is_some() {
             c.env_remove("SB_DAV_USER")

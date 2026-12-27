@@ -21,10 +21,15 @@ public final class GuardLifecycle {
     private static final String OWNER = "/data/user/0/io.github.yawasau.speedbackup.webview/files/";
     private static final String REAL = "/data/data/io.github.yawasau.speedbackup.webview/files/";
     static boolean hostIdentity(File f) throws IOException {
+        return verifiedHostPath(f) != null;
+    }
+    // Only the canonical path that passed this check may be used for deduplication.
+    static String verifiedHostPath(File f) throws IOException {
         String path=f.getAbsolutePath(), actual=f.getCanonicalPath();
-        return path.equals(actual) || (path.startsWith(OWNER) && actual.startsWith(REAL)
+        boolean valid=path.equals(actual) || (path.startsWith(OWNER) && actual.startsWith(REAL)
                 && actual.substring(REAL.length()).equals(path.substring(OWNER.length()))
                 && hostUser()==0 && "/data/data".equals(new File("/data/user/0").getCanonicalPath()));
+        return valid ? actual : null;
     }
     static boolean hostDirectory(String path,String suffix) throws IOException {
         String expected=hostFiles(suffix);
@@ -32,6 +37,13 @@ public final class GuardLifecycle {
                 && hostIdentity(new File(expected)) && new File(path).getCanonicalPath().equals(path));
     }
     private static File fallbackRun;
+    // An unscoped status request may inspect its own published run, but
+    // must not allocate a new owner just to ask whether a journal exists.
+    static synchronized File existingFallbackRun() {
+        if (fallbackRun == null) return null;
+        try { return runDirectory(fallbackRun); }
+        catch (Exception invalid) { throw new UidPolicyLock.StateUnavailable(invalid); }
+    }
     static synchronized String fallbackRunDirectory() {
         try {
             if (android.os.Process.myUid() != 0) throw new IOException("root required");
@@ -53,7 +65,7 @@ public final class GuardLifecycle {
                     if (fields.length <= 19 || !fields[19].matches("[0-9]+") || boot.isEmpty()) throw new IOException("process identity");
                     Files.write(new File(pending,"owner.pid").toPath(), (android.os.Process.myPid()+"\n").getBytes(StandardCharsets.UTF_8));
                     Files.write(new File(pending,"owner.identity").toPath(), (boot+":"+fields[19]+"\n").getBytes(StandardCharsets.UTF_8));
-                    File target = new File(parent,".run_dex_"+android.os.Process.myPid()+"_"+UUID.randomUUID());
+                    File target = new File(parent,".run_dex_"+UUID.randomUUID().toString().replace("-", "").substring(0, 24));
                     Files.move(pending.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE);
                     fallbackRun = target;
                 } finally {

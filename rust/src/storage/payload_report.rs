@@ -127,7 +127,7 @@ fn exact(j: &Session, single: bool, stream: &str, debug: bool, full: bool) -> Re
     }
     if bytes != 0 {
         crate::native_ui::archive_event(&format!("WEBUI_EVENT OVERLAY_TOTAL\t{bytes}\n"));
-        if !crate::native_ui::env("SPEEDBACKUP_WEB_PROGRESS_FIFO").is_empty()
+        if !crate::session_config::options().opt_speedbackup_web_progress_fifo().is_empty()
             && crate::speedscan::shell_helpers::display_cache_valid(&plan).unwrap_or(false)
         {
             if let Some(id) = fs::read_to_string("/proc/uptime")
@@ -137,11 +137,15 @@ fn exact(j: &Session, single: bool, stream: &str, debug: bool, full: bool) -> Re
                 crate::native_ui::archive_event(&format!(
                     "WEBUI_EVENT ARCHIVE_PLAN\t{id}\t{bytes}\t{count}\n"
                 ));
+                // The long-lived console can outlive changes to the selected destination.
+                crate::native_ui::archive_event(&format!(
+                    "WEBUI_EVENT ETA_LOCATION\tbackup\t{id}\t{mode}\n"
+                ));
                 j.accounting.plan(id)?;
             }
         }
     }
-    log(&format!("BACKUP_PRESCAN_EXACT_INPUT_READY bytes={bytes} archives={count} rustCoreMs={} source=speedscan-batch+dir-size-map-fused no-content-read perEntryForks=0",map.get("elapsedMs").copied().unwrap_or("0")))?;
+    log(log::Level::Info, &format!("BACKUP_PRESCAN_EXACT_INPUT_READY bytes={bytes} archives={count} rustCoreMs={} source=speedscan-batch+dir-size-map-fused no-content-read perEntryForks=0",map.get("elapsedMs").copied().unwrap_or("0")))?;
     Ok(bytes)
 }
 #[derive(Default, Debug, PartialEq)]
@@ -151,25 +155,26 @@ pub(super) struct Estimate {
 }
 impl Estimate {
     pub(super) fn finish(&self, j: &Session) -> Result {
-        let debug = !crate::native_ui::env("SPEED_DEBUG_RUN_DIR").is_empty();
+        let debug = !crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default().is_empty();
         let root = if debug
             && j.debug.is_absolute()
             && j.debug.symlink_metadata().is_ok_and(|m| m.is_dir())
-            && crate::native_ui::env("SPEED_DEBUG_ENABLE") != "0"
+            && crate::session_config::current().speed_debug_enable != "0"
         {
             j.debug
         } else {
             j.tmp
         };
-        let args = [
-            text(&root.join("backup_run"))?.to_owned(),
-            self.expected.to_string(),
-            self.exact.map_or_else(|| "-".into(), |n| n.to_string()),
-            u8::from(debug).to_string(),
-        ];
-        let result = final_report(j, &args);
+        let prefix = root.join("backup_run");
+        let args = FinalReport {
+            prefix: text(&prefix)?,
+            expected: &self.expected.to_string(),
+            exact: &self.exact.map_or_else(|| "-".into(), |n| n.to_string()),
+            debug: if debug { "1" } else { "0" },
+        };
+        let result = final_report_request(j, args);
         if result.is_err() {
-            ui("2", "本輪統計資料無法完整驗證，未計算整體壓縮率")?;
+            ui((log::Level::Warn, "2"), "本輪統計資料無法完整驗證，未計算整體壓縮率")?;
         }
         result
     }
@@ -188,12 +193,45 @@ pub(super) fn preview(
     let [stream, black, single, debug] = args else {
         return Err(invalid());
     };
+    preview_request(
+        j,
+        Preview {
+            stream,
+            black,
+            single,
+            debug,
+        },
+        selection,
+        excluded,
+        full,
+    )
+}
+#[derive(Clone, Copy)]
+pub(super) struct Preview<'a> {
+    pub(super) stream: &'a str,
+    pub(super) black: &'a str,
+    pub(super) single: &'a str,
+    pub(super) debug: &'a str,
+}
+pub(super) fn preview_request(
+    j: &Session,
+    request: Preview<'_>,
+    selection: &str,
+    excluded: &str,
+    full: bool,
+) -> Result<Estimate> {
+    let Preview {
+        stream,
+        black,
+        single,
+        debug,
+    } = request;
     let begin = std::time::Instant::now();
     ui("3", "正在合併預掃結果並計算本輪實際處理量...")?;
     let apps = selected(
         selection.lines().map(str::to_owned).collect(),
         excluded.lines().map(str::to_owned).collect(),
-        matches!(black.as_str(), "true" | "1"),
+        matches!(black, "true" | "1"),
     );
     let apk = apk_sizes(&j.tmp.join(".pkg_apk_paths"))?;
     let skip = |name: &str| {
@@ -258,7 +296,7 @@ pub(super) fn preview(
     if local_skip != 0 {
         ui("2", &format!("本地無變化可跳過：{l}"))?
     }
-    log(&format!(
+    log(log::Level::Info, &format!(
         "BACKUP_PRESCAN_SUMMARY_FULL_TIMING elapsedMs={} globalCoverage={} expected={actual}",
         begin.elapsed().as_millis(),
         covered.is_some()
@@ -273,10 +311,34 @@ fn final_report(j: &Session, args: &[String]) -> Result {
     let [prefix, expected, exact, debug] = args else {
         return Err(invalid());
     };
+    final_report_request(
+        j,
+        FinalReport {
+            prefix,
+            expected,
+            exact,
+            debug,
+        },
+    )
+}
+#[derive(Clone, Copy)]
+struct FinalReport<'a> {
+    prefix: &'a str,
+    expected: &'a str,
+    exact: &'a str,
+    debug: &'a str,
+}
+fn final_report_request(j: &Session, request: FinalReport<'_>) -> Result {
+    let FinalReport {
+        prefix,
+        expected,
+        exact,
+        debug,
+    } = request;
     let plan = j.tmp.join(".backup_run.plan");
     let events = j.tmp.join(".backup_run.events");
     if !present(&plan) && !present(&events) {
-        return log("BACKUP_PAYLOAD_STATS_SUMMARY_SKIP reason=no-successful-payload");
+        return log(log::Level::Warn, "BACKUP_PAYLOAD_STATS_SUMMARY_SKIP reason=no-successful-payload");
     }
     if debug == "1" {
         j.diagnostic(&events, "backup_run.events");
@@ -295,17 +357,17 @@ fn final_report(j: &Session, args: &[String]) -> Result {
     if failed != 0 || incomplete != 0 {
         operation_problem("backup_summary_incomplete")?;
     }
-    log(&format!(
+    log(crate::sblog::optional(t.mismatch == 0), &format!(
         "BACKUP_PAYLOAD_STATS_PLAN_RECONCILE {}",
         report.scoped
     ))?;
     if exact != "-" {
-        log(&format!("BACKUP_PAYLOAD_STATS_GLOBAL_PLAN_RECONCILE scope=all-payload planned={exact} actual={} match={} archivesPlanned={} source=zstd-exact",t.actual,report.matched,t.entries-t.skipped))?
+        log(crate::sblog::optional(t.mismatch == 0), &format!("BACKUP_PAYLOAD_STATS_GLOBAL_PLAN_RECONCILE scope=all-payload planned={exact} actual={} match={} archivesPlanned={} source=zstd-exact",t.actual,report.matched,t.entries-t.skipped))?
     }
     if t.mismatch > 0 {
         for line in &report.differences {
             if clean(line) {
-                log(line)?
+                log(log::Level::Warn, line)?
             }
         }
         ui(
@@ -313,10 +375,11 @@ fn final_report(j: &Session, args: &[String]) -> Result {
             &format!("預掃與實際封裝大小有 {} 項差異，詳見本輪日誌", t.mismatch),
         )?
     }
-    ui("2",&format!("本輪項目：應用={} 項目={} 成功={rows} 跳過={} 失敗={failed} 未完成={incomplete} 差異={}",report.apps,t.entries,t.skipped,t.mismatch))?;
+    let summary_level = crate::sblog::summary(failed != 0 || incomplete != 0, t.pending_bytes > 0 || t.mismatch != 0);
+    ui((summary_level, "2"),&format!("本輪項目：應用={} 項目={} 成功={rows} 跳過={} 失敗={failed} 未完成={incomplete} 差異={}",report.apps,t.entries,t.skipped,t.mismatch))?;
     let partial = failed != 0 || incomplete != 0 || t.pending_bytes > 0;
     let state = if partial { "partial" } else { "ok" };
-    log(&format!("BACKUP_PAYLOAD_STATS_SUMMARY state={state} rows={rows} known={} pending={} originPending={} storedPending={} originalKnown={} storedKnown={} zstdRows={} tarRows={} expected={expected} originBasis=tar-stream-exact",rows-t.pending_bytes,t.pending_bytes,t.input_unknown,t.output_unknown,t.actual,t.output,t.zstd,t.tar))?;
+    log(summary_level, &format!("BACKUP_PAYLOAD_STATS_SUMMARY state={state} rows={rows} known={} pending={} originPending={} storedPending={} originalKnown={} storedKnown={} zstdRows={} tarRows={} expected={expected} originBasis=tar-stream-exact",rows-t.pending_bytes,t.pending_bytes,t.input_unknown,t.output_unknown,t.actual,t.output,t.zstd,t.tar))?;
     if rows == 0 && !partial {
         return ui("2", "本輪沒有實際重新封裝項目，未計算壓縮率");
     }
@@ -378,7 +441,7 @@ pub(super) fn run(j: &Session, args: &[String]) -> Result {
             args,
             &descriptor_lines(SessionInput::Selection)?,
             &descriptor_lines(SessionInput::Extra)?,
-            crate::native_ui::env("Backup_Mode") == "true",
+            crate::session_config::options().opt_backup_mode() == "true",
         )
         .map(drop),
         "finish" => final_report(j, args),
@@ -414,6 +477,33 @@ pub(super) fn manifest(j: &Session, args: &[String]) -> Result {
     let [root, base, stream, compression, strict] = args else {
         return Err(invalid());
     };
+    manifest_request(
+        j,
+        ManifestInput {
+            root,
+            base,
+            stream,
+            compression,
+            strict,
+        },
+    )
+}
+#[derive(Clone, Copy)]
+pub(super) struct ManifestInput<'a> {
+    pub(super) root: &'a str,
+    pub(super) base: &'a str,
+    pub(super) stream: &'a str,
+    pub(super) compression: &'a str,
+    pub(super) strict: &'a str,
+}
+pub(super) fn manifest_request(j: &Session, request: ManifestInput<'_>) -> Result {
+    let ManifestInput {
+        root,
+        base,
+        stream,
+        compression,
+        strict,
+    } = request;
     let path = j.tmp.join(".backup_manifest");
     if !present(&path) {
         return Ok(());
@@ -429,7 +519,7 @@ pub(super) fn manifest(j: &Session, args: &[String]) -> Result {
     }
     let remote = stream == "1";
     let mode = if remote { "remote" } else { "local" };
-    let ext = if matches!(compression.as_str(), "Zstd" | "ZSTD" | "zstd") {
+    let ext = if matches!(compression, "Zstd" | "ZSTD" | "zstd") {
         ".tar.zst"
     } else {
         ".tar"
@@ -445,11 +535,11 @@ pub(super) fn manifest(j: &Session, args: &[String]) -> Result {
             match transfer::verify_sizes(j, base) {
                 Ok(true) => (),
                 Ok(false) => {
-                    log("VERIFY_MANIFEST_REMOTE_SIZE_UNAVAILABLE action=presence-fallback")?
+                    log(log::Level::Warn, "VERIFY_MANIFEST_REMOTE_SIZE_UNAVAILABLE action=presence-fallback")?
                 }
                 _ => {
                     hard = true;
-                    log("VERIFY_MANIFEST_REMOTE_SIZE_HARD_FAIL action=continue-presence-check")?
+                    log(log::Level::Error, "VERIFY_MANIFEST_REMOTE_SIZE_HARD_FAIL action=continue-presence-check")?
                 }
             }
         }
@@ -459,10 +549,7 @@ pub(super) fn manifest(j: &Session, args: &[String]) -> Result {
             return fail("遠端串流已中斷，跳過最終遠端檔案計數核驗");
         }
         let cache = j.tmp.join(".remote_files");
-        if !matches!(
-            strict.as_str(),
-            "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"
-        ) && cache.is_file()
+        if !matches!(strict, "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON") && cache.is_file()
         {
             ui("3", "核驗遠端檔案 (快速: 本輪上傳成功記錄)...")?;
             files = workflow::lines(text(&cache)?)?
@@ -648,6 +735,57 @@ pub(super) fn estimate(
     let [mode, root, base, single, recovery, user, media, selected, ready, count] = args else {
         return Err(invalid());
     };
+    estimate_request(
+        j,
+        EstimateInput {
+            mode,
+            root,
+            base,
+            single,
+            recovery,
+            user,
+            media,
+            selected,
+            ready,
+            count,
+        },
+        selection,
+        plan,
+        &mut Vec::new(),
+    )
+}
+#[derive(Clone, Copy)]
+pub(super) struct EstimateInput<'a> {
+    pub(super) mode: &'a str,
+    pub(super) root: &'a str,
+    pub(super) base: &'a str,
+    pub(super) single: &'a str,
+    pub(super) recovery: &'a str,
+    pub(super) user: &'a str,
+    pub(super) media: &'a str,
+    pub(super) selected: &'a str,
+    pub(super) ready: &'a str,
+    pub(super) count: &'a str,
+}
+pub(super) fn estimate_request(
+    j: &Session,
+    request: EstimateInput<'_>,
+    selection: &str,
+    plan: &mut Vec<u128>,
+    compressed: &mut Vec<Option<u64>>,
+) -> Result {
+    let EstimateInput {
+        mode,
+        root,
+        base,
+        single,
+        recovery,
+        user,
+        media,
+        selected,
+        ready,
+        count,
+    } = request;
     let remote = mode == "remote";
     let mut files = "-".to_owned();
     let mut map = "-".to_owned();
@@ -655,7 +793,7 @@ pub(super) fn estimate(
     let mut skip = "0";
     if remote {
         if j.tmp.join(".remote_filelist_ok").is_file()
-            && j.inventory_context("context", base).is_ok()
+            && j.inventory_matches(base).is_ok()
         {
             files = text(&j.tmp.join(".remote_files"))?.into()
         }
@@ -673,9 +811,9 @@ pub(super) fn estimate(
             if ready != "1" || !present(Path::new(selected)) {
                 return fail("無法確認已選媒體清單，請刷新後重試");
             }
-            listfile = selected.clone()
+            listfile = selected.to_owned()
         } else if !selected.is_empty() {
-            listfile = selected.clone()
+            listfile = selected.to_owned()
         } else if Path::new(root).join("mediaList.json").is_file() {
             let dest = j.root.join("media");
             let lines = crate::speedscan::applist_web::backup_media_lines(
@@ -691,18 +829,7 @@ pub(super) fn estimate(
         }
     }
     let input = [
-        root.as_str(),
-        "-",
-        mode,
-        &files,
-        &map,
-        base,
-        single,
-        &installed,
-        skip,
-        "/data",
-        &listfile,
-        user,
+        root, "-", mode, &files, &map, base, single, &installed, skip, "/data", &listfile, user,
         "-",
     ]
     .map(str::to_owned);
@@ -718,7 +845,7 @@ pub(super) fn estimate(
                 for key in keys {
                     let (rel, scope) = key.split_once('\t').unwrap_or((&key, "@apk"));
                     ui_raw(
-                        "3",
+                        (log::Level::Warn, "3"),
                         &format!("{text0}{rel}", text0 = tr("清冊缺少展開大小，正在核對：")),
                     )?;
                     let Ok(bytes) =
@@ -734,12 +861,12 @@ pub(super) fn estimate(
             Space::Missing(_) => return Err(invalid()),
             Space::Blocked(need, free) => {
                 let deficit = need.saturating_sub(free);
-                let _=crate::speedscan::session_log(&format!("RESTORE_SPACE_BLOCKED requiredBytes={need} availableBytes={free} shortfallBytes={deficit}"));
+                let _=crate::speedscan::session_log(log::Level::Error, &format!("RESTORE_SPACE_BLOCKED requiredBytes={need} availableBytes={free} shortfallBytes={deficit}"));
                 let msg=format!("恢復空間不足，已停止。所選資料預估需要 {}，目標分割區可用 {}，還差 {}。請減少勾選項目或釋放空間後再試。",human(need),human(free),human(deficit));
                 ui("0", &msg)?;
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::StorageFull,
-                    tr(&msg).to_string(),
+                    tr(&msg),
                 ));
             }
             Space::Ready {
@@ -748,6 +875,8 @@ pub(super) fn estimate(
                 bytes,
                 unknown,
                 remaining,
+                stored,
+                input_sizes,
             } => {
                 if remaining.len()
                     != count
@@ -757,6 +886,10 @@ pub(super) fn estimate(
                     return fail("恢復清單已改變，已停止");
                 }
                 *plan = remaining;
+                *compressed = stored;
+                if !input_sizes.is_empty() {
+                    *j.restore_docs.eta_inputs.borrow_mut() = input_sizes;
+                }
                 let (label, basis) = if remote {
                     ("預計下載量", "遠端備份檔大小")
                 } else {
@@ -796,7 +929,7 @@ fn check(root: &str, zstd: &str, tar: &str) -> Result {
                 tr("壓縮檔完整性檢查")
             ));
             if done == 0 || done == total {
-                let _ = log(&format!(
+                let _ = log(log::Level::Info, &format!(
                     "CHECK_ARCHIVE_PROGRESS completed={done} total={total}"
                 ));
             }
@@ -810,7 +943,7 @@ fn check(root: &str, zstd: &str, tar: &str) -> Result {
                 previous = folder.to_owned();
                 ui_raw(
                     "",
-                    &format!("{}{}", tr("校驗:"), folder.replace('\x1c', "_")),
+                    &format!("{} {}", tr("校驗:").trim_end(), folder.replace('\x1c', "_")),
                 )?;
             }
             if status != "OK" {
@@ -831,7 +964,7 @@ fn check(root: &str, zstd: &str, tar: &str) -> Result {
     let Ok((folders, checked, failed)) = outcome else {
         return fail("封存掃描未回傳完整結果");
     };
-    log(&format!("CHECK_ARCHIVE_BATCH_DONE backend=speedscan-check-archive-batch folders={folders} checked={checked} failed={failed}"))?;
+    log(crate::sblog::outcome(failed == 0), &format!("CHECK_ARCHIVE_BATCH_DONE backend=speedscan-check-archive-batch folders={folders} checked={checked} failed={failed}"))?;
     if failed > 0 {
         ui(
             "0",
@@ -869,11 +1002,14 @@ pub(super) fn partition(
     };
     let binary = speedbackup_native_rs::display_size::binary;
     let mut line = format!(
-        " {label}{}{}{}",
-        tr("大小:"),
-        binary(shown as f64),
-        tr(note)
+        " {label} {} {}",
+        tr("大小:").trim_end(),
+        binary(shown as f64)
     );
+    if !note.is_empty() {
+        line.push(' ');
+        line.push_str(&tr(note));
+    }
     let mut reason = "";
     let mut usage = None;
     if !stream {
@@ -881,7 +1017,7 @@ pub(super) fn partition(
             return Err(error("storage query failed"));
         };
         let free = binary(avail as f64);
-        line.push_str(&format!(" {}{free}", tr("剩餘大小:")));
+        line.push_str(&format!(" {} {free}", tr("剩餘大小:").trim_end()));
         if bytes > u128::from(avail) {
             reason = "insufficient_space"
         }
@@ -889,7 +1025,7 @@ pub(super) fn partition(
     }
     let _ = crate::native_ui::plain(&line);
     if !reason.is_empty() {
-        ui_raw("0", &format!("{label}{}", tr("備份大小將超出rom可用大小")))?;
+        ui_raw("0", &format!("{label} {}", tr("備份大小將超出rom可用大小")))?;
         return Err(error("insufficient_space"));
     }
     Ok(usage)

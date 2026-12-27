@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -23,24 +24,12 @@ import kotlinx.coroutines.delay
     val models=remember{mutableStateMapOf<String,T>()}
     val history=remember{mutableListOf<String>()}
     var returning by remember{mutableStateOf(false)}
-    remember(route,value,backRoute,restoredParent){
+    remember(route,value,backRoute,restoredParent,previewBack){
         models[route]=value
-        if(root&&history.firstOrNull()!=route)history.clear()
-        if(history.lastOrNull()!=route){
-            val index=history.indexOf(route)
-            returning=index>=0
-            if(index>=0)while(history.size>index+1)history.removeAt(history.lastIndex)
-            else {if(history.size>=32)history.removeAt(1);history.add(route)}
-        }
-        val parent=history.indexOf(backRoute)
-        if(parent>=0&&parent<history.lastIndex-1){
-            while(history.size>parent+1)history.removeAt(history.lastIndex)
-            history.add(route)
-        }
-        if(restoredParent!=null&&previewBack&&backRoute.isNotEmpty()&&backRoute!=route&&backRoute !in history){
-            models[backRoute]=restoredParent
-            history.add(history.lastIndex.coerceAtLeast(0),backRoute)
-        }
+        val parent=backRoute.takeIf { it.isNotEmpty() && it!=route }
+        val restore=restoredParent!=null && previewBack && parent!=null && parent !in history
+        if(restore)models[backRoute]=checkNotNull(restoredParent)
+        history.acceptNativeRoute(route,root,parent,restore)?.let { returning=it }
         if(models.size>64){
             val live=history.toSet()
             models.keys.toList().filter{it !in live}.take(models.size-64).forEach{models.remove(it)}
@@ -51,6 +40,7 @@ import kotlinx.coroutines.delay
     val motion=MaterialTheme.motionScheme
     val spatial:FiniteAnimationSpec<Float> = if(reducedMotion)snap() else motion.defaultSpatialSpec()
     val effects:FiniteAnimationSpec<Float> = if(reducedMotion)snap() else motion.defaultEffectsSpec()
+    val slide:FiniteAnimationSpec<IntOffset> = if(reducedMotion)snap() else motion.defaultEffectsSpec()
     val back by rememberUpdatedState(onBack)
     val currentRoute by rememberUpdatedState(route)
     val currentBackRoute by rememberUpdatedState(backRoute)
@@ -82,6 +72,7 @@ import kotlinx.coroutines.delay
     NativePredictiveBackHandler(enabled=boundaryBack||pendingOrigin!=null) { events ->
         if(pendingOrigin!=null){events.collect{};return@NativePredictiveBackHandler}
         val origin=currentRoute
+        rightEdge=false
         settle?.cancel()
         if(previewOrigin!=origin)progress.snapTo(0f)
         committedOrigin=null
@@ -117,12 +108,15 @@ import kotlinx.coroutines.delay
             Box(Modifier.fillMaxSize()){content(preview)}
         }
         transition.AnimatedContent(transitionSpec={
-            if(committedOrigin==initialState&&previewRoute==targetState){
-                // Continue from the released transform; do not reset to full size then scale again.
-                fadeIn(effects) togetherWith fadeOut(effects)
+            if(returning || (committedOrigin==initialState&&previewRoute==targetState)){
+                // An opaque sheet keeps both pages' text from blending during a pop.
+                // Keep the predictive transform until the outgoing page leaves composition.
+                val direction=if(committedOrigin==initialState && rightEdge)-1 else 1
+                (EnterTransition.None togetherWith slideOutHorizontally(slide) { direction*it })
+                    .apply { targetContentZIndex=-1f }
             }else{
-                (fadeIn(effects)+scaleIn(spatial,initialScale=if(returning)1.1f else .9f)) togetherWith
-                    (fadeOut(effects)+scaleOut(spatial,targetScale=if(returning).9f else 1.1f))
+                (fadeIn(effects)+scaleIn(spatial,initialScale=.9f)) togetherWith
+                    (fadeOut(effects)+scaleOut(spatial,targetScale=1.1f))
             }
         },modifier=Modifier.fillMaxSize(),contentKey={it}) { key ->
             models[key]?.let { model -> CompositionLocalProvider(LocalNativeNavigationActive provides (key==route&&(pendingOrigin==null||pendingOrigin!=route))){

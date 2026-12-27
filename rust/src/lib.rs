@@ -19,10 +19,6 @@ macro_rules! println {
     () => { checked_output!(writeln, "") };
     ($($arg:tt)*) => { checked_output!(writeln, $($arg)*) };
 }
-#[allow(unused_macros)]
-macro_rules! print {
-    ($($arg:tt)*) => { checked_output!(write, $($arg)*) };
-}
 macro_rules! eprintln {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
@@ -388,9 +384,6 @@ pub fn pidfd_open(pid: i32) -> io::Result<c_int> {
     }
 }
 
-pub fn wait_pid_exit_pidfd(pid: i32, timeout_ms: i64, tag: &str) -> Option<i32> {
-    wait_pinned_pidfd(pid, timeout_ms, tag, wait_pid_identity(pid).ok()?)
-}
 fn wait_pinned_pidfd(pid: i32, timeout_ms: i64, tag: &str, expected: u64) -> Option<i32> {
     let safe_tag = if tag.is_empty() { "pid_exit" } else { tag };
     let fd = match pidfd_open(pid) {
@@ -487,6 +480,9 @@ impl ExitHint {
         Some(unsafe { File::from_raw_fd(raw) })
     }
     fn open(pid: i32) -> Option<Self> {
+        Self::open_with(pid, drop)
+    }
+    fn open_with(pid: i32, on_map_error: impl FnOnce(File)) -> Option<Self> {
         use std::os::fd::AsRawFd;
         unsafe extern "C" {
             fn getpagesize() -> c_int;
@@ -506,6 +502,7 @@ impl ExitHint {
         let raw = fd.as_raw_fd();
         let map = unsafe { mmap(std::ptr::null_mut(), size, 3, 1, raw, 0) };
         if map as isize == -1 {
+            on_map_error(fd);
             return None;
         }
         Some(Self {
@@ -1232,7 +1229,7 @@ pub fn open_diagnostic_log(path: impl AsRef<Path>) -> io::Result<std::fs::File> 
         .custom_flags(O_NOFOLLOW_NATIVE | O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
+    if !meta.is_file() || meta.uid()!=0 || meta.nlink()!=1 || meta.mode() & 0o7777 != 0o600 {
         return Err(io::Error::other("invalid diagnostic log"));
     }
     Ok(file)
@@ -1243,41 +1240,6 @@ pub fn rel_path(root: &Path, path: &Path) -> String {
         .to_string_lossy()
         .trim_start_matches('/')
         .to_string()
-}
-pub fn has_prefix_path(path: &Path, prefix: &str) -> bool {
-    if prefix.is_empty() || prefix == "-" {
-        return false;
-    }
-    let b = path.as_os_str().as_bytes();
-    let p = prefix.as_bytes();
-    b.starts_with(p) && (b.len() == p.len() || b.get(p.len()) == Some(&b'/'))
-}
-pub fn fnv1a64_file(path: &Path) -> io::Result<u64> {
-    let mut f = File::open(path)?;
-    let mut h: u64 = 1469598103934665603;
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        for b in &buf[..n] {
-            h ^= *b as u64;
-            h = h.wrapping_mul(1099511628211);
-        }
-    }
-    Ok(h)
-}
-
-pub fn list_pids() -> io::Result<Vec<i32>> {
-    let mut v = Vec::new();
-    for entry in fs::read_dir("/proc")? {
-        let e = entry?;
-        if let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() {
-            v.push(pid);
-        }
-    }
-    Ok(v)
 }
 pub fn is_valid_pkg_name(pkg: &str) -> bool {
     // Faithful port of is_valid_pkg_name()/is_pkg_char(): 3-128 chars,

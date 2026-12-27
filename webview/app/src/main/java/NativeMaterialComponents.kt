@@ -2,7 +2,17 @@
 package io.github.yawasau.speedbackup.webview
 
 import androidx.compose.animation.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.window.DialogWindowProvider
+import top.yukonga.miuix.kmp.squircle.squircleSurface
+import top.yukonga.miuix.kmp.utils.getRoundedCorner
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -18,6 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.runtime.*
@@ -70,8 +81,8 @@ internal val LocalMaterialSegment = staticCompositionLocalOf { 0 to 1 }
         leadingContent=nativeSettingIconSlot(enabled),
         supportingContent=if(summary.isBlank())null else {{Text(summary,style=materialScaled(MaterialTheme.typography.bodyMedium))}},
         trailingContent={
-            if(dropdown)Box(Modifier.fillMaxWidth(.3f)){
-                Text(value,modifier=Modifier.fillMaxWidth(),textAlign=TextAlign.End,
+            if(dropdown)Box(Modifier.widthIn(max=132.dp)){
+                Text(value,textAlign=TextAlign.End,maxLines=2,overflow=TextOverflow.Ellipsis,
                 color=if(enabled)colors.primary else colors.onSurfaceVariant,
                 style=materialScaled(LocalTextStyle.current))
                 // A native, zero-size end anchor follows the value through layout/scroll changes.
@@ -161,6 +172,96 @@ internal val LocalNativeToolbarAction = staticCompositionLocalOf { false }
     }
 }
 
+// Start on the first laid-out frame, so creating the window and measuring the
+// menu cannot consume the slide. Both the scrim and the panel use this clock.
+@Composable internal fun NativeMenuSheet(show:Boolean,text:Color,dismissible:Boolean,onDismiss:()->Unit,onFinished:()->Unit,content:@Composable ()->Unit) {
+    val material=LocalNativeMaterial.current
+    val reduced=LocalNativeReducedMotion.current
+    val slide=remember { Animatable(0f) }
+    var placed by remember { mutableStateOf(false) }
+    val finish by rememberUpdatedState(onFinished)
+    val dismiss by rememberUpdatedState(onDismiss)
+    val enabled by rememberUpdatedState(show&&dismissible)
+    val request=remember { { if(enabled)dismiss() } }
+    var dragging by remember { mutableStateOf(false) }
+    var progress by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(show){
+        if(show){dragging=false;progress=0f}
+    }
+    val enter:FiniteAnimationSpec<Float> = if(material)MaterialTheme.motionScheme.defaultSpatialSpec()
+        else spring(dampingRatio=.82f,stiffness=440f,visibilityThreshold=.001f)
+    LaunchedEffect(show,placed,reduced){
+        if(!show){
+            // A completed predictive gesture may already have moved the entire
+            // Miuix sheet offscreen. Do not leave an invisible modal window.
+            // MD3E keeps its scale and offsets a fraction of its shorter exit.
+            val remaining=slide.value*(1f-progress*(if(material).55f else 1f))
+            val duration=(200*remaining.coerceIn(0f,1f)).toInt()
+            slide.animateTo(0f,if(reduced||duration==0)snap() else tween(duration,easing=FastOutLinearInEasing))
+            finish()
+        }else if(placed){
+            slide.animateTo(1f,if(reduced)snap() else enter)
+        }
+    }
+    androidx.compose.ui.window.Dialog(onDismissRequest=request,
+        properties=androidx.compose.ui.window.DialogProperties(dismissOnBackPress=true,
+            dismissOnClickOutside=dismissible,usePlatformDefaultWidth=false,decorFitsSystemWindows=false)){
+        val view=LocalView.current
+        val window=(view.parent as? DialogWindowProvider)?.window
+        DisposableEffect(window){
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            onDispose{}
+        }
+        val back by animateFloatAsState(if(reduced)0f else progress,
+            // Progress can stop arriving before the system commits Back. Keep
+            // following the last sample through the handoff, including its velocity.
+            if(reduced)snap() else spring(dampingRatio=1f,stiffness=if(dragging)1050f else 650f,visibilityThreshold=.0001f),
+            label="SheetBack")
+        if(android.os.Build.VERSION.SDK_INT>=34)DisposableEffect(view,show){
+            val remove=if(show)MaterialWindowBackApi34.install(view,{enabled},
+                {dragging=true;progress=it},{dragging=false;progress=0f},request) else ({})
+            onDispose{remove()}
+        }
+        val dim=if(material)Color.Black.copy(alpha=window?.attributes?.dimAmount?:.6f) else top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.windowDimming
+        val bar=if(material)MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha=.35f) else text.copy(alpha=.2f)
+        val surface=if(material)Modifier.clip(androidx.compose.foundation.shape.RoundedCornerShape(28.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            else Modifier.squircleSurface(color=top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.background,
+                cornerRadius=(getRoundedCorner()-12.dp).coerceIn(32.dp,48.dp))
+        val insets=WindowInsets.safeDrawing
+        // Swallow the entire stream before a retiring button can start a ripple.
+        val shield=if(show)Modifier else Modifier.clearAndSetSemantics{}.pointerInput(Unit){
+            awaitPointerEventScope {
+                while(true)awaitPointerEvent(PointerEventPass.Initial).changes.forEach{it.consume()}
+            }
+        }
+        Box(Modifier.fillMaxSize().then(shield).drawBehind {
+            drawRect(dim,alpha=slide.value.coerceIn(0f,1f)*(if(material)1f-.25f*back else 1f-back))
+        }.clickable(interactionSource=remember{MutableInteractionSource()},indication=null,enabled=enabled,onClick=request)
+            .windowInsetsPadding(insets).padding(12.dp),contentAlignment=Alignment.BottomCenter){
+            Column(Modifier.widthIn(max=if(material)560.dp else 420.dp).fillMaxWidth()
+                .onGloballyPositioned{placed=true}
+                .graphicsLayer{
+                    val visible=slide.value
+                    val height=size.height+12.dp.toPx()+insets.getBottom(this)
+                    if(material){
+                        translationY=(1f-visible*(1f-.55f*back))*height*.5f
+                        alpha=visible.coerceIn(0f,1f)
+                        scaleX=1f-.1f*back
+                        scaleY=scaleX
+                    }else translationY=(1f-visible*(1f-back))*height
+                }.then(surface).clickable(interactionSource=remember{MutableInteractionSource()},indication=null){}){
+                CompositionLocalProvider(LocalNativeBackdrop provides null,LocalNativeSurfaceBacked provides false){
+                    Box(Modifier.fillMaxWidth().padding(top=10.dp),contentAlignment=Alignment.Center){
+                        Box(Modifier.size(width=36.dp,height=4.dp).background(bar,androidx.compose.foundation.shape.RoundedCornerShape(999.dp)))
+                    }
+                    content()
+                }
+            }
+        }
+    }
+}
+
 @Composable internal fun MaterialComponentDialog(show:Boolean,onDismiss:()->Unit,onDismissFinished:()->Unit,dismissible:Boolean,content:@Composable ()->Unit) {
     var backCommitted by remember{mutableStateOf(false)}
     LaunchedEffect(show){if(show)backCommitted=false}
@@ -172,11 +273,12 @@ internal val LocalNativeToolbarAction = staticCompositionLocalOf { false }
     LaunchedEffect(visible.currentState,visible.isIdle,show){
         if(wasVisible&&!show&&visible.isIdle&&!visible.currentState){wasVisible=false;finished()}
     }
-    if(visible.currentState||visible.targetState) {
+    if(visible.currentState||visible.targetState||!visible.isIdle) {
         val motion=MaterialTheme.motionScheme
         val spatial:FiniteAnimationSpec<Float> = if(LocalNativeReducedMotion.current)snap() else motion.defaultSpatialSpec()
         val effects:FiniteAnimationSpec<Float> = if(LocalNativeReducedMotion.current)snap() else motion.defaultEffectsSpec()
-        BasicAlertDialog(onDismissRequest={if(dismissible)onDismiss()},properties=androidx.compose.ui.window.DialogProperties(dismissOnBackPress=dismissible,dismissOnClickOutside=dismissible)) {
+        val props=androidx.compose.ui.window.DialogProperties(dismissOnBackPress=dismissible,dismissOnClickOutside=dismissible,usePlatformDefaultWidth=true)
+        BasicAlertDialog(onDismissRequest={if(dismissible)onDismiss()},properties=props) {
             AnimatedVisibility(visibleState=visible,
                 enter=fadeIn(effects)+scaleIn(spatial,initialScale=.9f),
                 exit=if(backCommitted)fadeOut(effects) else fadeOut(effects)+scaleOut(spatial,targetScale=.9f)) {

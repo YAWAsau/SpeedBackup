@@ -20,9 +20,7 @@ pub(super) fn save(path: &Path, body: &str) -> io::Result<()> {
     });
     let auto = preference
         && if protocol == "smb" {
-            identity
-                .strip_prefix("smb:")
-                .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            super::lan_discovery::smb_identity(identity).is_some()
         } else {
             super::lan_discovery::valid_webdav_identity(identity, text("url"))
         };

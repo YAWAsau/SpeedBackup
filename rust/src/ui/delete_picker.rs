@@ -34,7 +34,7 @@ fn edit_snapshot(args: &[String]) -> io::Result<i32> {
     let [list, source, cache, hash, view, key, user] = args else {
         return Err(err("invalid editor request"));
     };
-    let tmp = PathBuf::from(std::env::var_os("TMPDIR").ok_or_else(|| err("missing TMPDIR"))?);
+    let tmp = PathBuf::from(crate::session_config::inputs().os_tmpdir().ok_or_else(|| err("missing TMPDIR"))?);
     if !tmp.is_absolute() || !tmp.symlink_metadata()?.is_dir() {
         return Err(err("invalid TMPDIR"));
     }
@@ -54,12 +54,7 @@ fn edit_snapshot(args: &[String]) -> io::Result<i32> {
         }
         Ok(())
     };
-    selection_flow::from_tsv(&[
-        "--from-tsv".into(),
-        list.clone(),
-        draft.clone(),
-        "remote-delete".into(),
-    ])?;
+    selection_flow::remote_delete_rows(Path::new(&list), Path::new(&draft))?;
     unchanged()?;
     let icons = raw
         .lines()
@@ -75,18 +70,13 @@ fn edit_snapshot(args: &[String]) -> io::Result<i32> {
         {
             return Ok(5);
         }
-    } else if build_icon_map(&[
-        "--icon-map".into(),
-        draft.clone(),
-        source.clone(),
-        "remote-delete".into(),
-    ])
+    } else if write_icon_map(Path::new(&draft), Path::new(&source), true)
     .is_ok()
         && !key.is_empty()
     {
         let _ = remote_ops::view_store(Path::new(view), key, Path::new(list), &path);
     }
-    let rc = selection(&[draft, "--open".into(), user.clone(), "remote-delete".into()]);
+    let rc = open_picker(&draft, "--open", user, "remote-delete").unwrap_or_else(|code| code);
     let out = match rc {
         0 => selected(&raw, &read(&path)?.0)?,
         21 | 130 => String::new(),

@@ -678,9 +678,11 @@ fn safe_reason(reason: &str) -> &str {
         | "server_error"
         | "rate_limited"
         | "discovery_failed"
+        | "smb_identity_changed"
         | "address_changed"
         | "trust_required"
         | "account_unverified"
+        | "cancelled"
         | "invalid_address"
         | "invalid_config"
         | "local_error"
@@ -691,7 +693,11 @@ fn safe_reason(reason: &str) -> &str {
     }
 }
 fn probe_reason(reason: &str, lan: bool) -> &str {
-    if !lan && matches!(reason, "connection_failed" | "timeout" | "discovery_failed") {
+    if reason == "storage_full" {
+        "server_error"
+    } else if reason == "guest_rejected" {
+        "auth_failed"
+    } else if !lan && matches!(reason, "connection_failed" | "timeout" | "discovery_failed" | "smb_identity_changed") {
         "no_lan"
     } else {
         safe_reason(reason)
@@ -922,34 +928,159 @@ pub(super) fn ready(conf: &Path, dir: &Path) -> bool {
 // A scheduled job can reach the transfer gate before its new monitor has
 // published the first probe. Only the normal live gate may grant access.
 pub(crate) fn scheduled_ready(conf: &Path, dir: &Path) -> io::Result<bool> {
-    private(dir)?;
-    let key = target_key(conf);
-    if key.is_empty() {
-        return Ok(false);
+    Ok(scheduled_probe(conf, dir, 5).is_ok())
+}
+
+fn scheduled_event(state: &Value) -> Result<bool, String> {
+    match state["status"].as_str() {
+        Some("ready") => Ok(true),
+        Some("checking") => Ok(false),
+        Some("offline") => match state["reason"].as_str() {
+            Some("config_changed" | "no_lan" | "monitor_stopped") => Ok(false),
+            reason => Err(safe_reason(reason.unwrap_or("connection_failed")).into()),
+        },
+        _ => Err("connection_failed".into()),
     }
-    let socket = UnixStream::connect(dir.join("events"))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+}
+
+#[test]
+fn scheduled_events_preserve_failures_and_wait_for_rotation() {
+    for reason in ["config_changed", "no_lan", "monitor_stopped"] {
+        assert_eq!(scheduled_event(&json!({"status":"offline","reason":reason})), Ok(false));
+    }
+    for reason in ["auth_failed", "timeout", "path_missing", "smb_identity_changed"] {
+        assert_eq!(scheduled_event(&json!({"status":"offline","reason":reason})), Err(reason.into()));
+    }
+    assert_eq!(scheduled_event(&json!({"status":"checking"})), Ok(false));
+    assert_eq!(scheduled_event(&json!({"status":"ready"})), Ok(true));
+    assert!(scheduled_event(&json!({})).is_err());
+}
+
+// bind() creates the socket entry before listen(). The latter does not
+// generate another directory event. Only a refused connection needs a timer.
+fn scheduled_events_socket(
+    dir: &Path,
+    deadline: std::time::Instant,
+    mut connect: impl FnMut() -> io::Result<UnixStream>,
+) -> Result<UnixStream, String> {
+    use io::ErrorKind::{ConnectionRefused, Interrupted, NotFound};
+    match connect() {
+        Ok(socket) => return Ok(socket),
+        Err(e) if matches!(e.kind(), NotFound | ConnectionRefused | Interrupted) => {}
+        Err(_) => return Err("connection_failed".into()),
+    }
+    let changes = ino(&[dir]).map_err(|_| "connection_failed")?;
+    let mut buf = [0u8; 4096];
+    let mut retry_ms = 2;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { return Err("timeout".into()); }
+        let refused = match connect() {
+            Ok(socket) => return Ok(socket),
+            Err(e) if e.kind() == Interrupted => continue,
+            Err(e) if e.kind() == ConnectionRefused => true,
+            Err(e) if e.kind() == NotFound => false,
+            Err(_) => return Err("connection_failed".into()),
+        };
+        let mut fd = PollFd { fd: changes.as_raw_fd(), events: POLLIN, revents: 0 };
+        let mut ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        if refused {
+            ms = ms.min(retry_ms);
+            retry_ms = (retry_ms * 2).min(1000);
+        } else {
+            retry_ms = 2;
+        }
+        let rc = unsafe { poll(&mut fd, 1, ms) };
+        if rc == 0 { continue; }
+        if rc < 0 && io::Error::last_os_error().kind() == Interrupted { continue; }
+        if rc < 0 || fd.revents & POLLIN == 0 ||
+            unsafe { read(fd.fd, buf.as_mut_ptr() as _, buf.len()) } <= 0 {
+            return Err("connection_failed".into());
+        }
+    }
+}
+
+#[test]
+fn scheduled_events_retry_refused_without_directory_change() {
+    use std::time::{Duration, Instant};
+    let dir = std::env::temp_dir().join(format!("sb-events-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut calls = 0;
+    let socket = scheduled_events_socket(&dir, Instant::now()+Duration::from_secs(2), || {
+        calls += 1;
+        if calls <= 2 { return Err(io::ErrorKind::ConnectionRefused.into()); }
+        UnixStream::pair().map(|pair| pair.0)
+    }).unwrap();
+    assert_eq!(calls, 3);
+    drop(socket);
+    assert_eq!(scheduled_events_socket(&dir, Instant::now()+Duration::from_millis(20),
+        || Err(io::ErrorKind::ConnectionRefused.into())).unwrap_err(), "timeout");
+    assert_eq!(scheduled_events_socket(&dir, Instant::now()+Duration::from_secs(1),
+        || Err(io::ErrorKind::PermissionDenied.into())).unwrap_err(), "connection_failed");
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn monitor_bind_before_listen_root() {
+    use std::time::{Duration, Instant};
+    // Android shell domains can forbid pathname socket creation.
+    if unsafe { libc::getuid() } != 0 { return; }
+    let dir = std::env::temp_dir().join(format!("sb-listen-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("events");
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as _;
+    let bytes = path.as_os_str().as_encoded_bytes();
+    assert!(bytes.len() < addr.sun_path.len());
+    for (dst, src) in addr.sun_path.iter_mut().zip(bytes) { *dst = *src as _; }
+    let listener = fd(unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) }).unwrap();
+    assert_eq!(unsafe { libc::bind(listener.as_raw_fd(), std::ptr::addr_of!(addr).cast(),
+        std::mem::size_of_val(&addr) as _) }, 0);
+    let mut calls = 0;
+    let result = scheduled_events_socket(&dir, Instant::now()+Duration::from_secs(2), || {
+        calls += 1;
+        if calls == 3 { assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0); }
+        UnixStream::connect(&path)
+    });
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+    assert!(result.is_ok());
+    assert_eq!(calls, 3);
+}
+
+// One verifier per controller. A notification wakes this gate but never grants access.
+pub(crate) fn scheduled_probe(conf: &Path, dir: &Path, seconds: u64) -> Result<(), String> {
+    let failed = |_| "connection_failed".to_owned();
+    private(dir).map_err(failed)?;
+    let (pin, _) = transfer_target(conf).map_err(|_| "invalid_config")?;
+    let live = || {
+        if !ready(conf, dir) { return Ok(false); }
+        let (key, url) = transfer_target(conf).map_err(|_| "invalid_config")?;
+        if !super::applist_web::lan_discovery::matches_transfer(&pin, &key, &url) {
+            return Err("config_changed");
+        }
+        Ok(true)
+    };
+    if live()? { return Ok(()); }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    let path = dir.join("events");
+    let socket = scheduled_events_socket(dir, deadline, || UnixStream::connect(&path))?;
     let mut input = BufReader::new(socket);
     let mut line = String::new();
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            return Ok(false);
-        }
-        input.get_ref().set_read_timeout(Some(left))?;
+        if left.is_zero() { return Err("timeout".into()); }
+        input.get_ref().set_read_timeout(Some(left)).map_err(failed)?;
         line.clear();
-        if input.read_line(&mut line)? == 0 || target_key(conf) != key {
-            return Ok(false);
+        match input.read_line(&mut line) {
+            Ok(0) => return Err("connection_failed".into()),
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) =>
+                return Err("timeout".into()),
+            Err(e) => return Err(failed(e)),
+            Ok(_) => (),
         }
-        let state: Value = serde_json::from_str(&line)?;
-        if state["status"] == "ready" {
-            return Ok(ready(conf, dir) && target_key(conf) == key);
-        }
-        if state["status"] != "checking"
-            && !matches!(state["reason"].as_str(), Some("no_lan" | "monitor_stopped"))
-        {
-            return Ok(false);
-        }
+        let state: Value = serde_json::from_str(&line).map_err(|_| "connection_failed")?;
+        if scheduled_event(&state)? && live()? { return Ok(()); }
     }
 }
 
@@ -1308,7 +1439,7 @@ fn watch(conf: &Path, dir: &Path, owner: u32) -> io::Result<()> {
         "wifi_watcher",
         wifi.as_ref().map(|w| w.0.id()).unwrap_or(0),
     )?;
-    if let Ok(pid) = std::env::var("SPEEDBACKUP_CONSOLE_OWNER")
+    if let Ok(pid) = crate::session_config::inputs().text_speedbackup_console_owner()
         .unwrap_or_default()
         .parse::<u32>()
     {
@@ -1362,7 +1493,7 @@ fn watch(conf: &Path, dir: &Path, owner: u32) -> io::Result<()> {
             None
         };
         if let (Some(message), Some(path)) =
-            (notice, std::env::var_os("SPEEDBACKUP_WEB_PROGRESS_FIFO"))
+            (notice, crate::session_config::inputs().os_speedbackup_web_progress_fifo())
         {
             if let Ok(mut fifo) = fs::OpenOptions::new()
                 .write(true)
@@ -1781,7 +1912,7 @@ fn watch(conf: &Path, dir: &Path, owner: u32) -> io::Result<()> {
 fn retry_peer(reason: &str) -> bool {
     matches!(
         reason,
-        "connection_failed" | "timeout" | "discovery_failed" | "server_error"
+        "connection_failed" | "timeout" | "discovery_failed" | "smb_identity_changed" | "server_error"
     )
 }
 
@@ -1932,6 +2063,7 @@ fn silent_peer_loss_and_recovery() -> io::Result<()> {
         for (status, reason, enabled) in [
             ("ready", "", true),
             ("offline", "discovery_failed", true),
+            ("offline", "smb_identity_changed", true),
             ("offline", "auth_failed", false),
             ("checking", "", false),
             ("offline", "no_lan", false),
@@ -2100,7 +2232,10 @@ pub(super) fn stream_with(
 // Pin the selected backup location and credentials across a transfer. Only a
 // tracked server may change authority, and only within its saved protocol/path.
 pub(super) fn transfer_target(conf: &Path) -> io::Result<(String, String)> {
-    let fields = super::web_settings::parse_runtime(&super::runtime_conf::read(conf)?)?;
+    transfer_from_text(&super::runtime_conf::read(conf)?)
+}
+pub(crate) fn transfer_from_text(text: &str) -> io::Result<(String, String)> {
+    let fields = super::web_settings::parse_runtime(text)?;
     let mut map: BTreeMap<_, _> = fields.into_iter().map(|f| (f.key, f.value)).collect();
     let protocol = map.get("remote_type").cloned().unwrap_or_default();
     if !matches!(protocol.as_str(), "webdav" | "smb")
@@ -2152,7 +2287,7 @@ pub(super) fn transfer_target(conf: &Path) -> io::Result<(String, String)> {
 
 pub(crate) fn ready_target(conf: &Path, dir: &Path, pinned: &str) -> io::Result<Option<String>> {
     let (key, url) = transfer_target(conf)?;
-    if key != pinned {
+    if !super::applist_web::lan_discovery::matches_transfer(pinned, &key, &url) {
         return Err(error("destination changed"));
     }
     Ok((snapshot(conf, dir)["status"] == "ready").then_some(url))
@@ -2183,7 +2318,7 @@ pub(crate) fn await_transfer(conf: &Path, dir: &Path, pinned: &str) -> io::Resul
     while let Some(line) = lines.next().transpose()? {
         let state: Value = serde_json::from_str(&line)?;
         let (key, url) = transfer_target(conf)?;
-        if key != pinned {
+        if !super::applist_web::lan_discovery::matches_transfer(pinned, &key, &url) {
             return Err(error("backup destination changed"));
         }
         let generation = state["generation"]
@@ -2219,7 +2354,7 @@ pub(crate) fn await_transfer(conf: &Path, dir: &Path, pinned: &str) -> io::Resul
                 | "account_unavailable"
                 | "invalid_address"
                 | "discovery_unconfigured" => return Err(error("server verification rejected")),
-                "timeout" | "connection_failed" | "server_error" | "discovery_failed"
+                "timeout" | "connection_failed" | "server_error" | "discovery_failed" | "smb_identity_changed"
                     if last_failure != Some(generation) =>
                 {
                     last_failure = Some(generation);
@@ -2293,7 +2428,7 @@ pub fn command(args: &[String]) -> i32 {
             Some("network-events") if args.len() == 2 => {
                 use std::os::unix::process::CommandExt;
                 let closed = network_events(Path::new(&args[1]));
-                eprintln!("LAN health subscription ended: {closed:?}; using netlink");
+                log::warn!("LAN health subscription ended: {closed:?}; using netlink");
                 println!("LAN_UPDATE unknown");
                 io::stdout().flush()?;
                 Err(crate::multicall::native_command(std::env::current_exe()?)
@@ -2317,7 +2452,7 @@ pub fn command(args: &[String]) -> i32 {
     match run() {
         Ok(rc) => rc,
         Err(e) => {
-            eprintln!("REMOTE_HEALTH_ERROR {e}");
+            log::error!("REMOTE_HEALTH_ERROR {e}");
             1
         }
     }
@@ -2630,6 +2765,10 @@ mod reason_tests {
         assert_eq!(unknown["detail"], "");
         assert_eq!(super::probe_reason("account_unverified", true), "account_unverified");
         assert_eq!(super::probe_reason("auth_failed", false), "auth_failed");
+        assert_eq!(super::probe_reason("guest_rejected", true), "auth_failed");
+        assert_eq!(super::probe_reason("storage_full", true), "server_error");
+        assert_eq!(super::probe_reason("smb_identity_changed", true), "smb_identity_changed");
+        assert_eq!(super::probe_reason("smb_identity_changed", false), "no_lan");
         assert_eq!(super::probe_reason("connection_failed", false), "no_lan");
     }
     #[test]

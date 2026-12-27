@@ -228,11 +228,8 @@ fn group(
     }
     plan.flush()
 }
-pub fn run(args: &[OsString]) -> i32 {
-    let [list, root, remote, out] = args else {
-        return 2;
-    };
-    let result = File::open(list).and_then(|f| {
+pub(super) fn plan(list: &Path, root: &std::ffi::OsStr, remote: &std::ffi::OsStr, out: &Path) -> io::Result<()> {
+    File::open(list).and_then(|f| {
         let mut ledger = super::upload_ledger::Ledger::new(Path::new(out))?;
         group(
             BufReader::new(f),
@@ -250,7 +247,13 @@ pub fn run(args: &[OsString]) -> i32 {
             },
         )?;
         ledger.finish()
-    });
+    })
+}
+pub fn run(args: &[OsString]) -> i32 {
+    let [list, root, remote, out] = args else {
+        return 2;
+    };
+    let result = plan(Path::new(list), root, remote, Path::new(out));
     if let Err(e) = result {
         eprintln!("SMB group plan: {e}");
         1

@@ -12,7 +12,7 @@ pub(in super::super::super) fn facts(
     label: &str,
     extra: &[String],
 ) {
-    let dir = env("SPEED_DEBUG_RUN_DIR");
+    let dir = crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default();
     if dir.is_empty() || !Path::new(&dir).is_dir() {
         return;
     }
@@ -21,25 +21,21 @@ pub(in super::super::super) fn facts(
     } else {
         "SPEEDBACKUP_NATIVE_PACK_PLAN"
     };
-    let mut fields = vec![
-        env("TMPDIR"),
-        dir,
-        setting("SPEEDBACKUP_NATIVE_FACTS_KEEP_DETAIL", "0"),
-        setting("SPEEDBACKUP_NATIVE_FACTS_KEEP_ERROR_DETAIL", "1"),
-        kind.into(),
-        setting(name, "1"),
-        setting("SPEEDBACKUP_NATIVE_PACK_PLAN_ON_ERROR", "1"),
-        env(&format!("{name}_MAX_ROWS")),
-        env(&format!("{name}_TIMEOUT_MS")),
-        pkg.into(),
-        key.into(),
-        phase.into(),
-        base.into(),
-        root.into(),
-        label.into(),
-    ];
-    fields.extend_from_slice(extra);
-    let _ = crate::speedscan::command_lifecycle::facts_command(&fields);
+    use crate::speedscan::command_lifecycle::{diagnostic, FactRequest};
+    if let Err(e) = diagnostic(FactRequest {
+        scratch: crate::session_config::options().opt_tmpdir(),
+        log: &dir,
+        keep: &setting("SPEEDBACKUP_NATIVE_FACTS_KEEP_DETAIL", "0"),
+        error: &setting("SPEEDBACKUP_NATIVE_FACTS_KEEP_ERROR_DETAIL", "1"),
+        kind,
+        normal: &setting(name, "1"),
+        on_error: &setting("SPEEDBACKUP_NATIVE_PACK_PLAN_ON_ERROR", "1"),
+        max: &env(&format!("{name}_MAX_ROWS")),
+        timeout: &env(&format!("{name}_TIMEOUT_MS")),
+        package: pkg, entry: key, reason: phase, base, root, label, extra,
+    }) {
+        log::warn!("NATIVE_FACTS_FAILED {e}");
+    }
 }
 pub(super) fn archive(
     pkg: &str,
@@ -50,7 +46,7 @@ pub(super) fn archive(
     root: &str,
     names: &[String],
 ) {
-    if env("SPEED_DEBUG_ENABLE") != "1" {
+    if crate::session_config::current().speed_debug_enable != "1" {
         return;
     }
     if apk {
@@ -104,7 +100,7 @@ pub(super) fn failure(
     rc: u8,
     trace: Option<&Raw>,
 ) -> Result {
-    let dir = env("SPEED_DEBUG_RUN_DIR");
+    let dir = crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default();
     if dir.is_empty() {
         return Ok(());
     }
@@ -173,7 +169,7 @@ pub(super) fn failure(
     ]
     .map(str::to_owned);
     let record = crate::speedscan::debug_archive::archive_record(&args, pids.as_bytes())?;
-    log(&record)
+    log(log::Level::Error, &record)
 }
 fn time() -> String {
     crate::speedscan::debug_archive::local_stamp()
@@ -191,13 +187,13 @@ pub(super) struct Raw {
 }
 impl Raw {
     pub(super) fn begin(tmp: &Path, line: &str) -> Result<Self> {
-        let root = PathBuf::from(env("SPEED_DEBUG_RUN_DIR"));
+        let root = PathBuf::from(crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default());
         let summary = root.join("compress_raw.log");
         let debug = (|| -> Result<PathBuf> {
             if !root.is_absolute() || !root.symlink_metadata()?.is_dir() {
                 return Err(invalid());
             }
-            let leaf = name(&env("LOCAL_POOL_JOB_DIR"))?;
+            let leaf = name(&crate::session_config::current().local_pool_job_dir.clone())?;
             let path = root.join(&leaf);
             append(
                 &path,

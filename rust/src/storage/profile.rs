@@ -467,7 +467,7 @@ pub(super) fn attach_module_value(file: &str, entry: &str, pkg: &str) -> Result<
     {
         return Err("module package".into());
     }
-    let Some(cache) = std::env::var_os("SPEEDBACKUP_MODULE_FACTS") else {
+    let Some(cache) = crate::session_config::inputs().os_speedbackup_module_facts() else {
         return Ok(false);
     };
     let path = std::path::PathBuf::from(cache);
@@ -1652,7 +1652,8 @@ pub(super) fn update_identity(body: &str) -> Result<(String, String), String> {
     json_ops::update_identity(body)
 }
 pub(super) fn backup_update_plan(args: &[String]) -> i32 {
-    json_ops::backup_update_plan(args)
+    let [input, root, map]=args else {return 1;};
+    json_ops::write_update_plan(json_ops::backup_update_plan(json_ops::UpdatePlan{input,root,map}))
 }
 pub(super) fn restore_metadata_batch(
     stage: &std::path::Path,
@@ -1682,7 +1683,10 @@ pub(super) fn json_run(args: &[String]) -> i32 {
 }
 
 pub(super) fn restore_ssaid_state(args: &[String]) -> i32 {
-    json_ops::restore_ssaid_state(args)
+    let [input, entry, pkg, user, record_path, filtered_path] = args else { return 1 };
+    i32::from(json_ops::restore_ssaid_state(json_ops::SsaidRequest {
+        input, entry, pkg, user, record_path, filtered_path,
+    }).is_err())
 }
 
 pub(super) fn restore_ssaid_plan(list: &str, user: &str) -> i32 {
@@ -1693,16 +1697,149 @@ pub(super) fn restore_ssaid_batch(list: &str) -> i32 {
     json_ops::restore_ssaid_batch(list)
 }
 
-pub(super) fn persistable_json(raw: &str) -> bool {
-    parse(raw)
-        .map(|v| {
-            persistable(&v)
-                && v.get("packageName")
-                    .and_then(V::text)
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false)
+fn snapshot_matches(v: &V, package: &str) -> bool {
+    !package.is_empty()
+        && v.get("packageName").and_then(V::text) == Some(package)
+        && require_complete_state(v).is_ok()
+        // Both cache coverage and fast-skip must reject a malformed element.
+        // Otherwise compact() can turn it into an apparently empty object.
+        && ["permissions", "otherAppOps"].iter().all(|key| {
+            matches!(v.get(key), Some(V::Array(xs)) if xs.iter().all(V::object))
         })
-        .unwrap_or(false)
+}
+
+pub(super) fn cached_snapshot_matches(raw: &str, package: &str) -> bool {
+    parse(raw).is_ok_and(|v| snapshot_matches(&v, package))
+}
+
+pub(super) struct AppStateMatchCanon {
+    pub(super) policies: [Option<String>; 2],
+    pub(super) signer: Option<String>,
+    pub(super) profile_no_ssaid: String,
+    pub(super) ssaid: String,
+}
+
+// The v4 comparison uses the same typed fields and JSON key semantics as
+// state_change. A text search can match a diagnostic (or another app) first.
+fn match_snapshot(s: &V, pkg: &str) -> Option<AppStateMatchCanon> {
+    if !snapshot_matches(s, pkg) {
+        return None;
+    }
+    let mut picked = compact(s).ok()?;
+    // Keep compact's numeric owner default for missing or null values only.
+    // In particular, alt() also treats false as absent, which must not match 0.
+    if let Some(user) = s.get("userId").filter(|v| !matches!(v, V::Atom(n) if n == "null")) {
+        picked.put("userId", user.clone());
+    }
+    let V::Object(fields) = &mut picked else { return None };
+    // Installer attribution is not part of equality. Unknown SSAID, signing
+    // identity and policies keep their independent preserve-old comparisons.
+    fields.retain(|(key, _)| matches!(key.as_str(),
+        "schemaVersion" | "recordType" | "userId" | "packageName"
+        | "permissions" | "specialAccess" | "batterySettings" | "otherAppOps"
+    ));
+    let json = |value: &V| value.emit(false, 0);
+    Some(AppStateMatchCanon {
+        profile_no_ssaid: json(&picked),
+        ssaid: s.get("ssaid").map(json).filter(|v| v != "null" && v != "\"\"").unwrap_or_default(),
+        signer: s.get("installDiagnostics").and_then(|d| d.get("signingSha256"))
+            .map(json).filter(|v| v != "null" && v != "\"null\""),
+        policies: ["meteredBackgroundPolicy", "bindAppWidget"]
+            .map(|key| s.get(key).map(json).filter(|v| v != "null")),
+    })
+}
+
+pub(super) fn current_match(raw: &str, pkg: &str) -> Option<AppStateMatchCanon> {
+    match_snapshot(&parse(raw).ok()?, pkg)
+}
+
+pub(super) fn saved_match(body: &str, entry: &str, pkg: &str) -> Option<AppStateMatchCanon> {
+    let root = parse(body).ok()?;
+    let row = root.get(entry)?;
+    // Catalog rows use PackageName. Never accept a conflicting spelling on
+    // an imported row, even when its nested snapshot names the selected app.
+    if ["PackageName", "packageName"].iter().any(|key| {
+        row.get(key).is_some_and(|name| name.text() != Some(pkg))
+    }) {
+        return None;
+    }
+    match_snapshot(row.get("app_state")?, pkg)
+}
+
+#[test]
+fn null_user_compares_like_compacted_owner_only() {
+    let base = r#"{"schemaVersion":2,"recordType":"snapshot","packageName":"com.a","permissions":[],"specialAccess":{},"batterySettings":{},"otherAppOps":[]}"#;
+    let with = |value: &str| base.replacen('{', &format!(r#"{{"userId":{value},"#), 1);
+    let live = |raw: &str| current_match(raw, "com.a").unwrap().profile_no_ssaid;
+    let saved = |raw: &str| {
+        let body = format!(r#"{{"App":{{"PackageName":"com.a","app_state":{raw}}}}}"#);
+        saved_match(&body, "App", "com.a").unwrap().profile_no_ssaid
+    };
+    let owner = live(base);
+    let raw = with("null");
+    let compacted = compact(&parse(&raw).unwrap()).unwrap().emit(false, 0);
+    assert!(owner.contains(r#""userId":0"#));
+    assert_eq!(live(&raw), owner);
+    assert_eq!(saved(&raw), owner);
+    assert_eq!(saved(&compacted), owner);
+    assert_eq!(live(&with("0")), owner);
+    // A malformed non-null value must not turn into an owner match.
+    for value in ["10", "false", r#""0""#, r#""null""#, "{}", "[]"] {
+        assert_ne!(live(&with(value)), owner);
+        assert_ne!(saved(&with(value)), owner);
+    }
+}
+
+#[test]
+fn fast_match_uses_the_selected_entry_and_typed_fields() {
+    let base = r#"{"schemaVersion":2,"recordType":"snapshot","packageName":"com.a","permissions":[{"name":"camera","granted":false}],"specialAccess":{},"batterySettings":{},"otherAppOps":[]}"#;
+    let changed = base.replace("false", "true");
+    let prior = current_match(base, "com.a").unwrap().profile_no_ssaid;
+    let next = current_match(&changed, "com.a").unwrap().profile_no_ssaid;
+    assert_ne!(prior, next);
+    for raw in [
+        changed.replace(r#""permissions":"#, r#""diagnostic":{"permissions":[]},"permissions":"#),
+        changed.replace(r#""permissions":"#, r#""permissions":[],"permissions":"#),
+        changed.replace("permissions", r#"permi\u0073sions"#),
+        changed.replace(r#""granted":"#, r#""other":{"granted":false},"granted":"#),
+    ] {
+        assert_eq!(current_match(&raw, "com.a").unwrap().profile_no_ssaid, next);
+    }
+    let body = format!(
+        r#"{{"sibling":{{"app_state":{base}}},"App":{{"extra":{{"app_state":{base}}},"app_state":{base},"app_state":{changed}}}}}"#
+    );
+    assert_eq!(saved_match(&body, "App", "com.a").unwrap().profile_no_ssaid, next);
+    assert!(saved_match(&body, "Missing", "com.a").is_none());
+    assert!(saved_match(&body, "App", "com.b").is_none());
+    for invalid in [
+        base.replacen('{', r#"{"result":{"name":"PARTIAL"},"#, 1),
+        base.replacen('{', r#"{"errors":[{"field":"permissions.granted"}],"#, 1),
+        base.replace(r#"{"name":"camera","granted":false}"#, "null"),
+    ] {
+        assert!(current_match(&invalid, "com.a").is_none());
+    }
+    let optional = base.replacen('{', r#"{"result":{"name":"PARTIAL"},"errors":[{"field":"installer"}],"#, 1);
+    assert_eq!(current_match(&optional, "com.a").unwrap().profile_no_ssaid, prior);
+
+    // A v4 comparison retains the same nested fields as the on-disk profile.
+    let localized = base.replacen('{', r#"{"userId":10,"#, 1)
+        .replace(r#""name":"camera""#, r#""name":"camera","nameCn":"相機","appOpNameCn":"相機權限","diagnostic":"ignored""#)
+        .replace(r#""otherAppOps":[]"#, r#""otherAppOps":[{"op":1,"mode":0,"modeCn":"允許","extra":7}]"#);
+    let canon = current_match(&localized, "com.a").unwrap().profile_no_ssaid;
+    for key in ["nameCn", "appOpNameCn", "modeCn"] {
+        assert!(canon.contains(key));
+    }
+    assert!(!canon.contains("diagnostic") && !canon.contains("extra"));
+    assert_eq!(canon.matches(r#""userId":10"#).count(), 1);
+    let saved = compact(&parse(&localized).unwrap()).unwrap().emit(false, 0);
+    let old = format!(r#"{{"App":{{"PackageName":"com.a","app_state":{saved}}}}}"#);
+    assert_eq!(saved_match(&old, "App", "com.a").unwrap().profile_no_ssaid, canon);
+    for key in ["PackageName", "packageName"] {
+        let mismatch = old.replace(r#""PackageName":"com.a""#, &format!(r#""{key}":"com.b""#));
+        assert!(saved_match(&mismatch, "App", "com.a").is_none());
+    }
+    let other_user = localized.replace(r#""userId":10"#, r#""userId":0"#);
+    assert_ne!(current_match(&other_user, "com.a").unwrap().profile_no_ssaid, canon);
 }
 
 pub(super) fn entry_fingerprints(raw: &str) -> String {

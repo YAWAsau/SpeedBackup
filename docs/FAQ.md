@@ -2,6 +2,14 @@
 
 [返回首頁](../README.md) · [使用指南](USER_GUIDE.md) · [設定參考](CONFIGURATION.md) · [常見問題](FAQ.md) · [架構說明](ARCHITECTURE.md)
 
+[繁體中文](../README.md) · [简体中文](../README.zh-CN.md) · [English](../README.en.md) · [Русский](../README.ru.md) · [Bahasa Indonesia](../README.id.md) · [Português (Brasil)](../README.pt-BR.md) · [Español](../README.es.md) · [日本語](../README.ja.md)
+
+## 隨身碟和工作復原
+
+**插入隨身碟後沒看到提示？** 先回到主選單，長按連線狀態查看已掛載位置。選過「維持目前位置」後，同一次插入不會重複詢問。若仍未列出，確認系統已掛載、未被屏蔽，且磁碟不是 vfat。詳見[位置切換](USER_GUIDE.md#otg)。
+
+**為什麼出現守護復原警告？** 上一輪可能被中斷。請先讓啟動復原完成。若警告持續，保留診斷包，不要手動刪除工作目錄、租約或 UID 政策鎖。凍結診斷中的 `!` 是狀態變化記號，次數不等於失敗數。請配合該輪的 `CGFREEZER_EPOCH`、後續核查和釋放結果判讀。
+
 ## 日誌與 debug
 
 日常請在 App 的「執行日誌」查看工作狀態及回看歷史，不需要開啟終端追蹤輸出。本地備份／恢復入口旁不再建立 `log/` 或相容鏡像；既有舊日誌保留供使用者自行處理。
@@ -9,14 +17,14 @@
 完整診斷資料集中打包到：
 
 ```text
-/data/.speedbackup/debug/speed_debug_session_<工作階段識別碼>.tar
+/data/user/<Android 使用者 ID>/io.github.yawasau.speedbackup.webview/files/.speedbackup/debug/speed_debug_session_<工作階段識別碼>.tar
 ```
 
 排查問題時，請優先提供 speed_debug tar。裡面通常包含：
 
 - `session_index.json` 的 `operations` 依作業列出時間、作業類型、結果與首個已記錄錯誤。舊診斷包可能沒有此欄位。
 - `main.log`：主流程日誌
-- `stderr.log`：Shell 錯誤輸出
+- `stderr.log`：工作程序錯誤輸出
 - `root_daemon_stderr.log`：Root daemon 錯誤輸出
 - `webdav_daemon_stderr.log`：WebDAV daemon 錯誤輸出
 - `app_state_output.log`：AppState restore 輸出
@@ -104,7 +112,7 @@ While simulating screen-off, SpeedBackup monitors input devices with volume keys
 <details>
 <summary><b>Q8：WebDAV 上傳顯示 HTTP 423 Locked？</b></summary>
 
-先查看服務端日誌中的檔案鎖定原因，確認是否有其他用戶端正在寫入同一目標，再在 App 使用「測試遠端連線」檢查寫入。請保留失敗請求與 debug；不能只憑 HTTP 423 判定手機壓縮或備份內容有錯。
+先查看服務端日誌中的檔案鎖定原因，確認是否有其他用戶端正在寫入同一目標，再點按連線狀態重新驗證，必要時用「速度測試」檢查遠端寫入。請保留失敗請求與 debug；不能只憑 HTTP 423 判定手機壓縮或備份內容有錯。
 </details>
 
 <details>

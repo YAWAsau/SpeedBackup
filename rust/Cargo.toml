@@ -1,12 +1,14 @@
 [package]
 name = "speedbackup-native-rs"
-version = "1683.0.0"
+version = "1760.0.0"
 edition = "2021"
 autobins = false
 license = "GPL-3.0-only"
 
 # Dependencies are locked and vendored for offline Android builds.
 [dependencies]
+log = "=0.4.35"
+socket2 = { version = "=0.6.7", features = ["all"] }
 libc = "=0.2.192"
 serde = "=1.0.230"
 if-addrs = "=0.16.0"
@@ -37,12 +39,12 @@ syn = { git = "https://github.com/dtolnay/syn", rev = "e5a358030b0a125d0e9a60daf
 unicode-ident = { git = "https://github.com/dtolnay/unicode-ident", rev = "af52e0d5559b264be031e00755ce1f98847501d1" }
 zmij = { git = "https://github.com/dtolnay/zmij", rev = "35355256734db2c69a19aba4cae98c7fd8e14adf" }
 fastrand = { git = "https://github.com/smol-rs/fastrand", rev = "3ec0158cfee9bba43dccd3132fa07f1388f6b6cd" }
-flume = { git = "https://github.com/zesterer/flume", rev = "aa0e9dc3ee0134799fb2ad4b5ca60a34d2660359" }
+# flume aa0e9dc3: spin1 is optional for synchronous-only channels.
+flume = { path = "vendor/flume" }
 if-addrs = { git = "https://github.com/messense/if-addrs", rev = "268d48cb912c9bf62ed7f7cb9e7a91af57dc5c73" }
 libc = { git = "https://github.com/rust-lang/libc", rev = "898887761a5cc756e40aedf055397feb7a77adce" }
 log = { git = "https://github.com/rust-lang/log", rev = "38d4dd42bac93ebca745e1d5e935205275ae8861" }
-mdns-sd = { git = "https://github.com/keepsimple1/mdns-sd", rev = "bf4b7b584df06098d8dcffabbe666ed1745b1357" }
+mdns-sd = { git = "https://github.com/keepsimple1/mdns-sd", rev = "3edd1348bdb5a55338294affefe9f2cca25c7b77" }
 mio = { git = "https://github.com/tokio-rs/mio", rev = "b6b7167781c1e6627d68896793782ed19d4064fe" }
-scopeguard = { git = "https://github.com/bluss/scopeguard", rev = "bb988222848d39b0b9037b29da3a3a1eb05ebf4b" }
 socket-pktinfo = { git = "https://github.com/pixsper/socket-pktinfo", rev = "a9a355af64c84a5d00c7661de442b147d8324e25" }
 socket2 = { git = "https://github.com/rust-lang/socket2", rev = "a4aa6a5e7bb747cd27d4a323f343749965c632d6" }

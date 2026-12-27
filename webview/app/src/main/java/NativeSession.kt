@@ -12,8 +12,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal const val HOST_HANDOFF_TIMEOUT_MS=5000L
 
 /** One serialized state owner per root-issued session; no DOM or JavaScript. */
-internal class NativeSession(private val context:Context,address:String,private val listener:Listener):AutoCloseable {
-    interface Listener { fun model(value:JSONObject);fun link(url:String);fun terminal(message:String);fun diagnostic(event:String);fun background();fun exit();fun openMainMenu() }
+internal class NativeSession(val context:Context,address:String,private val listener:Listener):AutoCloseable {
+    interface Listener { fun model(value:JSONObject,logs:NativeLogWindow?);fun link(url:String);fun terminal(message:String);fun diagnostic(event:String);fun background();fun exit();fun openMainMenu() }
+    var settingsReturnGroup:String=""
     val epoch=UUID.randomUUID().toString()
     val api=NativeApi(address)
     private val monitorContext=context.applicationContext
@@ -403,7 +404,9 @@ internal class NativeSession(private val context:Context,address:String,private 
         ).filter{it.isNotEmpty()}.joinToString("\n")))
         val language=NativeLanguage.normalize(appearance.values["language"])
         NativeLanguage.set(language)
-        page?.render(model)?:return
+        val rendered=page?:return
+        rendered.render(model)
+        val logs=(rendered as? NativeConsolePage)?.logWindow(model)
         // A managed main menu is handing ownership to the next host document.
         // Keep its last live presentation available for navigation/back previews.
         model.put("handoffDeadline",handoffDeadline)
@@ -447,12 +450,13 @@ internal class NativeSession(private val context:Context,address:String,private 
             model.put("backRoute","").put("returnToMenu",false).put("backPanel",-1)
         // Detach nested mutable page state before publishing across threads.
         val encoded=model.toString()
-        if(replay && language==lastLanguage && encoded==lastFrame)return@timing
+        // The serialized controls alone cannot establish equality of two log windows.
+        if(logs==null && replay && language==lastLanguage && encoded==lastFrame)return@timing
         val snapshot=JSONObject(encoded)
         catalog.localize(snapshot,language)
-        listener.model(snapshot)
+        listener.model(snapshot,logs)
         lastLanguage=language
-        lastFrame=encoded.takeIf{it.length<=65536}
+        lastFrame=encoded.takeIf{logs==null && it.length<=65536}
     }}
     fun refresh(){execute{emit()}}
     // Activity callbacks are main-thread ordered. Commit on the page executor

@@ -2,6 +2,7 @@ package com.xayah.dex;
 
 import android.app.*;
 import io.github.yawasau.speedbackup.notifications.IconRetry;
+import io.github.yawasau.speedbackup.notifications.PillTile;
 import com.xayah.dex.compat.HiddenApiServices;
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -50,7 +51,7 @@ public final class RootLiveUpdates {
         try {
             if (!pillJob.isEmpty()) call("live-dismiss", null);
         } catch (RuntimeException | LinkageError unavailable) {
-            trace("pill_dismiss_unavailable");
+            trace(android.util.Log.WARN, "pill_dismiss_unavailable");
         }
     }
     private boolean pillEnabled, pillVisible, nativeFailed;
@@ -61,7 +62,7 @@ public final class RootLiveUpdates {
         stopNative();
         if (latest != null) {
             try { routePill(latest, new JSONObject(latest)); }
-            catch (Exception | LinkageError e) { trace("pill_delivery_failed"); }
+            catch (Exception | LinkageError e) { trace(android.util.Log.WARN, "pill_delivery_failed"); }
         }
     }
 
@@ -81,7 +82,7 @@ public final class RootLiveUpdates {
             try {
                 if (call("live-dismissed", null).getBoolean("dismissed")) pillLease.dismissed = true;
             } catch (RuntimeException | LinkageError unavailable) {
-                trace("pill_dismiss_check_unavailable");
+                trace(android.util.Log.WARN, "pill_dismiss_check_unavailable");
             }
         }
         pillRequested = show;
@@ -96,7 +97,7 @@ public final class RootLiveUpdates {
                     nativePill = new DaemonTaskPill(rootContext,
                             host.getApplicationInfo().uid, pillLease, this::dismissNative, this::nativeFailure);
                 }
-                nativePill.update(data, itemIcon);
+                nativePill.update(data, itemIcon, AppLocale.liveLanguage(boundCatalog));
                 return;
             } catch (RuntimeException | LinkageError e) {
                 nativeFailed = true;
@@ -113,26 +114,46 @@ public final class RootLiveUpdates {
         try {
             boolean show = line != null && pillEnabled && detached;
             if (!show && !pillVisible) return;
-            Bundle data = new Bundle();
-            data.putBinder("lease", pillLease);
             if (!show) deliveredIcon = null;
-            if (show) {
-                data.putString("frame", line);
-                // One bounded bitmap per change, on the existing root-only call.
-                // Re-send on a new window/guardian or an unacknowledged delivery.
-                if (itemBitmap != null && itemBitmap != deliveredIcon)
-                    data.putParcelable("pillIcon", itemBitmap);
-            }
             if (show) pillVisible = true;
-            Bundle result = resolver.getContentResolver().call(URI, "live-pill", tag, data);
-            if (result != null) {
-                if (result.getBoolean("disabled")) pillEnabled = false;
-                if (!show) pillVisible = false;
-                if (show) deliveredIcon = pillEnabled ? itemBitmap : null;
+            Bitmap delta = show && itemBitmap != deliveredIcon ? itemBitmap : null;
+            Bundle result = null;
+            if (delta != null) {
+                try {
+                    Bundle withTile = pillFrame(line);
+                    if (PillTile.put(withTile, delta)) result = publishPill(withTile);
+                } catch (RuntimeException | LinkageError ignored) {
+                    // Retry this same snapshot below without artwork.
+                }
+            }
+            boolean acknowledgedTile = result != null;
+            // ContentResolver can return null for a rejected Binder transfer.
+            // Do not wait for the next progress edge, it may be the last frame.
+            if (result == null) result = publishPill(pillFrame(show ? line : null));
+            if (result == null) {
+                trace(android.util.Log.WARN, "pill_delivery_failed");
+                return;
+            }
+            if (result.getBoolean("disabled")) pillEnabled = false;
+            if (!show || !pillEnabled) {
+                pillVisible = false;
+                deliveredIcon = null;
+            } else if (acknowledgedTile) {
+                deliveredIcon = delta;
             }
         } catch (Exception | LinkageError e) {
-            trace("pill_delivery_failed");
+            trace(android.util.Log.WARN, "pill_delivery_failed");
         }
+    }
+    private Bundle pillFrame(String line) {
+        Bundle data = new Bundle();
+        data.putBinder("lease", pillLease);
+        if (line != null) data.putString("frame", line);
+        return data;
+    }
+
+    private Bundle publishPill(Bundle data) {
+        return resolver.getContentResolver().call(URI, "live-pill", tag, data);
     }
     private android.os.IBinder owner;
     private android.os.IBinder.DeathRecipient watch;
@@ -158,7 +179,7 @@ public final class RootLiveUpdates {
         watch = listener;
     }
 
-    private void trace(String event) {
+    private void trace(int priority, String event) {
         String interactive = "unknown";
         try {
             interactive = Boolean.toString(resolver.getSystemService(android.os.PowerManager.class).isInteractive());
@@ -168,13 +189,13 @@ public final class RootLiveUpdates {
         try { line += " panel=" + HiddenApiUtil.panelPower(); }
         catch (RuntimeException | LinkageError ignored) { }
         System.err.println(line);
-        android.util.Log.i("SpeedBackupLive", line);
+        android.util.Log.println(priority, "SpeedBackupLive", line);
     }
 
     private void refresh(android.os.IBinder lost) {
         synchronized (this) {
             if (closed || owner != lost) return;
-            trace("guardian_died");
+            trace(android.util.Log.WARN, "guardian_died");
             owner = null;
             deliveredIcon = null;
             watch = null;
@@ -202,22 +223,24 @@ public final class RootLiveUpdates {
                     if (closed || owner != null) return;
                     enabled = bind(options);
                     if (!enabled) {
-                        trace("disabled");
+                        trace(android.util.Log.INFO, "disabled");
                         cancel();
                         if (!pillEnabled) return;
                     }
-                    trace("tap_rebound");
+                    trace(android.util.Log.INFO, "tap_rebound");
                     if (latest != null) frame(latest);
                     return;
                 }
             } catch (RuntimeException | LinkageError e) {
-                trace("tap_retry");
+                trace(android.util.Log.WARN, "tap_retry");
             }
         }
     }
 
+    private boolean finished;
+    private String postedMode = "";
     private synchronized void frame(String line) {
-        if (closed) return;
+        if (closed || finished) return;
         latest = line;
         if (!initialized) {
             try {
@@ -226,7 +249,7 @@ public final class RootLiveUpdates {
                 String job = first.optString("pillJob");
                 if (job.matches("[a-f0-9]{32,64}")) pillJob = job;
                 enabled = bind(call("live-open", null));
-                trace(enabled ? "tap_bound" : "disabled");
+                trace(android.util.Log.INFO, enabled ? "tap_bound" : "disabled");
                 initialized = true;
                 System.err.println("LIVE_UPDATE ready enabled="+enabled+" promoted="+promoted+" tag="+tag);
             } catch (Exception | LinkageError e) {
@@ -246,14 +269,41 @@ public final class RootLiveUpdates {
                 if (pillVisible) updatePill(null, false);
                 return;
             }
+            if (progress.optBoolean("completed")) {
+                // A terminal frame cannot open a notification, restore a
+                // dismissed pill, or finish a different job on this connection.
+                if (!posted || !enabled || pillJob.isEmpty()
+                        || !pillJob.equals(progress.optString("pillJob"))
+                        || !postedMode.equals(progress.optString("mode"))
+                        || !("backup".equals(postedMode) || "restore".equals(postedMode))
+                        || progress.optBoolean("stopping") || data.optInt("pct", -1) != 100) return;
+                latest = null;
+                try {
+                    // Completion must not depend on a working overlay provider.
+                    send(build(progress, true));
+                } catch (Exception | LinkageError failure) {
+                    cancel(); // Don't leave the old 99% frame displayed.
+                    throw failure;
+                } finally {
+                    finished = true;
+                    pillRequested = false;
+                    stopNative();
+                    if (pillVisible) updatePill(null, false);
+                }
+                return;
+            }
             icon(data, enabled || progress.optBoolean("detached")
                     || progress.optBoolean("pillBackground"));
             routePill(line, progress);
-            if (enabled) send(build(progress));
+            if (enabled) {
+                send(build(progress, false));
+                postedMode = progress.optString("mode");
+            }
         }
         catch (Exception | LinkageError e) { System.err.println("LIVE_UPDATE frame "+e.getClass().getSimpleName()); }
     }
-    private boolean promoted, simplified, english, russian, viaHost, posted;
+    private boolean promoted, viaHost, posted;
+    private String boundCatalog;
     private Icon itemIcon;
     private Bitmap itemBitmap, deliveredIcon;
     private String savedImage = "";
@@ -284,6 +334,8 @@ public final class RootLiveUpdates {
     }
     private boolean bind(Bundle options) {
         if (options.getBoolean("dismissed")) pillLease.dismissed = true;
+        boundCatalog = AppLocale.catalog(options.getString("language"));
+        if (boundCatalog == null && options.getBoolean("simplified")) boundCatalog = "zh-CN";
         pillEnabled = options.getBoolean("pill");
         if(!scheduleLive || !options.getBoolean("enabled")){
             if (pillEnabled) watchOwner(options.getBinder("owner"));
@@ -293,12 +345,6 @@ public final class RootLiveUpdates {
         if(next==null||next.getCreatorUid()!=host.getApplicationInfo().uid)throw new SecurityException("bad tap");
         tap=next;
         promoted=Build.VERSION.SDK_INT>=36&&options.getBoolean("promoted");
-        simplified=options.getBoolean("simplified");
-        String language=options.getString("language");
-        if(language==null||language.isEmpty())language=AppLocale.language();
-        if(language==null||language.isEmpty())language=System.getenv("SCRIPT_LANG");
-        english="en".equalsIgnoreCase(language);
-        russian="ru".equalsIgnoreCase(language);
         watchOwner(options.getBinder("owner"));
         return true;
     }
@@ -399,21 +445,20 @@ public final class RootLiveUpdates {
             iconRetry.success();
         } catch (Exception | LinkageError ignored) { /* keep same-owner artwork on transient errors */ }
     }
-    private Notification build(JSONObject frame) throws Exception {
+    static String progressTitle(String language, boolean restore, boolean stopping, boolean completed) {
+        String key = stopping ? "正在停止" : completed ? (restore ? "還原完成" : "備份完成")
+                : (restore ? "還原" : "備份");
+        return NotificationStrings.translate(language, key);
+    }
+    private Notification build(JSONObject frame, boolean completed) throws Exception {
         JSONObject d=frame.getJSONObject("data");
-        int pct=Math.min(99,Math.max(0,d.optInt("pct",0)));
+        int pct=completed ? 100 : Math.min(99,Math.max(0,d.optInt("pct",0)));
         boolean restore=frame.optString("mode").equals("restore");
         boolean remote=frame.optBoolean("remote",false)||d.optBoolean("remote",false);
         boolean stopping=frame.optBoolean("stopping");
         int accent=stopping?0xff64748b:(restore?0xff10b981:0xff277af7);
-        String liveLanguage=AppLocale.language();
-        if(liveLanguage!=null) {
-            english="en".equals(liveLanguage);
-            russian="ru".equals(liveLanguage);
-            simplified="zh-Hans".equals(liveLanguage);
-        }
-        String title=russian?(restore?"Восстановление":"Бэкап"):english?(restore?"Restore":"Backup"):(restore?(simplified?"恢复":"還原"):(simplified?"备份":"備份"));
-        if(stopping)title=russian?"Остановка":english?"Stopping":(simplified?"正在停止":"正在停止");
+        String language = AppLocale.liveLanguage(boundCatalog);
+        String title = progressTitle(language, restore, stopping, completed);
         String app=text(d,"app"),count=text(d,"count"),speed=text(d,"speed");
         if(!app.isEmpty())title+=" · "+app;
         StringBuilder body=new StringBuilder();
@@ -421,7 +466,7 @@ public final class RootLiveUpdates {
         if(!speed.isEmpty()){if(body.length()>0)body.append(" · ");body.append(speed);}
         int eta=d.optInt("etaSec",0);
         if(eta>0){if(body.length()>0)body.append(" · ");body.append(String.format(Locale.ROOT,"%02d:%02d",eta/60,eta%60));}
-        if(body.length()==0)body.append(russian?"Выполняется":english?"Processing":(simplified?"正在处理":"正在處理"));
+        if(body.length()==0)body.append(NotificationStrings.translate(language, "正在處理"));
         Notification.Builder b=new Notification.Builder(host,"task-live-updates-v1")
             .setContentIntent(tap).setSmallIcon(small).setColor(accent)
             .setContentTitle(title).setContentText(body.toString()).setOngoing(true)
@@ -430,10 +475,11 @@ public final class RootLiveUpdates {
         if(!count.isEmpty())sub.append(count);
         if(remote){
             if(sub.length()>0)sub.append(" · ");
-            sub.append(russian?"Сервер":english?"Remote":(simplified?"远程":"遠端"));
+            sub.append(NotificationStrings.translate(language, "遠端"));
         }
         if(sub.length()>0)b.setSubText(sub.toString());
-        if(itemIcon!=null)b.setLargeIcon(itemIcon);
+        if(completed)b.setTimeoutAfter(2000L);
+        else if(itemIcon!=null)b.setLargeIcon(itemIcon);
         if(promoted) {
             try { return Modern.build(b,pct,restore,remote,stopping); }
             catch(LinkageError|RuntimeException unsupported){promoted=false;}
@@ -548,7 +594,7 @@ public final class RootLiveUpdates {
     private synchronized void close() {
         closed = true;
         notifyAll();
-        trace("closed");
+        trace(android.util.Log.INFO, "closed");
         stopNative();
         updatePill(null, false);
         if (owner != null) {
@@ -570,7 +616,7 @@ public final class RootLiveUpdates {
         try {
             out.write("OK\n".getBytes(StandardCharsets.US_ASCII));
             out.flush();
-            live.trace("resident");
+            live.trace(android.util.Log.INFO, "resident");
             for (;;) {
                 int size;
                 try { size = data.readInt(); }

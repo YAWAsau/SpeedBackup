@@ -326,12 +326,13 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
     private val editRows=mutableListOf<ListRow>()
     private var packagePicker: InstalledPackagePicker? = null
     private var pickerFromRows=false
-    private fun pickPackages(field: JSONObject, fromRows: Boolean=false) {
+    private fun pickPackages(field: JSONObject, fromRows: Boolean=false, restored:JSONObject?=null) {
         pickerFromRows=fromRows
         val userValue=settings[panel]?.firstOrNull { it.optString("key")=="user" }?.optString("value")
         val user=if(userValue.isNullOrBlank()) android.os.Process.myUid()/100000 else userValue.toIntOrNull()
         if(user==null || user<0){session.status="請先選擇有效的 Android 使用者";session.emit();return}
         val picker=InstalledPackagePicker(user,field.getString("key"),editRows.map { it.value })
+        restored?.let{picker.restoreViewport(it)}
         packagePicker=picker
         session.emit()
         Thread({
@@ -399,7 +400,7 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         form.authSetup=manager.optBoolean("authSetup");form.connectionSetup=manager.optBoolean("discoverySetup")||form.authSetup
         selection.load(session.api.get("list"),session.api.get("draft"),single,manager.optString("choiceScope"),manager.optString("extras"),manager.optString("choiceBefore"),manager.optString("choiceRevision"))
         manager.optJSONObject("rescueMedia")?.let{selection.offerRecovery(it,flow=="remote")}
-        if((isRestoreSelection && selection.sort=="size") ||
+        if((selection.sort=="installed" && flow!="backup") || (isRestoreSelection && selection.sort=="size") ||
             (!supportsAppBadgeSort && appBadgeSortOptions.any { it.first == selection.sort })){
             selection.sort="name"
             selection.page=0
@@ -425,6 +426,24 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
             if(key in setOf("backup","restore")&&manager.optBoolean(key)){
                 openSettings(key)
                 settings[key]?.find{it.getString("key")==saved.optString("key")&&it.getString("key") in setOf("Custom_path","Output_path","list_location")&&it.getString("value")==saved.optString("base")}?.let{field->picker=NativePickerController(session,key,field,saved){picker=null;settingChanged()};picker!!.loadInitial()}
+            }
+        }
+        val view=session.readState()
+        if(picker==null && panel!="apps" && view.optString("panel")==panel && !form.authSetup){
+            if(view.optBoolean("discover") && settings[panel]?.any{it.optString("key")=="remote_type"}==true)
+                initialDiscoveryPending=true
+            val listKey=view.optString("listKey")
+            if(listKey in setOf("blacklist","whitelist","system")){
+                settings[panel]?.firstOrNull{it.optString("key")==listKey && resumeKey(panel,it.optString("value"))==view.optString("base")}?.let{field->
+                    view.optJSONArray("rows")?.takeIf{values->
+                        values.length()<=10000 && values.strings().all{line->line.length<=8192 && line.none{it=='\n'||it=='\r'||it=='\u0000'}}
+                    }?.let{rows->
+                        editing=field
+                        rows.strings().forEach{editRows.add(ListRow(++nextRowId,it))}
+                        changeRowPage(view.optInt("rowPage").coerceAtLeast(0))
+                        view.optJSONObject("packages")?.let{pickPackages(field,view.optBoolean("fromRows"),it)}
+                    }
+                }
             }
         }
         // List contents are local. Publish rows before optional icon IPC.
@@ -591,11 +610,11 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         val totalCount=selection.apps.size
         val unselectedCount=(totalCount-selectedCount).coerceAtLeast(0)
         val nodes=mutableListOf(c.input("apps:search","搜尋應用名稱或包名",selection.search){selection.search=it;selection.page=0;changed()}.put("inGroup",true).put("search",true).put("placeholder","搜尋應用名稱或包名"))
-        nodes+=c.group("apps:toolbar","toolbar",listOf(c.select("apps:filter","篩選",selection.filter,listOf("all" to "全部 $totalCount","yes" to "已選 $selectedCount","no" to "未選 $unselectedCount")){selection.filter=it;selection.page=0;changed()}.put("appFilter",true))+listOf("all" to "全選","none" to "清空","invert" to "反選").map{(key,label)->c.button("apps:$key",label){val edited=selection.filtered().filterNot{it.optBoolean("removed")||it.optBoolean("missingMetadata")};edited.forEach{val active=if(key=="invert")!it.getBoolean("selected") else key=="all";it.put("selected",active);if(!active)it.put("apk",false)};selection.remember(edited);changed()}})
+        nodes+=c.group("apps:toolbar","toolbar",listOf(c.select("apps:filter","篩選",selection.filter,listOf("all" to "全部 $totalCount","yes" to "已選 $selectedCount","no" to "未選 $unselectedCount")){selection.filter=it;selection.page=0;changed()}.put("appFilter",true))+listOf("all" to "全選","none" to "清空","invert" to "反選").map{(key,label)->c.button("apps:$key",label){val edited=selection.filtered().filterNot{it.optBoolean("removed")||it.optBoolean("missingMetadata")||it.optString("blocked").isNotEmpty()};edited.forEach{val active=if(key=="invert")!it.getBoolean("selected") else key=="all";it.put("selected",active);if(!active)it.put("apk",false)};selection.remember(edited);changed()}})
         val sortOptions=buildList {
             add("name" to "名稱（預設）")
             if(!isRestoreSelection)add("size" to "容量由大到小")
-            add("selected" to "已選優先")
+            if(flow=="backup")add("installed" to "安裝時間（新到舊）")
             if(supportsAppBadgeSort)addAll(appBadgeSortOptions)
         }
         nodes+=c.select("apps:sort","排序方式",selection.sort,sortOptions){selection.sort=it;selection.page=0;changed()}
@@ -610,7 +629,8 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         }
         val pageApps=found.drop(selection.page*100).take(100)
         for(app in pageApps){
-            val id=app.getString("pkg");val removed=app.optBoolean("removed")||app.optBoolean("missingMetadata");val selected=app.getBoolean("selected");val apk=app.getBoolean("apk")
+            val id=app.getString("pkg");val block=app.optString("blocked")
+            val removed=block.isNotEmpty()||app.optBoolean("removed")||app.optBoolean("missingMetadata");val selected=app.getBoolean("selected");val apk=app.getBoolean("apk")
             val appSingle=id.startsWith("@picker:") || single&&!app.optBoolean("apkSupported")
             val children=mutableListOf<JSONObject>()
             if(!appSingle)children+=toggle("app:$id:apk","僅 APK",selected&&apk,removed){val active=!selected||!apk;app.put("selected",active).put("apk",active);selection.remember(listOf(app));changed()}.put("caption","僅 APK")
@@ -619,6 +639,10 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
             if(isMaps(app))timelineError?.let{children+=c.node("timeline:error","text",it)}
             val presentation=if(mode=="remote-delete" && !app.optString("displayPackage").startsWith("@manage:"))null else nativeSelectionPresentation(app)
             val node=c.node("app:$id","app",presentation?.name?:app.getString("label")).put("detail",presentation?.detail?:app.optString("displayPackage").ifEmpty{if(appSingle)"" else id}).put("translateLabel",presentation?.friendly==true).put("translateDetail",presentation!=null).put("iconKey",presentation?.icon?:"").put("icon",icons[id]?:"").put("badge",app.optString("badge")).put("removed",removed).put("children",arr(children))
+            if(block.isNotEmpty()){
+                val reason=if(block=="playing")"播放中" else "進程存活"
+                node.put("badge",session.catalog.text(reason,NativeLanguage.normalize(session.appearance.values["language"])))
+            }
             if(app.optBoolean("rescue")){
                 val destination=app.optString("destination")
                 node.put("badge",session.catalog.text("無索引",NativeLanguage.normalize(session.appearance.values["language"])))
@@ -645,7 +669,7 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
             nodes+=node
         }
         if(found.isEmpty()){
-            val emptyChildren=mutableListOf<JSONObject>(c.node("apps:empty:text","text",if(selection.search.isNotBlank()||selection.filter!="all")"找不到符合目前搜尋或篩選條件的項目。" else "目前沒有可顯示的項目。"))
+            val emptyChildren=mutableListOf<JSONObject>(c.node("apps:empty:text","text",if(selection.sort=="new"&&selection.search.isBlank()&&selection.filter=="all")"無新應用" else if(selection.search.isNotBlank()||selection.filter!="all"||selection.sort in setOf("xposed","apk"))"找不到符合目前搜尋或篩選條件的項目。" else "目前沒有可顯示的項目。"))
             if(selection.search.isNotBlank()||selection.filter!="all"){
                 emptyChildren+=c.button("apps:empty:clear","清除搜尋／篩選"){selection.search="";selection.filter="all";selection.page=0;changed()}.put("primary",true)
             }
@@ -655,7 +679,7 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         return nodes
     }
     private fun save(){
-        if(session.finished||submissionUnknown)return
+        if(closed.get()||session.finished||submissionUnknown)return
         clearPreview()
         val run=run@{
             if(session.finished||submissionUnknown)return@run
@@ -668,7 +692,7 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
                     val message=e.message ?: "請檢查地圖時間軸選項。"
                     session.status=message
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        android.widget.Toast.makeText(context,message,android.widget.Toast.LENGTH_LONG).show()
+                        NativeToastBus.show(context,message,long=true)
                     }
                     session.emit();return@run
                 }
@@ -682,7 +706,25 @@ internal class NativeEditorPage(private val session:NativeSession,private val co
         }
         if(flow.isEmpty()&&!form.authSetup)session.confirm(if(mode=="remote-delete")"提交所選備份？接下來會顯示刪除清單，需兩次確認才會刪除。" else "儲存並返回？各檔案分別儲存；中途失敗時已儲存的檔案會保留。",run)else run()
     }
+    private var hadSubpage=false
+    private fun rememberSubpage(){
+        if(session.finished || submissionUnknown)return
+        if(editing==null && !discoveryVisible() && !initialDiscoveryPending){
+            if(hadSubpage){session.writeState(JSONObject());hadSubpage=false}
+            return
+        }
+        val view=obj("panel" to panel,"discover" to (discoveryVisible() || initialDiscoveryPending))
+        editing?.let{field->
+            view.put("listKey",field.getString("key")).put("base",resumeKey(panel,field.optString("value")))
+                .put("rowPage",rowPage).put("rows",arr(editRows.map{it.value})).put("fromRows",pickerFromRows)
+            packagePicker?.let{view.put("packages",it.viewport())}
+        }
+        // Encrypted and bound to the live session. Never serialize login dialogs or actions.
+        session.writeState(if(view.toString().toByteArray().size<=262144)view else JSONObject())
+        hadSubpage=true
+    }
     override fun render(model:JSONObject){
+        rememberSubpage()
         // A restored page may vanish after filtering. Resolve it once before
         // producing either the document key or its predictive Back destination.
         val visibleApps=if(panel=="apps")selection.filtered() else emptyList()

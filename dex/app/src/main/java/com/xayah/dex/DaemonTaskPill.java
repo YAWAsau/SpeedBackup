@@ -61,7 +61,7 @@ final class DaemonTaskPill {
         return ops.checkOpNoThrow(OP, uid, HOST) == AppOpsManager.MODE_ALLOWED;
     }
 
-    void update(JSONObject frame, Icon icon) {
+    void update(JSONObject frame, Icon icon, String language) {
         if (closed) return;
         ui.post(() -> {
             if (closed || hidden || lease.dismissed) return;
@@ -73,7 +73,7 @@ final class DaemonTaskPill {
                     if (!granted()) { hide(); return; }
                     open();
                 }
-                if (view != null) view.update(frame, icon);
+                if (view != null) view.update(frame, icon, language);
             } catch (Exception | LinkageError e) {
                 // Never substitute a system window, alternate UID or privileged surface.
                 String reason = String.valueOf(e.getMessage());
@@ -81,7 +81,7 @@ final class DaemonTaskPill {
                         reason.contains("Unknown pid") || reason.contains("ApplicationSharedMemory")) {
                     windowUnsupported = true;
                 }
-                android.util.Log.i("SpeedBackupPill", "guardian fallback " + e.getClass().getSimpleName()
+                android.util.Log.w("SpeedBackupPill", "guardian fallback " + e.getClass().getSimpleName()
                         + (reason.contains("Unknown pid") ? " unregistered-process" :
                            reason.contains("ApplicationSharedMemory") ? " missing-window-runtime" : ""));
                 hide();
@@ -142,7 +142,7 @@ final class DaemonTaskPill {
         boolean expanded, moved, restore, stopping;
         float downX, downY;
         int baseX, baseY, percent;
-        String name="", count="", speed="", size="", eta="";
+        String name="", count="", speed="", size="", eta="", language;
         Icon source;
         Drawable image;
         Pill(Context target) {
@@ -153,17 +153,15 @@ final class DaemonTaskPill {
             setContentDescription("SpeedBackup");
         }
         int dp(float v) { return Math.round(v * density); }
-        String local(String tw, String cn, String en) {
-            String lang = AppLocale.language();
-            return "en".equals(lang) ? en : "zh-Hans".equals(lang) ? cn : tw;
-        }
+        String local(String key) { return NotificationStrings.translate(language, key); }
         String field(JSONObject data, String key) {
             String value = data.optString(key, "").replace('\n',' ').replace('\r',' ').trim();
             return value.substring(0, Math.min(value.length(), 96));
         }
-        void update(JSONObject frame, Icon icon) {
+        void update(JSONObject frame, Icon icon, String language) {
             JSONObject data = frame.optJSONObject("data");
             if (data == null) return;
+            this.language = language;
             restore = "restore".equals(frame.optString("mode"));
             stopping = frame.optBoolean("stopping");
             name = field(data, "app");
@@ -199,8 +197,7 @@ final class DaemonTaskPill {
             int accent = stopping ? 0xff94a3b8 : restore ? 0xff36d399 : 0xff65acff;
             int white = 0xfff8fafc, muted = 0xffadbacc;
             box(c,0,0,w,h,expanded ? 18 : 20,0xf2121924);
-            String mode = stopping ? local("正在停止","正在停止","Stopping") :
-                    restore ? local("還原","还原","Restore") : local("備份","备份","Backup");
+            String mode = RootLiveUpdates.progressTitle(language, restore, stopping, false);
             int top = expanded ? 40 : 6;
             box(c,8,top,28,28,14,0xff2a3548);
             if (image != null) {
@@ -223,9 +220,11 @@ final class DaemonTaskPill {
                 box(c,13,77,w-26,5,3,0xff344052);
                 box(c,13,77,(w-26)*percent/100,5,3,accent);
                 float col=(w-24)/3;
-                String[] labels={local("即時速率","即时速率","Speed"),local("已處理","已处理","Processed"),local("預估剩餘","预计剩余","Remaining")};
+                String speedLabel = "zh-TW".equals(language) || "zh-CN".equals(language)
+                        ? local("即時速率") : local("速度");
+                String[] labels={speedLabel,local("已處理"),local("預估剩餘")};
                 String[] stats={speed,size,eta};
-                String[] actions={local("返回應用","返回应用","Open app"),local("收合","收合","Collapse"),local("隱藏","隐藏","Hide")};
+                String[] actions={local("返回應用"),local("收合"),local("隱藏")};
                 for(int i=0;i<3;i++){
                     float x=12+i*col;
                     text(c,labels[i],x+3,104,col-5,10,muted);

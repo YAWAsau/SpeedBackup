@@ -196,10 +196,12 @@ public final class TimelineUtil {
     }
     private static void restart(int user) throws Exception {
         for(String pkg:Arrays.asList("com.google.android.apps.maps",PKG)) {
-            Process p=new ProcessBuilder("/system/bin/am","force-stop","--user",Integer.toString(user),pkg)
-                    .redirectOutput(new File("/dev/null")).redirectError(new File("/dev/null")).start();
-            if(!p.waitFor(5,TimeUnit.SECONDS)) { p.destroyForcibly(); throw new IOException("service_restart_timeout"); }
-            need(p.exitValue()==0,"service_restart_failed");
+            StopPolicy.restart(() -> com.xayah.dex.compat.ActivityCompat.forceStopPackage(pkg, user), () -> {
+                Process p=new ProcessBuilder("/system/bin/am","force-stop","--user",Integer.toString(user),pkg)
+                        .redirectOutput(new File("/dev/null")).redirectError(new File("/dev/null")).start();
+                if(!p.waitFor(5,TimeUnit.SECONDS)) { p.destroyForcibly(); throw new IOException("service_restart_timeout"); }
+                need(p.exitValue()==0,"service_restart_failed");
+            });
         }
     }
     private static void baseline(String operation,int uid) throws IOException {

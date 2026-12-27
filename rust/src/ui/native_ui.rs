@@ -182,6 +182,37 @@ pub(crate) fn rgb(text: &str, level: &str, worker: &str, colors: [&str; 3]) -> S
     };
     format!("\x1b[38;5;{color}m {prefix}{text}\x1b[0m\n")
 }
+
+// Private CSI at the start of each physical console line. It travels in the
+// same write as the text (including a worker prefix) and is ignored by older
+// renderers. Do not infer severity from ANSI colours or translated text.
+const CONSOLE_LEVELS: [(&str, &str); 3] = [
+    ("\x1b[>51;0z", "info"),
+    ("\x1b[>51;1z", "warn"),
+    ("\x1b[>51;2z", "error"),
+];
+
+pub(crate) fn console_frame(severity: log::Level, frame: &str) -> String {
+    let mark = CONSOLE_LEVELS[match severity {
+        log::Level::Error => 2,
+        log::Level::Warn => 1,
+        _ => 0,
+    }].0;
+    let mut out = String::with_capacity(mark.len() + frame.len());
+    for line in frame.split_inclusive('\n') {
+        if !matches!(line, "\n" | "\x1b[0m\n") {
+            out.push_str(mark);
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+pub(crate) fn console_record(line: &str) -> Option<(&'static str, &str)> {
+    CONSOLE_LEVELS.iter().find_map(|&(mark, level)| {
+        line.strip_prefix(mark).map(|text| (level, text))
+    })
+}
 // Only legacy display input has backslash escapes. Native data is literal.
 fn escapes(text: &str) -> String {
     let mut result = String::new();
@@ -268,14 +299,14 @@ impl Drop for MenuDir {
     }
 }
 pub(crate) fn ask(args: &[String]) -> i32 {
-    binary_choice(args, true)
+    binary_choice(args, true, &[])
 }
-pub(crate) fn binary_choice(args: &[String], announce: bool) -> i32 {
+pub(crate) fn binary_choice(args: &[String], announce: bool, preview: &[&str]) -> i32 {
     use std::os::unix::fs::DirBuilderExt;
     let [root, title, yes, no, mode, conf, detail] = args else {
         return 2;
     };
-    if !env("SPEEDBACKUP_SCHEDULE_ID").is_empty() || !Path::new(root).is_absolute() {
+    if !crate::session_config::current().schedule_id.is_empty() || !Path::new(root).is_absolute() {
         return 65;
     }
     let Some(data) = prompt(title, yes, no, mode, conf, detail) else {
@@ -298,14 +329,7 @@ pub(crate) fn binary_choice(args: &[String], announce: bool) -> i32 {
     {
         return 65;
     }
-    let rc = crate::speedscan::applist_web::prompt_menu(
-        &[
-            input.display().to_string(),
-            output.display().to_string(),
-            "--open".into(),
-        ],
-        announce,
-    );
+    let rc = crate::speedscan::applist_web::prompt_menu(&input, &output, "--open", announce, preview);
     if rc != 0 {
         return rc;
     }
@@ -491,12 +515,12 @@ fn notification(fields: &[String], text: &str) -> Option<String> {
 }
 /// Send through the active daemon without using stdout (session transport).
 pub(crate) fn session_notify(kind: &str, total: &str, current: &str, text: &str) {
-    if !env("SPEEDBACKUP_SCHEDULE_ID").is_empty()
-        || !matches!(env("notification_enable").as_str(), "" | "1")
+    if !crate::session_config::current().schedule_id.is_empty()
+        || !matches!(crate::session_config::options().opt_notification_enable().to_owned().as_str(), "" | "1")
     {
         return;
     }
-    let socket = env("SB_ROOT_SOCKET");
+    let socket = crate::session_config::current().sb_root_socket.clone();
     if socket.is_empty() {
         return;
     }
@@ -510,8 +534,8 @@ pub(crate) fn session_notify(kind: &str, total: &str, current: &str, text: &str)
     }
     let owner = format!(
         "{}:{}",
-        setting("SPEEDBACKUP_RUN_TMPDIR", &env("TMPDIR")),
-        env("_SPEEDBACKUP_OPERATION_OWNER")
+        setting("SPEEDBACKUP_RUN_TMPDIR", crate::session_config::options().opt_tmpdir()),
+        crate::session_config::options().opt_speedbackup_operation_owner().to_owned()
     );
     let fields = [
         kind.into(),
@@ -519,9 +543,9 @@ pub(crate) fn session_notify(kind: &str, total: &str, current: &str, text: &str)
         current.into(),
         owner,
         setting("SPEEDBACKUP_UI_LANGUAGE", &setting("SCRIPT_LANG", "TW")),
-        env("SPEEDBACKUP_NOTIFY_PACKAGE"),
-        env("SPEED_DEBUG_MAIN_LOG"),
-        env("SPEED_DEBUG_RUN_DIR"),
+        crate::session_config::options().opt_speedbackup_notify_package().to_owned(),
+        crate::session_config::options().opt_speed_debug_main_log().to_owned(),
+        crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default(),
         setting("SPEEDBACKUP_NOTIFY_THROTTLE_MS", "500"),
     ];
     if let Some(body) = notification(&fields, text) {
@@ -533,7 +557,7 @@ pub(crate) fn notify(args: &[String]) -> i32 {
     let [socket, fields @ ..] = args else {
         return 1;
     };
-    let Some(body) = notification(fields, &env("SPEEDBACKUP_BATCH_TEXT")) else {
+    let Some(body) = notification(fields, crate::session_config::options().opt_speedbackup_batch_text()) else {
         return 1;
     };
     match crate::unixsock::notify(socket, &body) {
@@ -582,7 +606,7 @@ pub(crate) fn bind_console() -> io::Result<()> {
     if CONSOLE.get().is_some() {
         return Err(io::Error::other("duplicate UI binding"));
     }
-    let target = env("SPEEDBACKUP_SESSION_OUTPUT");
+    let target = crate::session_config::options().opt_speedbackup_session_output().to_owned();
     if !matches!(target.as_str(), "tty" | "console") {
         return Ok(());
     }
@@ -595,12 +619,12 @@ pub(crate) fn bind_console() -> io::Result<()> {
     }
     // SAFETY: the launcher passed an owned, open fd 3 to this process.
     let file = unsafe { fs::File::from_raw_fd(3) };
-    let package = if env("LOCAL_POOL_JOB_DIR").is_empty() {
+    let package = if crate::session_config::current().local_pool_job_dir.is_empty() {
         String::new()
     } else {
-        env("LOCAL_WORKER_PKG")
+        crate::session_config::options().opt_local_worker_pkg().to_owned()
     };
-    let worker = match env("LOCAL_WORKER_UI_NAME") {
+    let worker = match crate::session_config::options().opt_local_worker_ui_name().to_owned() {
         v if !package.is_empty() && !v.is_empty() => v,
         _ => package.clone(),
     };
@@ -616,10 +640,10 @@ pub(crate) fn bind_console() -> io::Result<()> {
                     v
                 }
             }),
-            failure: env("_UI_FAILURE_FILE"),
+            failure: crate::session_config::options().opt_ui_failure_file().to_owned(),
             package,
             worker,
-            debug: env("SPEED_DEBUG_ENABLE") == "1",
+            debug: crate::session_config::current().speed_debug_enable == "1",
         })
         .map_err(|_| io::Error::other("duplicate UI binding"))
 }
@@ -641,6 +665,13 @@ pub(crate) fn clear() {
     }
 }
 impl Console {
+    fn message(&self, level: log::Level, frame: &str, required: bool) -> io::Result<()> {
+        if self.terminal {
+            self.write(frame, required)
+        } else {
+            self.write(&console_frame(level, frame), required)
+        }
+    }
     fn write(&self, frame: &str, required: bool) -> io::Result<()> {
         clear();
         if self.terminal {
@@ -659,9 +690,9 @@ pub(crate) fn required(text: &str) -> io::Result<()> {
         c.colors.each_ref().map(String::as_str),
     );
     if c.debug {
-        let _ = crate::speedscan::session_log(&format!("MSG: {text}"));
+        let _ = crate::speedscan::session_log(log::Level::Info, &format!("MSG: {text}"));
     }
-    c.write(&frame, true)
+    c.message(log::Level::Info, &frame, true)
 }
 pub(crate) fn plain(text: &str) -> io::Result<()> {
     let c = CONSOLE.get().ok_or(io::ErrorKind::NotConnected)?;
@@ -669,7 +700,7 @@ pub(crate) fn plain(text: &str) -> io::Result<()> {
 }
 pub(crate) fn paired_status(
     messages: [&str; 2],
-    log: impl Fn(&str) -> io::Result<()>,
+    log: impl Fn(log::Level, &str) -> io::Result<()>,
 ) -> io::Result<bool> {
     let Some(c) = CONSOLE.get() else {
         return Ok(false);
@@ -677,7 +708,7 @@ pub(crate) fn paired_status(
     let mut frame = String::new();
     for msg in messages {
         if c.debug {
-            log(&format!("MSG: {msg}"))?;
+            log(log::Level::Info, &format!("MSG: {msg}"))?;
         }
         frame.push_str(&rgb(
             msg,
@@ -686,7 +717,7 @@ pub(crate) fn paired_status(
             c.colors.each_ref().map(String::as_str),
         ));
     }
-    let _ = c.write(&frame, false);
+    let _ = c.message(log::Level::Info, &frame, false);
     Ok(true)
 }
 // Keep 10 ms of the 100 ms UI budget for scheduling on older devices.
@@ -710,9 +741,10 @@ pub(crate) fn archive_event(line: &str) {
 }
 pub(crate) fn console_line(
     template: bool,
+    severity: log::Level,
     level: &str,
     text: &str,
-    log: impl FnOnce(&str) -> io::Result<()>,
+    log: impl FnOnce(log::Level, &str) -> io::Result<()>,
 ) -> io::Result<bool> {
     let Some(c) = CONSOLE.get() else {
         return Ok(false);
@@ -726,7 +758,7 @@ pub(crate) fn console_line(
         } else {
             format!("[{}] ", c.package)
         };
-        log(&format!("MSG: {prefix}{text}"))?;
+        log(severity, &format!("MSG: {prefix}{text}"))?;
     }
     let rendered;
     let text = if template {
@@ -742,6 +774,6 @@ pub(crate) fn console_line(
         c.colors.each_ref().map(String::as_str),
     );
     // Optional display failure must not abort the backup controller.
-    let _ = c.write(&frame, false);
+    let _ = c.message(severity, &frame, false);
     Ok(true)
 }

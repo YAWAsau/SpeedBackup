@@ -1,7 +1,6 @@
 //! One preparation report is owned by one picker. Approved selections and
 //! timeline choices leave this directory only through Receipts::copy.
 use super::*;
-use crate::native_ui::env;
 use std::os::unix::fs::MetadataExt;
 
 pub(super) struct Report {
@@ -43,12 +42,12 @@ fn sanitize(line: &str, secrets: &[String]) -> String {
 }
 impl Report {
     pub(super) fn open(j: &Session, mode: &'static str, stage: &str) -> Result<Self> {
-        let dir = PathBuf::from(env("SPEEDBACKUP_SELECTION_REPORT"));
+        let dir = PathBuf::from(crate::session_config::options().opt_speedbackup_selection_report().to_owned());
         list_session::report_dir(j, &dir)?;
         let m = dir.symlink_metadata()?;
         let mut secrets = vec![
-            env("smb_remote_pass"),
-            env("webdav_remote_pass"),
+            crate::native_ui::env("smb_remote_pass"),
+            crate::native_ui::env("webdav_remote_pass"),
             Endpoint::snapshot()?.2,
         ];
         secrets.sort_by_key(|v| std::cmp::Reverse(v.len()));
@@ -72,7 +71,7 @@ impl Report {
         if !self.owns() {
             return Err(invalid());
         }
-        let failure = env("_UI_FAILURE_FILE");
+        let failure = crate::session_config::options().opt_ui_failure_file().to_owned();
         let mut reason = tr("此階段未完成；詳細錯誤已保留於除錯包。");
         if let Ok(body) = read_tail(&self.dir.join("prepare.log")) {
             for raw in body.lines() {
@@ -93,7 +92,7 @@ impl Report {
             }
         }
         let reason: String = reason.chars().take(1024).collect();
-        log(&format!(
+        log(log::Level::Error, &format!(
             "SELECTION_FAILED phase={} rc={rc} reason={reason}",
             self.stage
         ))?;
@@ -120,16 +119,16 @@ impl Report {
             .open(&input)?
             .write_all(page.as_bytes())?;
         let _ = crate::speedscan::applist_web::prompt_menu(
-            &[text(&input)?.into(), text(&output)?.into(), "--open".into()],
-            false,
+            Path::new(text(&input)?), Path::new(text(&output)?), "--open",
+            false, &[],
         );
         Ok(())
     }
     fn diagnostics(&self, name: &str) -> Result {
-        let root = PathBuf::from(env("SPEED_DEBUG_RUN_DIR"));
-        if env("SPEED_DEBUG_ENABLE") != "1"
-            || env("SPEED_DEBUG_PACKED") == "1"
-            || env("SPEED_DEBUG_RUN_DIR_REMOVED") == "1"
+        let root = PathBuf::from(crate::session_config::inputs().text_speed_debug_run_dir().unwrap_or_default());
+        if crate::session_config::current().speed_debug_enable != "1"
+            || crate::session_config::options().opt_speed_debug_packed() == "1"
+            || crate::session_config::options().opt_speed_debug_run_dir_removed() == "1"
             || !root.is_absolute()
             || !root.symlink_metadata()?.is_dir()
         {

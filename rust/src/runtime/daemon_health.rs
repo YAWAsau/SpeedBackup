@@ -195,7 +195,7 @@ fn identity(pid: i32) -> Option<String> {
     rest.split_whitespace().nth(19).map(str::to_owned)
 }
 pub fn register_process(name: &str, pid: u32) -> io::Result<()> {
-    let Some(run) = std::env::var_os("SPEEDBACKUP_RUN_TMPDIR") else {
+    let Some(run) = crate::session_config::inputs().os_speedbackup_run_tmpdir() else {
         return Ok(());
     };
     let start = identity(pid as i32).unwrap_or_default();
@@ -203,23 +203,43 @@ pub fn register_process(name: &str, pid: u32) -> io::Result<()> {
 }
 // Hold the same stable lock across publication and compare/unlink.
 // The atomically replaced receipt inode itself is not a suitable lock.
-fn registration_lock(base: &Path) -> io::Result<fs::File> {
+fn registration_lock(base: &Path, publish: bool) -> io::Result<fs::File> {
+    // A late service exit must not recreate a lock after the owner has
+    // removed it. Only a publisher may create this per-run inode.
+    let path = base.join(".health-registration.lock");
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(publish)
         .truncate(false)
         .mode(0o600)
         .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | speedbackup_native_rs::O_NONBLOCK)
-        .open(base.join(".health-registration.lock"))?;
+        .open(&path)?;
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
     }
     file.lock()?;
+    let pinned = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if pinned.nlink() != 1 || (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     Ok(file)
 }
+#[test]
+fn retiring_service_cannot_resurrect_deleted_registration_lock() -> io::Result<()> {
+    let base = std::env::temp_dir().join(format!("sb-health-retire-{}", std::process::id()));
+    fs::create_dir(&base)?;
+    let path = base.join(".health-registration.lock");
+    drop(registration_lock(&base, true)?);
+    drop(registration_lock(&base, false)?);
+    fs::remove_file(&path)?;
+    assert_eq!(registration_lock(&base, false).unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(!path.try_exists()?);
+    fs::remove_dir(base)
+}
 pub(crate) fn register_identity(base: &Path, name: &str, pid: u32, start: &str) -> io::Result<()> {
-    let _lock = registration_lock(base)?;
+    let _lock = registration_lock(base, true)?;
     super::publish_file::publish_bytes_guarded(
         format!("{pid} {start}\n").as_bytes(),
         &base.join(format!(".health-service-{name}")),
@@ -231,14 +251,14 @@ pub(crate) fn register_identity(base: &Path, name: &str, pid: u32, start: &str) 
 }
 // A clean stop may retire only its own (pid,start) registration.
 pub(crate) fn retire_service(name: &str, pid: &str, start: &str) {
-    let Some(run) = std::env::var_os("SPEEDBACKUP_RUN_TMPDIR") else {
+    let Some(run) = crate::session_config::inputs().os_speedbackup_run_tmpdir() else {
         return;
     };
     let base = PathBuf::from(run);
     if !base.is_absolute() || start.is_empty() {
         return;
     }
-    let Ok(_lock) = registration_lock(&base) else {
+    let Ok(_lock) = registration_lock(&base, false) else {
         return;
     };
     let path = base.join(format!(".health-service-{name}"));
@@ -308,7 +328,7 @@ fn clear_offline_hint(dir: &Path) {
     let incident = dir.join("core-offline");
     if let Err(e) = fs::remove_file(incident) {
         if e.kind() != io::ErrorKind::NotFound {
-            diagnostic(json!({"event":"core_hint_remove_failed","errno":e.raw_os_error()}));
+            diagnostic(log::Level::Warn, json!({"event":"core_hint_remove_failed","errno":e.raw_os_error()}));
         }
     }
 }
@@ -361,7 +381,7 @@ pub fn start(dir: &Path) -> io::Result<Watch> {
             state: json!({"status":"idle","reason":"not_started"}),
         })
         .collect::<Vec<_>>();
-    let run_dir = std::env::var_os("SPEEDBACKUP_RUN_TMPDIR");
+    let run_dir = crate::session_config::inputs().os_speedbackup_run_tmpdir();
     for (kind, name, tag) in [
         ("rust", "File broker", "file_broker"),
         ("rust", "TTY relay", "ui_relay"),
@@ -395,8 +415,8 @@ pub fn start(dir: &Path) -> io::Result<Watch> {
         .spawn(move || {
             if let Err(error) = run(&dir, flag, daemons) {
                 clear_offline_hint(&dir);
-                diagnostic(json!({"event":"monitor_stopped","errno":error.raw_os_error(),"error":error.kind().to_string()}));
-                eprintln!("DAEMON_HEALTH_FAILED {error}");
+                diagnostic(log::Level::Error, json!({"event":"monitor_stopped","errno":error.raw_os_error(),"error":error.kind().to_string()}));
+                log::warn!("DAEMON_HEALTH_FAILED {error}");
                 let value = snapshot(&dir, false);
                 let _ = super::publish_file::publish_bytes_guarded(
                     value.to_string().as_bytes(),
@@ -409,32 +429,15 @@ pub fn start(dir: &Path) -> io::Result<Watch> {
         })?;
     Ok(Watch(cancel))
 }
-fn diagnostic(event: Value) {
-    let Some(dir) = std::env::var_os("SPEED_DEBUG_RUN_DIR")
+fn diagnostic(level: log::Level, event: Value) {
+    let Some(dir) = crate::session_config::inputs().os_speed_debug_run_dir()
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
     else {
         return;
     };
-    let Ok(mut file) = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(speedbackup_native_rs::O_NOFOLLOW_NATIVE | O_NONBLOCK)
-        .open(dir.join("daemon_health.log"))
-    else {
-        return;
-    };
-    if file
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() < 1048576)
-    {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let _ = file.write_all(format!("[DEBUG] DAEMON_HEALTH epochMs={now} {event}\n").as_bytes());
-    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    crate::sblog::at(&dir.join("daemon_health.log"),true,||log::log!(level, "DAEMON_HEALTH epochMs={now} {event}"));
 }
 
 #[derive(Default)]
@@ -572,7 +575,7 @@ fn run(dir: &Path, cancel: Arc<CancelEvent>, mut daemons: Vec<Daemon>) -> io::Re
                     || before["status"] != d.state["status"]
                     || previous_pid != d.pid.as_ref().map(|p| p.pid)
                 {
-                    diagnostic(
+                    diagnostic(crate::sblog::optional(!failed),
                         json!({"component":d.name,"previousPid":previous_pid,"pid":d.pid.as_ref().map(|p|p.pid),"probe":d.state,"previousFailures":prior,"inode":d.key}),
                     );
                 }
@@ -641,7 +644,7 @@ fn run(dir: &Path, cancel: Arc<CancelEvent>, mut daemons: Vec<Daemon>) -> io::Re
                     continue;
                 }
                 if !daemons[i].record {
-                    diagnostic(
+                    diagnostic(log::Level::Warn,
                         json!({"component":daemons[i].name,"event":"process_exited","pid":daemons[i].pid.as_ref().map(|p|p.pid),"poll":fds[n].revents}),
                     );
                     daemons[i].dirty = true;
@@ -775,11 +778,11 @@ impl IdleRepair {
                 let Ok(permit)=gate.lock() else {return};
                 if permit.is_none(){return;}
             let result = repair(dex);
-            diagnostic(
+            diagnostic(crate::sblog::optional(result.is_ok()),
                 json!({"event":"idle_repair","component":if dex {"RootDaemon"}else{"cgfreezer"},
                 "result":result.as_ref().copied().unwrap_or("failed"),"errno":result.err().and_then(|e|e.raw_os_error())}),
             );
-            }){ diagnostic(json!({"event":"idle_repair_spawn_failed","errno":error.raw_os_error()})); }
+            }){ diagnostic(log::Level::Warn, json!({"event":"idle_repair_spawn_failed","errno":error.raw_os_error()})); }
         }
     }
 }
@@ -790,20 +793,19 @@ fn repair(dex: bool) -> io::Result<&'static str> {
     repair_until(dex, Instant::now() + Duration::from_secs(seconds))
 }
 fn repair_until(dex: bool, until: Instant) -> io::Result<&'static str> {
-    let env = |name: &str| std::env::var(name).unwrap_or_default();
-    let run = PathBuf::from(env("SPEEDBACKUP_RUN_TMPDIR"));
-    let owner = env("SPEEDBACKUP_MAIN_PID");
-    let socket = env("SB_ROOT_SOCKET");
-    let pid_file = env("_ROOT_DAEMON_PID_FILE");
+    let run = PathBuf::from(crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default());
+    let owner = crate::session_config::current().main_pid.clone();
+    let socket = crate::session_config::current().sb_root_socket.clone();
+    let pid_file = crate::session_config::current().root_daemon_pid_file.clone();
     let watchdog = run.join(".speedbackup_dex_watchdog");
     if !run.is_absolute()
         || !owner
             .parse::<i32>()
             .is_ok_and(|p| p > 1 && identity(p).is_some())
-        || !env("SPEEDBACKUP_SCHEDULE_ID").is_empty()
+        || !crate::session_config::current().schedule_id.is_empty()
         || Path::new(&socket) != run.join(".rd.sock")
         || Path::new(&pid_file) != run.join(".speedbackup_root_daemon.pid")
-        || Path::new(&env("SPEEDBACKUP_CGROUP_FREEZER_SOCKET")) != run.join("cg.sock")
+        || Path::new(&crate::session_config::inputs().text_speedbackup_cgroup_freezer_socket().unwrap_or_default()) != run.join("cg.sock")
         || run.join(".pause.lock").try_exists()?
     {
         return Ok("scope_skipped");
@@ -897,9 +899,8 @@ impl TaskFence {
         phase: &str,
         live: impl Fn() -> bool,
     ) -> io::Result<Self> {
-        let env = |key| std::env::var(key).unwrap_or_default();
-        let run = PathBuf::from(env("SPEEDBACKUP_RUN_TMPDIR"));
-        let root = PathBuf::from(env("SB_ROOT_SOCKET"));
+        let run = PathBuf::from(crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default());
+        let root = PathBuf::from(crate::session_config::current().sb_root_socket.clone());
         let cg = run.join("cg.sock");
         let sample = || Self {
             root: socket_key(&root),
@@ -914,7 +915,7 @@ impl TaskFence {
             },
         };
         let now = sample();
-        let health = PathBuf::from(env("SPEEDBACKUP_REMOTE_HEALTH_DIR"));
+        let health = PathBuf::from(crate::session_config::inputs().text_speedbackup_remote_health_dir().unwrap_or_default());
         let offline = health.is_absolute() && health.join("core-offline").exists();
         let prewarm = phase == "before_freeze"
             && (offline || !cg.exists())
@@ -927,7 +928,7 @@ impl TaskFence {
                 .iter()
                 .any(|name| run.join(name).try_exists().unwrap_or(true))
         {
-            diagnostic(json!({"event":"task_blocked","phase":phase,"reason":"tainted"}));
+            diagnostic(log::Level::Error, json!({"event":"task_blocked","phase":phase,"reason":"tainted"}));
             return Err(io::Error::other("tainted guard"));
         }
         if !force
@@ -982,8 +983,8 @@ impl TaskFence {
                 if (frozen || pin.try_exists()?)
                     && (!pin.try_exists()?
                         || crate::unixsock::guard_pin::run_until(
-                            &env("SB_ROOT_SOCKET"),
-                            &env("SPEEDBACKUP_RUN_TMPDIR"),
+                            &crate::session_config::current().sb_root_socket.clone(),
+                            &crate::session_config::inputs().text_speedbackup_run_tmpdir().unwrap_or_default(),
                             until,
                         ) != 0)
                 {
@@ -1005,7 +1006,7 @@ impl TaskFence {
                     if !blocked {
                         requested = true;
                         let result = repair_until(false, until).unwrap_or("unavailable");
-                        diagnostic(json!({"event":"task_prewarm","phase":phase,"result":result}));
+                        diagnostic(crate::sblog::optional(!matches!(result, "unavailable" | "scope_skipped")), json!({"event":"task_prewarm","phase":phase,"result":result}));
                     }
                 }
                 if before != sample() {
@@ -1018,7 +1019,7 @@ impl TaskFence {
                 if !live() {
                     return Err(io::Error::other("task cancelled"));
                 }
-                diagnostic(
+                diagnostic(log::Level::Info,
                     json!({"event":"task_recovered","phase":phase,"elapsedMs":start.elapsed().as_millis(),"frozen":frozen}),
                 );
                 return Ok(before);
@@ -1029,14 +1030,14 @@ impl TaskFence {
                 // as if it still held that lease. Fence the item instead.
                 if !dex {
                     let result = repair_until(true, until).unwrap_or("unavailable");
-                    diagnostic(json!({"event":"task_watchdog","phase":phase,"result":result}));
+                    diagnostic(crate::sblog::optional(!matches!(result, "unavailable" | "scope_skipped")), json!({"event":"task_watchdog","phase":phase,"result":result}));
                 }
             }
             if start.elapsed() >= Duration::from_secs(5) {
                 break;
             }
         }
-        diagnostic(json!({"event":"task_blocked","phase":phase,"reason":reason,"frozen":frozen}));
+        diagnostic(log::Level::Error, json!({"event":"task_blocked","phase":phase,"reason":reason,"frozen":frozen}));
         Err(io::Error::other(reason))
     }
 }

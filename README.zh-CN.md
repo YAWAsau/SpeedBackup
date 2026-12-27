@@ -5,7 +5,7 @@
 Android 应用与数据备份工具，提供原生 App 界面、本地备份及 SMB／WebDAV 远程备份。
 
 <p align="center">
- <a href="https://deepwiki.com/YAWAsau/SpeedBackup"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki" /></a>
+ <a href="https://deepwiki.com/YAWAsau/SpeedBackup"><img src="docs/ask-deepwiki.svg" alt="Ask DeepWiki" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup"><img src="https://img.shields.io/github/stars/YAWAsau/SpeedBackup?label=stars&style=flat-square" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup/releases"><img src="https://img.shields.io/github/downloads/YAWAsau/SpeedBackup/total?style=flat-square" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest"><img src="https://img.shields.io/github/v/release/YAWAsau/SpeedBackup?label=release&style=flat-square" /></a>

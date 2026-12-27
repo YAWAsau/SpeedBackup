@@ -204,6 +204,11 @@ def inventory_tools(folder):
     if len(flags) != 4:
         raise RuntimeError("Native open flags missing from the inventory fixture")
     s += "extern crate self as speedbackup_native_rs;\n" + "\n".join(flags) + "\n"
+    # The native publisher reads timing options through the shared session.
+    # Compile that dependency on both hosts so Windows catches interface drift.
+    config = (ROOT / "rust/src/runtime/session_config.rs").as_posix()
+    s += 'mod native_ui {\n' + extract_rust('ui/native_ui', 'env') + '}\n'
+    s += f'#[allow(dead_code)] #[path = r#"{config}"#] mod session_config;\n'
     publisher = (ROOT / "rust/src/storage/publish_file.rs").as_posix()
     s += f'#[cfg(unix)] mod speedscan {{ #[path = r#"{publisher}"#] pub mod publish_file; }}\n'
     s += r"""

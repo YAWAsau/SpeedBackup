@@ -1,23 +1,25 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
+[繁體中文](../../README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
 
 A native Android app for backing up apps and data locally or remotely over SMB and WebDAV.
 
 <p align="center">
- <a href="https://deepwiki.com/YAWAsau/SpeedBackup"><img src="docs/ask-deepwiki.svg" alt="Ask DeepWiki" /></a>
+ <a href="https://deepwiki.com/YAWAsau/SpeedBackup"><img src="../ask-deepwiki.svg" alt="Ask DeepWiki" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup"><img src="https://img.shields.io/github/stars/YAWAsau/SpeedBackup?label=stars&style=flat-square" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup/releases"><img src="https://img.shields.io/github/downloads/YAWAsau/SpeedBackup/total?style=flat-square" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest"><img src="https://img.shields.io/github/v/release/YAWAsau/SpeedBackup?label=release&style=flat-square" /></a>
  <a href="https://choosealicense.com/licenses/gpl-3.0"><img src="https://img.shields.io/github/license/YAWAsau/SpeedBackup?label=License&style=flat-square" /></a>
  <a href="https://t.me/yawasau_script"><img src="https://img.shields.io/badge/Follow-Telegram-blue.svg?logo=telegram&style=flat-square" /></a>
+ <a href="https://crowdin.com/project/speedbackup"><img src="https://badges.crowdin.net/speedbackup/localized.svg" alt="Crowdin" /></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest">Download the latest release</a> ·
-  <a href="docs/USER_GUIDE.md">User guide</a> ·
-  <a href="docs/FAQ.md">FAQ</a> ·
-  <a href="RELEASE_NOTES.md">Release notes</a> · <a href="CHANGELOG.md">Full changelog</a>
+  <a href="../USER_GUIDE.md">User guide</a> ·
+  <a href="../FAQ.md">FAQ</a> ·
+  <a href="../history/RELEASE_NOTES.md">Release notes</a> · <a href="../../CHANGELOG.md">Full changelog</a> ·
+  <a href="https://crowdin.com/project/speedbackup">Help translate</a>
 </p>
 
 ## Features
@@ -30,7 +32,7 @@ A native Android app for backing up apps and data locally or remotely over SMB a
 - **Eight languages and two interface styles** — Choose a language and either Miuix or Material in Settings. Open Theme to adjust colors, contrast and wallpaper.
 - **Floating progress and task reconnection** — The floating window shows live progress and estimated time remaining. Reconnect to running jobs after leaving the app or reopening it after an update. SpeedBackup automatically archives diagnostic reports when errors occur.
 
-Current version **v1760**. See the [release notes](RELEASE_NOTES.md) or [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest) for new features and fixes.
+Current version **v1760**. See the [release notes](../history/RELEASE_NOTES.md) or [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest) for new features and fixes.
 
 ## Getting started
 
@@ -42,7 +44,7 @@ Current version **v1760**. See the [release notes](RELEASE_NOTES.md) or [GitHub 
 
 > **Migrating from the legacy script** — Install the standalone APK directly. Keep your original backups and confirm that the new version can read your existing directories before restoring. You can skip the old script’s online update.
 
-GitHub’s **Source code** archives contain project files. Use the APK to install the app on your phone. For detailed instructions, see the [user guide](docs/USER_GUIDE.md).
+GitHub’s **Source code** archives contain project files. Use the APK to install the app on your phone. For detailed instructions, see the [user guide](../USER_GUIDE.md).
 
 ## Backup, restore and management
 
@@ -69,28 +71,28 @@ Choose a static background and turn off dynamic colors to pick a theme color. Pu
 ## Remote sign-in and restore
 
 - Restoring overwrites selected data. Keep a separate copy first. After restoring SSAIDs, reboot as soon as practical.
-- Verify the device again after changing the remote account, password or address. See [remote sign-in rules](docs/USER_GUIDE.md#remote-auth).
-- A signature mismatch blocks AppState restoration unless key rotation can be verified. See [restore safeguards](docs/ARCHITECTURE.md#restore-guards).
+- Verify the device again after changing the remote account, password or address. See [remote sign-in rules](../USER_GUIDE.md#remote-auth).
+- A signature mismatch blocks AppState restoration unless key rotation can be verified. See [restore safeguards](../ARCHITECTURE.md#restore-guards).
 
 ## Documentation
 
 | Topic | Document |
 |---|---|
-| Backup, restore, remote connections, appearance and updates | [User guide](docs/USER_GUIDE.md) |
-| Advanced settings | [Configuration reference](docs/CONFIGURATION.md) |
-| Common questions, logs and verification coverage | [Troubleshooting](docs/FAQ.md) |
-| Backend responsibilities, data formats and compatibility | [Architecture](docs/ARCHITECTURE.md) |
-| Building from source | [Build guide](BUILDING.md) · [Upstream sources](docs/UPSTREAM_SOURCES.md) |
+| Backup, restore, remote connections, appearance and updates | [User guide](../USER_GUIDE.md) |
+| Advanced settings | [Configuration reference](../CONFIGURATION.md) |
+| Common questions, logs and verification coverage | [Troubleshooting](../FAQ.md) |
+| Backend responsibilities, data formats and compatibility | [Architecture](../ARCHITECTURE.md) |
+| Building from source | [Build guide](../BUILDING.md) · [Upstream sources](../UPSTREAM_SOURCES.md) |
 
-[Retained files and cleanup](docs/FAQ.md#retained-files) · [Limits without freezing](docs/ARCHITECTURE.md#unfrozen-consistency)
+[Retained files and cleanup](../FAQ.md#retained-files) · [Limits without freezing](../ARCHITECTURE.md#unfrozen-consistency)
 
 ## Source code and builds
 
-The repository bundles the upstream sources and dependencies required for the APK, Dex and Rust builds. Set up the tools in the [build guide](BUILDING.md), then run `./build.ps1` to build Dex, Rust and the APK in that order. Forks can generate their own signing identity without restoring a separate upstream bundle.
+The repository bundles the upstream sources and dependencies required for the APK, Dex and Rust builds. Set up the tools in the [build guide](../BUILDING.md), then run `./build.ps1` to build Dex, Rust and the APK in that order. Forks can generate their own signing identity without restoring a separate upstream bundle.
 
-[GNU tar](third_party/gnu-tar/README.md) · [zstd / tools](docs/UPSTREAM_SOURCES.md)
+[GNU tar](../../third_party/gnu-tar/README.md) · [zstd / tools](../UPSTREAM_SOURCES.md)
 
-The [complete Android Samba source kit](third_party/samba/README.md) includes upstream archives, build scripts and the [full patch](third_party/samba/speedbackup-samba.patch).
+The [complete Android Samba source kit](../../third_party/samba/README.md) includes upstream archives, build scripts and the [full patch](../../third_party/samba/speedbackup-samba.patch).
 
 ## Reporting issues
 
@@ -124,10 +126,10 @@ Open **About → Acknowledgments** in the app to see avatars and contributions. 
 
 </details>
 
-See [open-source licenses](docs/OPEN_SOURCE_LICENSES.md) for third-party components and licensing details.
+See [open-source licenses](../OPEN_SOURCE_LICENSES.md) for third-party components and licensing details.
 
 ## Support and licensing
 
 If SpeedBackup helps you, please consider [supporting the project](https://paypal.me/YAWAsau?country.x=TW&locale.x=zh_TW).
 
-SpeedBackup uses the [GNU GPL v3.0](LICENSE). Third-party components retain their own licenses.
+SpeedBackup uses the [GNU GPL v3.0](../../LICENSE). Third-party components retain their own licenses.

@@ -1,23 +1,25 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
+[繁體中文](../../README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
 
 Нативное Android-приложение для бэкапа и восстановления приложений и данных локально или на сервер по SMB и WebDAV.
 
 <p align="center">
- <a href="https://deepwiki.com/YAWAsau/SpeedBackup"><img src="docs/ask-deepwiki.svg" alt="Ask DeepWiki" /></a>
+ <a href="https://deepwiki.com/YAWAsau/SpeedBackup"><img src="../ask-deepwiki.svg" alt="Ask DeepWiki" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup"><img src="https://img.shields.io/github/stars/YAWAsau/SpeedBackup?label=stars&style=flat-square" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup/releases"><img src="https://img.shields.io/github/downloads/YAWAsau/SpeedBackup/total?style=flat-square" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest"><img src="https://img.shields.io/github/v/release/YAWAsau/SpeedBackup?label=release&style=flat-square" /></a>
  <a href="https://choosealicense.com/licenses/gpl-3.0"><img src="https://img.shields.io/github/license/YAWAsau/SpeedBackup?label=License&style=flat-square" /></a>
  <a href="https://t.me/yawasau_script"><img src="https://img.shields.io/badge/Follow-Telegram-blue.svg?logo=telegram&style=flat-square" /></a>
+ <a href="https://crowdin.com/project/speedbackup"><img src="https://badges.crowdin.net/speedbackup/localized.svg" alt="Crowdin" /></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest">Скачать последнюю версию</a> ·
-  <a href="docs/USER_GUIDE.md">Руководство пользователя</a> ·
-  <a href="docs/FAQ.md">FAQ</a> ·
-  <a href="RELEASE_NOTES.md">Примечания к релизу</a> · <a href="CHANGELOG.md">Полный список изменений</a>
+  <a href="../USER_GUIDE.md">Руководство пользователя</a> ·
+  <a href="../FAQ.md">FAQ</a> ·
+  <a href="../history/RELEASE_NOTES.md">Примечания к релизу</a> · <a href="../../CHANGELOG.md">Полный список изменений</a> ·
+  <a href="https://crowdin.com/project/speedbackup">Помочь с переводом</a>
 </p>
 
 ## Возможности
@@ -30,7 +32,7 @@
 - **Восемь языков и два стиля интерфейса** — В настройках выберите язык и стиль Miuix или Material. В разделе темы можно изменить цвета, контрастность и обои.
 - **Плавающий индикатор и возврат к задаче** — плавающее окно показывает прогресс и оставшееся время. К запущенной задаче можно вернуться после сворачивания или обновления приложения; при ошибках автоматически собирается архив отладки (`speed_debug`).
 
-Текущая версия — **v1760**. Новые функции и исправления описаны в [примечаниях к релизу](RELEASE_NOTES.md) и в [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest).
+Текущая версия — **v1760**. Новые функции и исправления описаны в [примечаниях к релизу](../history/RELEASE_NOTES.md) и в [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest).
 
 ## Начало работы
 
@@ -42,7 +44,7 @@
 
 > **Переход со старого скрипта** — установите автономный APK напрямую. Сохраните прежние бэкапы и перед восстановлением убедитесь, что новая версия корректно видит существующие каталоги. Онлайн-обновление через старый скрипт можно пропустить.
 
-Архивы **Source code**, автоматически формируемые GitHub, содержат исходный код проекта. Для установки на телефон используйте APK. Подробные инструкции приведены в [руководстве пользователя](docs/USER_GUIDE.md).
+Архивы **Source code**, автоматически формируемые GitHub, содержат исходный код проекта. Для установки на телефон используйте APK. Подробные инструкции приведены в [руководстве пользователя](../USER_GUIDE.md).
 
 ## Резервное копирование, восстановление и управление
 
@@ -69,8 +71,8 @@
 ## Подключение к серверу и восстановление
 
 - Восстановление перезаписывает выбранные данные — заранее держите отдельную копию. После восстановления SSAID перезагрузите телефон при первой возможности.
-- После смены учётной записи, пароля или адреса сервера заново проверьте устройство. См. [правила входа на сервер](docs/USER_GUIDE.md#remote-auth).
-- Несовпадение подписи блокирует восстановление AppState, если не удаётся подтвердить смену ключа. См. [защиту при восстановлении](docs/ARCHITECTURE.md#restore-guards).
+- После смены учётной записи, пароля или адреса сервера заново проверьте устройство. См. [правила входа на сервер](../USER_GUIDE.md#remote-auth).
+- Несовпадение подписи блокирует восстановление AppState, если не удаётся подтвердить смену ключа. См. [защиту при восстановлении](../ARCHITECTURE.md#restore-guards).
 
 ## Документация
 
@@ -78,21 +80,21 @@
 
 | Тема | Документ |
 |---|---|
-| Бэкап, восстановление, подключение к серверу, оформление и обновления | [Руководство пользователя](docs/USER_GUIDE.md) |
-| Расширенные настройки | [Справочник параметров](docs/CONFIGURATION.md) |
-| Частые вопросы, журналы и охват проверок | [Устранение неполадок](docs/FAQ.md) |
-| Устройство бэкенда, форматы данных и совместимость | [Архитектура](docs/ARCHITECTURE.md) |
-| Сборка из исходников | [Руководство по сборке](BUILDING.md) · [Исходники сторонних компонентов](docs/UPSTREAM_SOURCES.md) |
+| Бэкап, восстановление, подключение к серверу, оформление и обновления | [Руководство пользователя](../USER_GUIDE.md) |
+| Расширенные настройки | [Справочник параметров](../CONFIGURATION.md) |
+| Частые вопросы, журналы и охват проверок | [Устранение неполадок](../FAQ.md) |
+| Устройство бэкенда, форматы данных и совместимость | [Архитектура](../ARCHITECTURE.md) |
+| Сборка из исходников | [Руководство по сборке](../BUILDING.md) · [Исходники сторонних компонентов](../UPSTREAM_SOURCES.md) |
 
-[Сохранённые файлы и очистка](docs/FAQ.md#retained-files) · [Ограничения без заморозки](docs/ARCHITECTURE.md#unfrozen-consistency)
+[Сохранённые файлы и очистка](../FAQ.md#retained-files) · [Ограничения без заморозки](../ARCHITECTURE.md#unfrozen-consistency)
 
 ## Исходный код и сборка
 
-Репозиторий включает исходники и зависимости, необходимые для сборки APK, Dex и Rust. Подготовьте инструменты по [руководству по сборке](BUILDING.md) и запустите `./build.ps1`, чтобы последовательно собрать Dex, Rust и APK. Форки могут создать собственный ключ подписи без отдельной загрузки исходников.
+Репозиторий включает исходники и зависимости, необходимые для сборки APK, Dex и Rust. Подготовьте инструменты по [руководству по сборке](../BUILDING.md) и запустите `./build.ps1`, чтобы последовательно собрать Dex, Rust и APK. Форки могут создать собственный ключ подписи без отдельной загрузки исходников.
 
-[GNU tar](third_party/gnu-tar/README.md) · [zstd / tools](docs/UPSTREAM_SOURCES.md)
+[GNU tar](../../third_party/gnu-tar/README.md) · [zstd / tools](../UPSTREAM_SOURCES.md)
 
-[Полный комплект исходников Android Samba](third_party/samba/README.md) содержит архивы апстрима, скрипты сборки и [полный патч](third_party/samba/speedbackup-samba.patch).
+[Полный комплект исходников Android Samba](../../third_party/samba/README.md) содержит архивы апстрима, скрипты сборки и [полный патч](../../third_party/samba/speedbackup-samba.patch).
 
 ## Сообщить о проблеме
 
@@ -126,10 +128,10 @@
 
 </details>
 
-Сведения о сторонних компонентах и лицензиях приведены в [лицензиях открытого ПО](docs/OPEN_SOURCE_LICENSES.md).
+Сведения о сторонних компонентах и лицензиях приведены в [лицензиях открытого ПО](../OPEN_SOURCE_LICENSES.md).
 
 ## Поддержка и лицензия
 
 Если SpeedBackup оказался полезен, вы можете [поддержать проект](https://paypal.me/YAWAsau?country.x=TW&locale.x=zh_TW).
 
-SpeedBackup распространяется под лицензией [GNU GPL v3.0](LICENSE). Сторонние компоненты сохраняют свои лицензии.
+SpeedBackup распространяется под лицензией [GNU GPL v3.0](../../LICENSE). Сторонние компоненты сохраняют свои лицензии.

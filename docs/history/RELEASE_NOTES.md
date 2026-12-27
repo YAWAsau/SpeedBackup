@@ -147,7 +147,7 @@ SHA-256 `755c74b10de99ec7e72b10d45ae5e70a6e2ebcaa22e5441936b331dca9613b06`
 - 精簡程序掃描，依裝置允許使用的核心與效能分級選核。低電量模式、無法判斷或快核不足時保留系統排程。
 - 改善桌面啟動、背景預熱和作業結束後的服務重用。修復守衛失聯、解凍逾時、啟動復原與健康檢查誤判。
 - 移除舊 Java 安裝路徑與過期能力宣告，沿用 Rust 呼叫 pm／cmd，保留 Binder 驗證及中斷復原。
-- 更新 mdns-sd 0.23.1、libc 0.2.192、授權清單及三語 README。[修改版 Samba 原始碼、補丁與重建腳本](third_party/samba/README.md)已納入本版原始碼。
+- 更新 mdns-sd 0.23.1、libc 0.2.192、授權清單及三語 README。[修改版 Samba 原始碼、補丁與重建腳本](../../third_party/samba/README.md)已納入本版原始碼。
 - 修正僅調整主程式版號時，建置流程誤報第三方依賴變更。實際依賴異動仍須更新授權清單。
 
 ## v1659
@@ -559,9 +559,9 @@ SHA-256 `755c74b10de99ec7e72b10d45ae5e70a6e2ebcaa22e5441936b331dca9613b06`
 - SoC 辨識補入 vendor 型號屬性與 `/proc/cpuinfo` 候選，保留完整 SKU、精確查表與保守回退，新增候選來源及衝突診斷。
 - APK／Dex／Rust 所需上游來源與依賴改為隨完整專案附帶，不再要求另外還原上游 ZIP。
 - 排除 busybox、zstd、SMB、tar、findutils 的來源與建置目錄，保留 `tools/` 必要執行檔及授權紀錄。
-- README 精簡，使用說明、FAQ 與建置細節移至獨立文件。建置工具鏈仍須依 [BUILDING.md](BUILDING.md) 準備。
+- README 精簡，使用說明、FAQ 與建置細節移至獨立文件。建置工具鏈仍須依 [BUILDING.md](../BUILDING.md) 準備。
 
-逐版紀錄見 [CHANGELOG.md](CHANGELOG.md)。
+逐版紀錄見 [CHANGELOG.md](../../CHANGELOG.md)。
 
 - 通知保留系統小圖示，撤回右側 SpeedBackup 彩色大圖示，避免標題擠壓。
 

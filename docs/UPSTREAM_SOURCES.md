@@ -1,6 +1,6 @@
 # 內附上游來源
 
-本專案直接附帶建置 APK、Dex、Rust 所需的上游來源與依賴。Clone 或解壓完整專案後，依 [建置指南](../BUILDING.md) 執行 `./build.ps1`，不需要另外下載上游包、還原或上傳 Release 附件。
+本專案直接附帶建置 APK、Dex、Rust 所需的上游來源與依賴。Clone 或解壓完整專案後，依 [建置指南](BUILDING.md) 執行 `./build.ps1`，不需要另外下載上游包、還原或上傳 Release 附件。
 
 ## 包含內容
 

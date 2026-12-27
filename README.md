@@ -1,6 +1,6 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
+[繁體中文](README.md) · [简体中文](docs/i18n/README.zh-CN.md) · [English](docs/i18n/README.en.md) · [Русский](docs/i18n/README.ru.md) · [Bahasa Indonesia](docs/i18n/README.id.md) · [Português (Brasil)](docs/i18n/README.pt-BR.md) · [Español](docs/i18n/README.es.md) · [日本語](docs/i18n/README.ja.md)
 
 Android 應用與資料備份工具，提供原生 App 介面、本地備份及 SMB／WebDAV 遠端備份。
 
@@ -11,13 +11,15 @@ Android 應用與資料備份工具，提供原生 App 介面、本地備份及 
  <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest"><img src="https://img.shields.io/github/v/release/YAWAsau/SpeedBackup?label=release&style=flat-square" /></a>
  <a href="https://choosealicense.com/licenses/gpl-3.0"><img src="https://img.shields.io/github/license/YAWAsau/SpeedBackup?label=License&style=flat-square" /></a>
  <a href="https://t.me/yawasau_script"><img src="https://img.shields.io/badge/Follow-Telegram-blue.svg?logo=telegram&style=flat-square" /></a>
+ <a href="https://crowdin.com/project/speedbackup"><img src="https://badges.crowdin.net/speedbackup/localized.svg" alt="Crowdin" /></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest">下載最新版</a> ·
   <a href="docs/USER_GUIDE.md">使用指南</a> ·
   <a href="docs/FAQ.md">常見問題</a> ·
-  <a href="RELEASE_NOTES.md">本次更新</a> · <a href="CHANGELOG.md">完整更新日誌</a>
+  <a href="docs/history/RELEASE_NOTES.md">本次更新</a> · <a href="CHANGELOG.md">完整更新日誌</a> ·
+  <a href="https://crowdin.com/project/speedbackup">協助翻譯</a>
 </p>
 
 ## 特色
@@ -30,7 +32,7 @@ Android 應用與資料備份工具，提供原生 App 介面、本地備份及 
 - **八種語言、兩套介面** — 從設定選擇介面語言和 Miuix 或 Material。主題頁提供配色、對比度及壁紙。
 - **懸浮窗與跨版本接回**：提供系統懸浮窗即時進度與預估剩餘時間；切到背景或跨版本重開皆可安全接回進行中的工作，並自動封存異常診斷包。
 
-目前版本：**v1760**。本次新增與修復見 [發行說明](RELEASE_NOTES.md) 或 [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest)。
+目前版本：**v1760**。本次新增與修復見 [發行說明](docs/history/RELEASE_NOTES.md) 或 [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest)。
 
 ## 開始使用
 
@@ -74,19 +76,21 @@ GitHub 自動產生的 **Source code** 壓縮檔為原始碼，並非可安裝�
 
 ## 文件
 
+[全部文件](docs/README.md) · [版本紀錄](CHANGELOG.md)
+
 | 想了解的內容 | 文件 |
 |---|---|
 | 備份、恢復、遠端連線、外觀與更新 | [使用指南](docs/USER_GUIDE.md) |
 | 進階設定欄位 | [設定檔參考](docs/CONFIGURATION.md) |
 | 常見問題、日誌與核驗範圍 | [問題排查](docs/FAQ.md) |
 | 後端分工、資料格式與相容性 | [架構說明](docs/ARCHITECTURE.md) |
-| 從原始碼編譯 | [建置指南](BUILDING.md) · [來源範圍](docs/UPSTREAM_SOURCES.md) |
+| 從原始碼編譯 | [建置指南](docs/BUILDING.md) · [來源範圍](docs/UPSTREAM_SOURCES.md) |
 
 [保留檔案與手動清理](docs/FAQ.md#retained-files) · [未凍結模式的限制](docs/ARCHITECTURE.md#unfrozen-consistency)
 
 ## 原始碼與建置
 
-本專案已附帶 APK／Dex／Rust 所需的上游來源與依賴。依 [建置指南](BUILDING.md) 備妥工具後，直接執行 `./build.ps1`，即可依序建置 Dex、Rust 與 APK；Fork 可產生自己的簽章，無須另外還原上游包。
+本專案已附帶 APK／Dex／Rust 所需的上游來源與依賴。依 [建置指南](docs/BUILDING.md) 備妥工具後，直接執行 `./build.ps1`，即可依序建置 Dex、Rust 與 APK；Fork 可產生自己的簽章，無須另外還原上游包。
 
 [GNU tar](third_party/gnu-tar/README.md) · [zstd / tools](docs/UPSTREAM_SOURCES.md)
 

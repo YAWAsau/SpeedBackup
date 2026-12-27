@@ -1,12 +1,12 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
+[繁體中文](../../README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
 
 Alat pencadangan dan pemulihan aplikasi serta data Android.
 
 **Android 9+ · arm64 · Root** (Magisk / KernelSU / KernelSU Next / APatch)
 
-[SpeedBackup v1760 APK](https://github.com/YAWAsau/SpeedBackup/releases/download/v1760/SpeedBackup-v1760.apk) · [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest)
+[SpeedBackup v1760 APK](https://github.com/YAWAsau/SpeedBackup/releases/download/v1760/SpeedBackup-v1760.apk) · [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest) · [Bantu terjemahkan (Crowdin)](https://crowdin.com/project/speedbackup)
 
 1. Instal APK dari GitHub Releases, buka SpeedBackup, lalu berikan akses root.
 2. Tekan lama status koneksi di tab fitur untuk memilih penyimpanan lokal, SMB/WebDAV, atau drive OTG yang terpasang.
@@ -36,10 +36,10 @@ Pilih bahasa serta gaya Miuix atau Material di setelan. Buka tema untuk mengatur
 - Setelan → Tentang → Status pemrosesan peristiwa
 - Setelan → Tentang → Versi komponen bawaan
 
-[SMB / WebDAV](docs/USER_GUIDE.md#remote-auth) · [Wi-Fi / SMS / MMS](docs/TELEPHONY_WIFI.md#使用) · [AppState](docs/ARCHITECTURE.md#restore-guards)
+[SMB / WebDAV](../USER_GUIDE.md#remote-auth) · [Wi-Fi / SMS / MMS](../TELEPHONY_WIFI.md#使用) · [AppState](../ARCHITECTURE.md#restore-guards)
 
-[Panduan teknis dalam bahasa Tionghoa Tradisional](docs/USER_GUIDE.md) · [FAQ](docs/FAQ.md) · [GitHub Issues](https://github.com/YAWAsau/SpeedBackup/issues)
+[Panduan teknis dalam bahasa Tionghoa Tradisional](../USER_GUIDE.md) · [FAQ](../FAQ.md) · [GitHub Issues](https://github.com/YAWAsau/SpeedBackup/issues)
 
 ## Kontributor dan lisensi
 
-[SpeedBackup](README.md#鳴謝) · [GNU GPL v3.0](LICENSE) · [Samba](third_party/samba/README.md) · [GNU tar](third_party/gnu-tar/README.md) · [Build](BUILDING.md) · [v1760](RELEASE_NOTES.md#v1760)
+[SpeedBackup](../../README.md#鳴謝) · [GNU GPL v3.0](../../LICENSE) · [Samba](../../third_party/samba/README.md) · [GNU tar](../../third_party/gnu-tar/README.md) · [Build](../BUILDING.md) · [v1760](../history/RELEASE_NOTES.md#v1760)

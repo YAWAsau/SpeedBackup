@@ -21,6 +21,8 @@ FORBIDDEN_PARTS = {
     "out", "out-history", "out-r30", "android-r30-direct", "host-direct",
     "ci-output", "deliverables", "evidence", "validation",
 }
+TAR_KIT = "third_party/gnu-tar/kit.zip"
+TAR_KIT_SHA256 = "bf4ba0f8ee589479b4d2f78e9cd7fb4cd09ff33d6741640a7a944a3c33ab0f0f"
 RUNTIME_BINARIES = {
     "classes.dex",
     "smbclient", "speednative", "tar", "zstd",
@@ -72,7 +74,8 @@ def collect(with_upstream: bool = True) -> tuple[dict[str, bytes], dict[str, str
         # check_repository.py compiles these policy tests from the source tree.
         "ci/tests/AppOpModePolicyTest.java", "ci/tests/InstallVerificationPolicyTest.java",
         "ci/tests/StopPolicyTest.java",
-        INVENTORY, "package_source.py", "package_source.ps1", "BUILDING.md", "LICENSE",
+        TAR_KIT, "docs/README.md", "docs/ask-deepwiki.svg",
+        INVENTORY, "package_source.py", "package_source.ps1", "docs/BUILDING.md", "LICENSE",
         "build.ps1", "read_versions.ps1", "sync_version.ps1", "sync_artifacts.ps1",
         "VERSION", "versions.properties",
         "webview/MainActivity.java", "webview/AndroidManifest.xml", "webview/build.py",
@@ -105,11 +108,13 @@ def collect(with_upstream: bool = True) -> tuple[dict[str, bytes], dict[str, str
             parts = PurePosixPath(name).parts
             require(not FORBIDDEN_PARTS.intersection(parts), f"Non-source directory: {name}")
             require("build" not in parts, f"Build output directory: {name}")
-            require((name == "webview/embedded/speedbackup-webview.apk" or not name.endswith((".log", ".pyc", ".dex", ".apk", ".zip", ".bak")))
+            require((name in (TAR_KIT, "webview/embedded/speedbackup-webview.apk") or not name.endswith((".log", ".pyc", ".dex", ".apk", ".zip", ".bak")))
                     and parts[-1] != "local.properties", f"Non-source file: {name}")
         require(not (name.startswith("tools/") and PurePosixPath(name).name in RUNTIME_BINARIES),
                 f"Runtime binary belongs in a separate package: {name}")
         files[name] = source_path(name).read_bytes()
+        if name == TAR_KIT:
+            require(digest(files[name]) == TAR_KIT_SHA256, "GNU tar source kit hash mismatch")
         if (
             PurePosixPath(name).suffix in {".sh", ".rs", ".java", ".kt", ".kts", ".aidl", ".ps1", ".py"}
             or name in ("dex/gradlew", "webview/gradlew")

@@ -2,7 +2,7 @@
 
 [返回首頁](../README.md) · [使用指南](USER_GUIDE.md) · [設定參考](CONFIGURATION.md) · [常見問題](FAQ.md) · [架構說明](ARCHITECTURE.md)
 
-[繁體中文](../README.md) · [简体中文](../README.zh-CN.md) · [English](../README.en.md) · [Русский](../README.ru.md) · [Bahasa Indonesia](../README.id.md) · [Português (Brasil)](../README.pt-BR.md) · [Español](../README.es.md) · [日本語](../README.ja.md)
+[繁體中文](../README.md) · [简体中文](i18n/README.zh-CN.md) · [English](i18n/README.en.md) · [Русский](i18n/README.ru.md) · [Bahasa Indonesia](i18n/README.id.md) · [Português (Brasil)](i18n/README.pt-BR.md) · [Español](i18n/README.es.md) · [日本語](i18n/README.ja.md)
 
 ## 獨立 APK 與啟動方式
 

@@ -1,12 +1,12 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
+[繁體中文](../../README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
 
 Android アプリとデータのバックアップ・復元ツールです。
 
 **Android 9+ · arm64 · Root** (Magisk / KernelSU / KernelSU Next / APatch)
 
-[SpeedBackup v1760 APK](https://github.com/YAWAsau/SpeedBackup/releases/download/v1760/SpeedBackup-v1760.apk) · [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest)
+[SpeedBackup v1760 APK](https://github.com/YAWAsau/SpeedBackup/releases/download/v1760/SpeedBackup-v1760.apk) · [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest) · [翻訳に協力 (Crowdin)](https://crowdin.com/project/speedbackup)
 
 1. GitHub Releases の APK をインストールし、SpeedBackup を開いて root 権限を許可します。
 2. 機能タブで接続状態を長押しし、内部ストレージ、SMB／WebDAV、またはマウント済みの OTG ドライブを選びます。
@@ -36,10 +36,10 @@ Android ユーザーと保存先を確認してから、アプリ、メッセー
 - 設定 → このアプリについて → イベント駆動の状態
 - 設定 → このアプリについて → 内蔵コンポーネントのバージョン
 
-[SMB / WebDAV](docs/USER_GUIDE.md#remote-auth) · [Wi-Fi / SMS / MMS](docs/TELEPHONY_WIFI.md#使用) · [AppState](docs/ARCHITECTURE.md#restore-guards)
+[SMB / WebDAV](../USER_GUIDE.md#remote-auth) · [Wi-Fi / SMS / MMS](../TELEPHONY_WIFI.md#使用) · [AppState](../ARCHITECTURE.md#restore-guards)
 
-[技術資料（繁体字中国語）](docs/USER_GUIDE.md) · [FAQ](docs/FAQ.md) · [GitHub Issues](https://github.com/YAWAsau/SpeedBackup/issues)
+[技術資料（繁体字中国語）](../USER_GUIDE.md) · [FAQ](../FAQ.md) · [GitHub Issues](https://github.com/YAWAsau/SpeedBackup/issues)
 
 ## 貢献者とライセンス
 
-[SpeedBackup](README.md#鳴謝) · [GNU GPL v3.0](LICENSE) · [Samba](third_party/samba/README.md) · [GNU tar](third_party/gnu-tar/README.md) · [Build](BUILDING.md) · [v1760](RELEASE_NOTES.md#v1760)
+[SpeedBackup](../../README.md#鳴謝) · [GNU GPL v3.0](../../LICENSE) · [Samba](../../third_party/samba/README.md) · [GNU tar](../../third_party/gnu-tar/README.md) · [Build](../BUILDING.md) · [v1760](../history/RELEASE_NOTES.md#v1760)

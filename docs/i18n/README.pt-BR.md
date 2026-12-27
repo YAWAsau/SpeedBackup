@@ -1,12 +1,12 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
+[繁體中文](../../README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
 
 Ferramenta de backup e restauração de apps e dados do Android.
 
 **Android 9+ · arm64 · Root** (Magisk / KernelSU / KernelSU Next / APatch)
 
-[SpeedBackup v1760 APK](https://github.com/YAWAsau/SpeedBackup/releases/download/v1760/SpeedBackup-v1760.apk) · [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest)
+[SpeedBackup v1760 APK](https://github.com/YAWAsau/SpeedBackup/releases/download/v1760/SpeedBackup-v1760.apk) · [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest) · [Ajude a traduzir (Crowdin)](https://crowdin.com/project/speedbackup)
 
 1. Instale o APK do GitHub Releases, abra o SpeedBackup e conceda acesso root.
 2. Na aba de funções, mantenha o indicador de conexão pressionado e selecione armazenamento local, SMB/WebDAV ou uma unidade OTG montada.
@@ -36,10 +36,10 @@ Escolha o idioma e o estilo Miuix ou Material nas configurações. Abra o tema p
 - Configurações → Sobre → Status dos eventos
 - Configurações → Sobre → Versões dos componentes integrados
 
-[SMB / WebDAV](docs/USER_GUIDE.md#remote-auth) · [Wi-Fi / SMS / MMS](docs/TELEPHONY_WIFI.md#使用) · [AppState](docs/ARCHITECTURE.md#restore-guards)
+[SMB / WebDAV](../USER_GUIDE.md#remote-auth) · [Wi-Fi / SMS / MMS](../TELEPHONY_WIFI.md#使用) · [AppState](../ARCHITECTURE.md#restore-guards)
 
-[Documentação técnica em chinês tradicional](docs/USER_GUIDE.md) · [FAQ](docs/FAQ.md) · [GitHub Issues](https://github.com/YAWAsau/SpeedBackup/issues)
+[Documentação técnica em chinês tradicional](../USER_GUIDE.md) · [FAQ](../FAQ.md) · [GitHub Issues](https://github.com/YAWAsau/SpeedBackup/issues)
 
 ## Colaboradores e licença
 
-[SpeedBackup](README.md#鳴謝) · [GNU GPL v3.0](LICENSE) · [Samba](third_party/samba/README.md) · [GNU tar](third_party/gnu-tar/README.md) · [Build](BUILDING.md) · [v1760](RELEASE_NOTES.md#v1760)
+[SpeedBackup](../../README.md#鳴謝) · [GNU GPL v3.0](../../LICENSE) · [Samba](../../third_party/samba/README.md) · [GNU tar](../../third_party/gnu-tar/README.md) · [Build](../BUILDING.md) · [v1760](../history/RELEASE_NOTES.md#v1760)

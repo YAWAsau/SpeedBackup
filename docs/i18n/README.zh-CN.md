@@ -1,23 +1,25 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
+[繁體中文](../../README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md) · [Bahasa Indonesia](README.id.md) · [Português (Brasil)](README.pt-BR.md) · [Español](README.es.md) · [日本語](README.ja.md)
 
 Android 应用与数据备份工具，提供原生 App 界面、本地备份及 SMB／WebDAV 远程备份。
 
 <p align="center">
- <a href="https://deepwiki.com/YAWAsau/SpeedBackup"><img src="docs/ask-deepwiki.svg" alt="Ask DeepWiki" /></a>
+ <a href="https://deepwiki.com/YAWAsau/SpeedBackup"><img src="../ask-deepwiki.svg" alt="Ask DeepWiki" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup"><img src="https://img.shields.io/github/stars/YAWAsau/SpeedBackup?label=stars&style=flat-square" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup/releases"><img src="https://img.shields.io/github/downloads/YAWAsau/SpeedBackup/total?style=flat-square" /></a>
  <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest"><img src="https://img.shields.io/github/v/release/YAWAsau/SpeedBackup?label=release&style=flat-square" /></a>
  <a href="https://choosealicense.com/licenses/gpl-3.0"><img src="https://img.shields.io/github/license/YAWAsau/SpeedBackup?label=License&style=flat-square" /></a>
  <a href="https://t.me/yawasau_script"><img src="https://img.shields.io/badge/Follow-Telegram-blue.svg?logo=telegram&style=flat-square" /></a>
+ <a href="https://crowdin.com/project/speedbackup"><img src="https://badges.crowdin.net/speedbackup/localized.svg" alt="Crowdin" /></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/YAWAsau/SpeedBackup/releases/latest">下载最新版</a> ·
-  <a href="docs/USER_GUIDE.md">使用指南</a> ·
-  <a href="docs/FAQ.md">常见问题</a> ·
-  <a href="RELEASE_NOTES.md">本次更新</a> · <a href="CHANGELOG.md">完整更新日志</a>
+  <a href="../USER_GUIDE.md">使用指南</a> ·
+  <a href="../FAQ.md">常见问题</a> ·
+  <a href="../history/RELEASE_NOTES.md">本次更新</a> · <a href="../../CHANGELOG.md">完整更新日志</a> ·
+  <a href="https://crowdin.com/project/speedbackup">协助翻译</a>
 </p>
 
 ## 特色
@@ -30,7 +32,7 @@ Android 应用与数据备份工具，提供原生 App 界面、本地备份及 
 - **八种语言、两套界面** — 在设置中选择界面语言及 Miuix 或 Material 风格。主题页可调整配色、对比度及壁纸。
 - **悬浮窗与跨版本接回**：提供系统悬浮窗实时进度和预计剩余时间；切到后台或升级后重新打开应用，都能接续正在运行的任务，并自动封存异常诊断包。
 
-目前版本：**v1760**。本次添加与修复见 [发行说明](RELEASE_NOTES.md) 或 [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest)。
+目前版本：**v1760**。本次添加与修复见 [发行说明](../history/RELEASE_NOTES.md) 或 [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest)。
 
 ## 开始使用
 
@@ -42,7 +44,7 @@ Android 应用与数据备份工具，提供原生 App 界面、本地备份及 
 
 > **旧版脚本用户迁移**：直接下载安装新版独立 APK 即可使用，先保留原备份，确认新版能读取既有目录后再开始还原，无须通过旧版脚本运行在线更新。
 
-GitHub 自动产生的 **Source code** 压缩档为源代码，并非可安装的手机运行包。完整操作说明见 [使用指南](docs/USER_GUIDE.md)。
+GitHub 自动产生的 **Source code** 压缩档为源代码，并非可安装的手机运行包。完整操作说明见 [使用指南](../USER_GUIDE.md)。
 
 ## 备份、恢复与管理
 
@@ -69,28 +71,28 @@ GitHub 自动产生的 **Source code** 压缩档为源代码，并非可安装�
 ## 远程登录与还原
 
 - 恢复会覆盖所选数据，请先另存副本。成功恢复 SSAID 后，建议尽快重启设备。
-- 更改远程账号、密码或地址后，请重新验证设备。详见[远程登录规则](docs/USER_GUIDE.md#remote-auth)。
-- 签名不匹配且无法验证密钥轮换关系时，会阻止恢复 AppState。详见[恢复保护机制](docs/ARCHITECTURE.md#restore-guards)。
+- 更改远程账号、密码或地址后，请重新验证设备。详见[远程登录规则](../USER_GUIDE.md#remote-auth)。
+- 签名不匹配且无法验证密钥轮换关系时，会阻止恢复 AppState。详见[恢复保护机制](../ARCHITECTURE.md#restore-guards)。
 
 ## 文档
 
 | 想了解的内容 | 文档 |
 |---|---|
-| 备份、恢复、远程连接、外观与更新 | [使用指南](docs/USER_GUIDE.md) |
-| 高级设置字段 | [配置文件参考](docs/CONFIGURATION.md) |
-| 常见问题、日志与核验范围 | [问题排查](docs/FAQ.md) |
-| 后端分工、数据格式与兼容性 | [架构说明](docs/ARCHITECTURE.md) |
-| 从源代码编译 | [构建指南](BUILDING.md) · [来源范围](docs/UPSTREAM_SOURCES.md) |
+| 备份、恢复、远程连接、外观与更新 | [使用指南](../USER_GUIDE.md) |
+| 高级设置字段 | [配置文件参考](../CONFIGURATION.md) |
+| 常见问题、日志与核验范围 | [问题排查](../FAQ.md) |
+| 后端分工、数据格式与兼容性 | [架构说明](../ARCHITECTURE.md) |
+| 从源代码编译 | [构建指南](../BUILDING.md) · [来源范围](../UPSTREAM_SOURCES.md) |
 
-[保留文件与手动清理](docs/FAQ.md#retained-files) · [未冻结模式的限制](docs/ARCHITECTURE.md#unfrozen-consistency)
+[保留文件与手动清理](../FAQ.md#retained-files) · [未冻结模式的限制](../ARCHITECTURE.md#unfrozen-consistency)
 
 ## 源代码与构建
 
-本项目已附带 APK／Dex／Rust 所需的上游来源与依赖。依 [构建指南](BUILDING.md) 备妥工具后，直接运行 `./build.ps1`，即可依序构建 Dex、Rust 与 APK；Fork 可产生自己的签名，无须另外还原上游包。
+本项目已附带 APK／Dex／Rust 所需的上游来源与依赖。依 [构建指南](../BUILDING.md) 备妥工具后，直接运行 `./build.ps1`，即可依序构建 Dex、Rust 与 APK；Fork 可产生自己的签名，无须另外还原上游包。
 
-[GNU tar](third_party/gnu-tar/README.md) · [zstd / tools](docs/UPSTREAM_SOURCES.md)
+[GNU tar](../../third_party/gnu-tar/README.md) · [zstd / tools](../UPSTREAM_SOURCES.md)
 
-[Android Samba 完整源代码](third_party/samba/README.md)包含上游归档文件、重建脚本和[完整补丁](third_party/samba/speedbackup-samba.patch)。
+[Android Samba 完整源代码](../../third_party/samba/README.md)包含上游归档文件、重建脚本和[完整补丁](../../third_party/samba/speedbackup-samba.patch)。
 
 ## 问题反馈
 
@@ -124,10 +126,10 @@ App 内可从「关于 → 鸣谢」查看头像与贡献说明；说明跟随�
 
 </details>
 
-第三方组件及授权见 [开源授权说明](docs/OPEN_SOURCE_LICENSES.md)。
+第三方组件及授权见 [开源授权说明](../OPEN_SOURCE_LICENSES.md)。
 
 ## 支持与授权
 
 如果 SpeedBackup 对你有帮助，欢迎 [赞助支持](https://paypal.me/YAWAsau?country.x=TW&locale.x=zh_TW)。
 
-本项目采用 [GNU GPL v3.0](LICENSE)，第三方组件依各自授权条款提供。
+本项目采用 [GNU GPL v3.0](../../LICENSE)，第三方组件依各自授权条款提供。

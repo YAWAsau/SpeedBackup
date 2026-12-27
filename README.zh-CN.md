@@ -1,6 +1,6 @@
 # SpeedBackup
 
-[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md)
+[繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [Русский](README.ru.md)
 
 Android 应用与数据备份工具，提供原生 App 界面、本地备份及 SMB／WebDAV 远程备份。
 
@@ -27,7 +27,7 @@ Android 应用与数据备份工具，提供原生 App 界面、本地备份及 
 - **应用状态与安全守护**：支持 SSAID、权限、AppOps 与电池策略备份还原；采用 Rust 守护进程的独占 UID 冻结保护与 `SettingsProvider` 安装验证策略。
 - **本机与远程**：支持 SMB／WebDAV、局域网设备探索、流式备份与恢复，以及附带运行条件的定时备份。
 - **跳过未变更项目**：依版本、大小与状态记录判断是否需要重新备份；异常中断遗留的临时归档文件支持后台自动清理。
-- **三种语言、两套界面**：可切换繁体中文、简体中文及英文，选用 Material 3 或 Miuix，支持深浅色与自定义壁纸。
+- **四种语言、两套界面**：可切换繁体中文、简体中文、英文及俄语，选用 Material 3 或 Miuix，支持深浅色与自定义壁纸。
 - **悬浮窗与跨版本接回**：提供系统悬浮窗实时进度和预计剩余时间；切到后台或升级后重新打开应用，都能接续正在运行的任务，并自动封存异常诊断包。
 
 目前版本：**v1683**。本次添加与修复见 [发行说明](RELEASE_NOTES.md) 或 [GitHub Releases](https://github.com/YAWAsau/SpeedBackup/releases/latest)。
